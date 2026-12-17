@@ -714,17 +714,16 @@ fn blocking_pipelines_iso_in_flight_in_order_and_cleans_up_on_panic() {
             let mut count = lock.lock().unwrap();
             *count += 1;
             cv.notify_all();
+            // Either worker can reach the device first. Hold both transfers until they
+            // overlap so a fast second worker cannot leave before the first even starts.
+            let (guard, _) = cv
+                .wait_timeout_while(count, Duration::from_secs(2), |n| *n < 2)
+                .unwrap();
+            drop(guard);
             let seq = transfer.seqnum;
             if seq == 1 {
-                // First transfer stalls until second has entered concurrently, so second finishes
-                // execution before first — Blocking must still complete seq 1 ahead of seq 2.
-                let (guard, _) = cv
-                    .wait_timeout_while(count, Duration::from_secs(2), |n| *n < 2)
-                    .unwrap();
-                drop(guard);
+                // Give seq 2 the first reply. Blocking must still deliver seq 1 first.
                 std::thread::sleep(Duration::from_millis(40));
-            } else {
-                drop(count);
             }
             self.active.fetch_sub(1, Ordering::SeqCst);
             Reply {

@@ -474,7 +474,7 @@ pub(super) fn gpu_pyrowave(device: GpuDevice, setup: &VideoSetup, slots: usize) 
         super::super::pyrowave::GpuStream::new(setup.width as usize, setup.height as usize, chroma444, ten_bit, slots)
             .map(|stream| super::super::pyrowave::Pyrowave::Gpu(Box::new(stream)))
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let _ = (device, setup, slots);
         Err("PyroWave GPU SDK is not available on iOS; use CPU decode with Metal GPU wavelets.".into())
@@ -575,10 +575,11 @@ impl Decoder {
         #[cfg(target_os = "linux")]
         eprintln!("nightjar: video path: {}, pictures {}", decoder.hardware.label(), decoder.route());
         *lock(&self.shared.decoder_name) = decoder.name.clone();
-        let from_memory = packed_from_memory(setup, mapped || matches!(decoder.hardware, Hardware::Vulkan(_)));
+        let on_gpu = mapped || matches!(decoder.hardware, Hardware::Vulkan(_));
+        let from_memory = packed_from_memory(setup, on_gpu);
         if let Some((width, height)) = from_memory {
             eprintln!("nightjar: full chroma (packed 4:4:4): each {width}x{height} picture is copied through memory and rebuilt on the GPU");
-        } else if setup.chroma_packing != 0 {
+        } else if setup.chroma_packing != 0 && on_gpu {
             eprintln!("nightjar: full chroma (packed 4:4:4): pictures are rebuilt on the GPU from its Vulkan images");
         }
         *lock(&self.shared.packed_from_memory) = from_memory;
@@ -611,10 +612,10 @@ impl Decoder {
             let ready_us = session::now_us();
             let counters = &self.shared.counters;
             counters.decoded.fetch_add(1, Ordering::Relaxed);
-            counters.decode_us_total.fetch_add(ready_us - start, Ordering::Relaxed);
+            counters.record_decode_us(ready_us - start);
             let mut timing = lock(&self.shared.decode_window);
             timing.samples += 1;
-            timing.queue_us += start.saturating_sub(frame.enqueue_time_us);
+            timing.decoder_queue_us += start.saturating_sub(frame.enqueue_time_us);
             if output.loss_percent >= 0.0 {
                 timing.record_loss_milli += (output.loss_percent * 1000.0) as u64;
                 timing.record_samples += 1;
@@ -629,7 +630,7 @@ impl Decoder {
             return DecodeStatus::Ok;
         }
         // Direct Apple VideoToolbox hardware decode path (bypasses FFmpeg's synchronous wrapper).
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.vt_direct.is_some() {
             let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
             if ready_us != 0 && ready_us >= self.installed_us {
@@ -651,7 +652,7 @@ impl Decoder {
         }
         // Native Vulkan Video H.264 path (bypasses FFmpeg's synchronous wrapper; default off,
         // and the rung refuses at setup until the presenter can sample its pictures).
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         if self.vk_direct.is_some() {
             let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
             if ready_us != 0 && ready_us >= self.installed_us {
@@ -665,7 +666,23 @@ impl Decoder {
                 .submit_frame(frame);
             return match result {
                 Ok(status) => status,
-                Err(reason) => {
+                Err(super::vk_direct::VkDirectError::DeviceLost(reason)) => {
+                    eprintln!(
+                        "nightjar: native Vulkan decode lost the shared render device ({reason}); stopping decoder for renderer recovery"
+                    );
+                    // Publish loss BEFORE dropping `self.vk_direct` so renderer recovery observes
+                    // it even if destroying the dead Vulkan session blocks or runs during teardown.
+                    self.shared.render_device_lost.store(true, Ordering::Release);
+                    self.shared.notify(crate::stream::Notice::RenderDeviceLost(
+                        crate::strings::tr(crate::render_device::lost_reason()).to_owned(),
+                    ));
+                    self.vk_direct = None;
+                    self.decoder = None;
+                    self.in_flight.clear();
+                    self.failing.given_up = true;
+                    DecodeStatus::Ok
+                }
+                Err(super::vk_direct::VkDirectError::Fallback(reason)) => {
                     self.fallback_from_vk_direct(&reason);
                     DecodeStatus::NeedIdr
                 }
@@ -767,12 +784,12 @@ impl Decoder {
                 let own = take_in_flight(in_flight, (pts >> 32) as u32).unwrap_or(sent);
                 let counters = &shared.counters;
                 counters.decoded.fetch_add(1, Ordering::Relaxed);
-                counters.decode_us_total.fetch_add(ready.saturating_sub(own.input_us), Ordering::Relaxed);
+                counters.record_decode_us(ready.saturating_sub(own.input_us));
                 let mut timing = lock(&shared.decode_window);
                 if timing.samples == 0 { timing.first_us = ready; }
                 timing.last_us = ready;
                 timing.samples += 1;
-                timing.queue_us += own.input_us.saturating_sub(own.enqueue_us);
+                timing.decoder_queue_us += own.input_us.saturating_sub(own.enqueue_us);
                 let budget_us = 2_000_000_000 / u64::from(fps_millihz);
                 timing.late += u32::from(ready.saturating_sub(own.enqueue_us) >= budget_us);
                 drop(timing);

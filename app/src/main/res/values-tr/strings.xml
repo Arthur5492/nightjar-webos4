@@ -367,7 +367,7 @@
     <string name="upscaling_sharpness_value">%%%1$d</string>
     <string name="upscaling_direct">Kapalı (doğrudan çıkış)</string>
     <string name="title_vulkan_render">Vulkan ile işle</string>
-    <string name="summary_vulkan_render">Uyumlu harici kare oluşturma katmanları için akış videosunu Vulkan üzerinden işler. Hafif gecikme ekler ve ölçek yükseltmeyi devre dışı bırakır.</string>
+    <string name="summary_vulkan_render">Uyumlu kare oluşturma katmanlarını kullanmak veya ön tamponu denemek için Vulkan’ı açın. Bu, çözünürlük yükseltmeyi kapatır ve gecikmeyi artırabilir.</string>
     <string name="vulkan_render_fallback">Vulkan ile işleme kullanılmıyor. %1$s</string>
     <string name="vulkan_reason_pyrowave">PyroWave videosu bunu kullanmaz.</string>
     <string name="vulkan_reason_api">Android 10 veya üstü gerekir.</string>
@@ -737,4 +737,16 @@
     <string name="stream_battery_hint_title">Pil optimizasyonu açık</string>
     <string name="webui_load_failed_body">Bilgisayarın açık olduğunu, yayın uygulamasının çalıştığını ve bu cihazın aynı ağda olduğunu kontrol edin. Sonra tekrar deneyin.</string>
     <string name="webui_load_failed_title">Bilgisayarın web arayüzü yüklenemedi</string>
+    <string name="title_decoder_cpu_warmup">Kod çözme için CPU ön ısıtması</string>
+    <string name="summary_decoder_cpu_warmup">CPU boştayken kod çözme yavaşlıyorsa “Hafif” ayarını deneyin. Yüksek seviyeler daha fazla pil tüketip daha çok ısı ürettiği için cihaz fazla ısındığında veya pil tasarrufu açıkken ön ısıtma duraklatılır.</string>
+    <string name="decoder_cpu_warmup_off">Kapalı</string>
+    <string name="decoder_cpu_warmup_light">Hafif</string>
+    <string name="decoder_cpu_warmup_balanced">Dengeli</string>
+    <string name="decoder_cpu_warmup_strong">Güçlü</string>
+    <string name="decoder_cpu_warmup_sustained">Sürekli (yüksek pil tüketimi)</string>
+    <string name="title_vulkan_front_buffer">Vulkan ön tamponu</string>
+    <string name="summary_vulkan_front_buffer">“En düşük gecikme” modunda PyroWave veya “Vulkan ile işle” ile doğrudan ekrandaki görüntüye çizim yapılır. Görüntüde yırtılma olursa veya kare üretimi için bir katman kullanıyorsanız kapatın.</string>
+    <string name="vulkan_front_buffer_unavailable">Bu yayın için ön tampon kullanılamıyor. Standart Vulkan sunumu kullanılıyor.</string>
+    <string name="title_phase_lock">Ekran faz kilidi</string>
+    <string name="summary_phase_lock">Uyumlu bir PC\'ye ekran yenileme zamanlamasını bildirerek karelerin tarama öncesinde ulaşmasını sağlar, ek gecikme olmadan gecikmeyi ve takılmayı azaltır. Ekran yenileme zamanlaması kararsız değilse açık bırakın.</string>
 </resources>

@@ -472,3 +472,36 @@ fn unattended_open_imports_already_shared_device_and_refuses_unshared_without_pr
     assert!(err.contains("Another computer"), "{err}");
     assert_eq!(crate::usb::password_failures(), before_attached);
 }
+
+#[test]
+fn in_flight_share_protects_journal_entry_from_concurrent_check_and_recover() {
+    let scratch = Scratch::new("in_flight_share");
+    let journal = scratch.journal();
+    let device = listed(DUALSENSE, Some("1-3"), None);
+    let instance_id = device.instance_id.clone();
+
+    let fake = Arc::new(Fake::with(vec![listed(DUALSENSE, Some("1-3"), Some(GUID))]));
+    let guard = InFlightShareGuard::enter(&journal, &instance_id);
+    journal
+        .record(Entry {
+            instance_id: instance_id.clone(),
+            busid: "1-3".to_owned(),
+            guid: Some(GUID.to_owned()),
+            asked: false,
+        })
+        .unwrap();
+
+    // Concurrent check/recover must skip the in-flight entry instead of counting, marking, or unbinding it.
+    assert_eq!(check(&*fake, &journal, true).unwrap(), Leftovers::default());
+    assert_eq!(recover(&*fake, &journal).unwrap(), 0);
+    assert!(fake.calls().is_empty(), "in-flight share must not be unbound");
+    assert_eq!(journal.entries().unwrap().len(), 1);
+    assert!(!journal.entries().unwrap()[0].asked);
+
+    drop(guard);
+    assert_eq!(
+        check(&*fake, &journal, true).unwrap(),
+        Leftovers { unasked: 1, all: 1 }
+    );
+    assert_eq!(recover(&*fake, &journal).unwrap(), 1);
+}

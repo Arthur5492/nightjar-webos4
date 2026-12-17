@@ -367,7 +367,7 @@
     <string name="upscaling_sharpness_value">%1$d%%</string>
     <string name="upscaling_direct">Выкл. (прямой вывод)</string>
     <string name="title_vulkan_render">Рендеринг через Vulkan</string>
-    <string name="summary_vulkan_render">Рендерить видео потока через Vulkan для совместимых внешних оверлеев генерации кадров. Добавляет небольшую задержку и отключает масштабирование.</string>
+    <string name="summary_vulkan_render">Включите Vulkan для совместимых оверлеев с генерацией кадров или чтобы попробовать передний буфер. Это отключает масштабирование и может увеличить задержку.</string>
     <string name="vulkan_render_fallback">Рендеринг через Vulkan не используется. %1$s</string>
     <string name="vulkan_reason_pyrowave">Видео PyroWave его не использует.</string>
     <string name="vulkan_reason_api">Требуется Android 10 или новее.</string>
@@ -737,4 +737,16 @@
     <string name="stream_battery_hint_title">Оптимизация батареи включена</string>
     <string name="webui_load_failed_body">Проверьте, что ПК включён, его стриминговое приложение запущено и это устройство находится в той же сети. Затем повторите попытку.</string>
     <string name="webui_load_failed_title">Не удалось загрузить веб-интерфейс ПК</string>
+    <string name="title_decoder_cpu_warmup">Прогрев процессора для декодирования</string>
+    <string name="summary_decoder_cpu_warmup">Если при простое процессора декодирование замедляется, попробуйте режим «Лёгкий». На высоких уровнях устройство сильнее греется и быстрее разряжается, поэтому прогрев приостанавливается при высокой температуре или в режиме энергосбережения.</string>
+    <string name="decoder_cpu_warmup_off">Выкл.</string>
+    <string name="decoder_cpu_warmup_light">Лёгкий</string>
+    <string name="decoder_cpu_warmup_balanced">Сбалансированный</string>
+    <string name="decoder_cpu_warmup_strong">Сильный</string>
+    <string name="decoder_cpu_warmup_sustained">Постоянно (быстрый разряд батареи)</string>
+    <string name="title_vulkan_front_buffer">Передний буфер Vulkan</string>
+    <string name="summary_vulkan_front_buffer">В режиме «Минимальная задержка» с PyroWave или «Рендеринг через Vulkan» кадры рисуются прямо на экране. Отключите, если видите разрывы изображения или используете оверлей для генерации кадров.</string>
+    <string name="vulkan_front_buffer_unavailable">Передний буфер недоступен для этого потока. Используется обычный вывод Vulkan.</string>
+    <string name="title_phase_lock">Фазовая синхронизация экрана</string>
+    <string name="summary_phase_lock">Передаёт совместимому ПК тайминг обновления экрана, чтобы кадры приходили прямо перед выводом, снижая задержку и рывки без дополнительного буфера. Оставьте включённой, если частота обновления экрана стабильна.</string>
 </resources>

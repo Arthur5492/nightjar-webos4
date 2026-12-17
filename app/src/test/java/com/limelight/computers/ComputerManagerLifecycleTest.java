@@ -526,10 +526,13 @@ public class ComputerManagerLifecycleTest {
             Manager service = controller.get();
             try {
                 ComputerDetails details = new ComputerDetails();
-                details.uuid = "nv-host";
-                details.localAddress = new ComputerDetails.AddressTuple("127.0.0.1", srv.port);
+                // A manual connection can teach us a LAN address. A confirmed local
+                // address takes precedence over LocalIP (PollSavesOnlyChangesTest).
+                details.manualAddress = new ComputerDetails.AddressTuple("127.0.0.1", srv.port);
 
                 assertTrue(service.pollComputer(details));
+                assertEquals("nv-host", details.uuid);
+                assertEquals(details.manualAddress, details.activeAddress);
                 assertEquals(new ComputerDetails.AddressTuple("192.168.1.50", srv.port), details.localAddress);
                 assertTrue(details.sessionIdle);
                 assertTrue(details.nvidiaServer);
@@ -783,6 +786,84 @@ public class ComputerManagerLifecycleTest {
         } finally {
             release.countDown();
             stuckEvents.join(2000);
+        }
+    }
+
+    @Test
+    public void getComputerWithNullUuidAndWaitForHostManagerReadyWorkWithoutDiscoveryBinding() throws Exception {
+        ComputerDetails stored = new ComputerDetails();
+        stored.uuid = "no-discovery-pc";
+        stored.name = "Workstation";
+        seedHost(stored);
+
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        Manager service = controller.get();
+        ComputerManagerService.ComputerManagerBinder binder =
+                (ComputerManagerService.ComputerManagerBinder) service.onBind(null);
+        try {
+            assertTrue("waitForHostManagerReady succeeds when DiscoveryService is unbound", binder.waitForHostManagerReady());
+            Object lock = ReflectionHelpers.getField(service, "hostManagerLock");
+            long originalHandle = ReflectionHelpers.getField(service, "hostManagerHandle");
+            ReflectionHelpers.setField(service, "hostManagerInitStarted", true);
+            ReflectionHelpers.setField(service, "hostManagerInitDone", false);
+            ReflectionHelpers.setField(service, "hostManagerHandle", 0L);
+
+            long startNs = System.nanoTime();
+            assertNull("getComputer(null) returns immediately without blocking on init", binder.getComputer(null));
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs) < 200);
+
+            synchronized (lock) {
+                ReflectionHelpers.setField(service, "hostManagerHandle", originalHandle);
+                ReflectionHelpers.setField(service, "hostManagerInitDone", true);
+                lock.notifyAll();
+            }
+            assertNotNull(binder.getComputer("no-discovery-pc"));
+            assertNotNull(binder.getUniqueId());
+        } finally {
+            controller.destroy();
+        }
+    }
+
+    @Test
+    public void serviceDestroyCleansUpAwaitingCapsEntryAndDropsServiceReference() throws Exception {
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        Manager service = controller.get();
+        com.limelight.nativeapi.HubSyncController.ClientFactory factory =
+                ReflectionHelpers.getField(service, "hubSyncClients");
+        ComputerDetails details = new ComputerDetails();
+        details.uuid = "awaiting-caps-leak-test";
+        details.state = ComputerDetails.State.ONLINE;
+        details.pairState = com.limelight.nvstream.http.PairingManager.PairState.PAIRED;
+        details.caps = TestHosts.caps(TestHosts.serverInfo("rubylight-serverinfo.xml")
+                .replace("</root>", "<NativeApiVersion>1</NativeApiVersion></root>"));
+        com.limelight.nativeapi.KnownCapabilities.forget(details.uuid);
+        try {
+            com.limelight.nativeapi.HubSyncController.onHostOnline(service, details, factory);
+            Map<?, ?> awaiting = ReflectionHelpers.getStaticField(
+                    com.limelight.nativeapi.HubSyncController.class, "AWAITING_CAPS");
+            assertTrue("Online host without KnownCapabilities queues into AWAITING_CAPS",
+                    awaiting.containsKey(details.uuid));
+
+            controller.destroy();
+            assertFalse("Service destroy removes its AWAITING_CAPS entry",
+                    awaiting.containsKey(details.uuid));
+            assertNull("Cleared HubSyncClientFactory refuses new clients after destroy",
+                    factory.create(details));
+
+            // Verify HubSyncClientFactory does not strongly retain a garbage-collected Service even if kept externally.
+            Manager ephemeral = new Manager();
+            java.lang.ref.WeakReference<Manager> ephemeralRef = new java.lang.ref.WeakReference<>(ephemeral);
+            com.limelight.nativeapi.HubSyncController.ClientFactory ephemeralFactory =
+                    ReflectionHelpers.getField(ephemeral, "hubSyncClients");
+            ephemeral = null;
+            for (int i = 0; i < 8 && ephemeralRef.get() != null; i++) {
+                System.gc();
+                Thread.sleep(10);
+            }
+            assertNull("HubSyncClientFactory must not strongly retain ComputerManagerService", ephemeralRef.get());
+            assertNull(ephemeralFactory.create(details));
+        } finally {
+            com.limelight.nativeapi.HubSyncController.forget(RuntimeEnvironment.getApplication(), details.uuid);
         }
     }
 }

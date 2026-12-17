@@ -47,30 +47,36 @@ use nightjar_core::video::FrameType;
 #[cfg(target_os = "linux")]
 use super::Decoded;
 use super::Shared;
+use super::native_common::{H264HevcParsers, dmabuf_rung_eligible, native_codec_of};
 #[cfg(target_os = "linux")]
-use super::lock;
-use crate::native_decode::{Codec, HevcParser, Parser};
+use super::native_common::{
+    Parsed, arm_stall_since, check_stall, codec_label, finish_rebuild, frame_pts,
+    is_eight_bit_420_h264_hevc, meta_color_range, meta_color_space, meta_color_trc,
+    note_decoded_progress, parsed_coded_size, parsed_display_size, parsed_is_keyframe, parsed_sei,
+    parsed_transfer_characteristics, pipeline_full_status, record_decode_window, visible_crop,
+};
+use crate::native_decode::Codec;
 
-/// Maximum time without any decoded output while frames are being submitted before
-/// declaring the native session stalled and falling back to FFmpeg (the VT/Vulkan bound).
-#[allow(dead_code)]
-const SILENT_STALL_US: u64 = 1_500_000;
-
-/// The `color_trc` a V4L2 picture's meta carries for its parsed VUI transfer
-/// (mirroring the D3D12 rung): the signalled value — 18 for HLG (ARIB STD-B67),
-/// so the presenter's HLG route (`hdr && color_trc == TRC_HLG`) fires — or 0
-/// (unspecified) when the bitstream describes no colour.
-#[allow(dead_code)]
-pub(super) fn meta_color_trc(transfer: Option<u32>) -> i32 {
-    transfer.map_or(0, |t| t as i32)
-}
-
-/// Arms the silent-stall clock unless it is already armed: the first submit that
-/// cannot produce output starts the 1.5 s bound, later ones do not restart it (the
-/// `vk_direct` semantics). Pure so the arming rule tests on any host.
-#[allow(dead_code)]
-pub(super) fn arm_stall(since: Option<u64>, started_us: u64) -> Option<u64> {
-    since.or(Some(started_us))
+/// Remaining `poll(2)` timeout (ms) while draining the capture queue after queueing an access
+/// unit: matches FFmpeg's `async_wait_us` bounded wait (`half a frame`, capped at 8 ms) until
+/// this submit's own picture arrives (`got_own`), then drops to `0` ms for non-blocking drain.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn drain_poll_timeout_ms(
+    wait_for_own: bool,
+    got_own: bool,
+    fps_millihz: u32,
+    elapsed_us: u64,
+) -> i32 {
+    if !wait_for_own || got_own {
+        return 0;
+    }
+    let budget_us = super::ffmpeg::async_wait_us(fps_millihz);
+    let remaining_us = budget_us.saturating_sub(elapsed_us);
+    if remaining_us == 0 {
+        0
+    } else {
+        remaining_us.div_ceil(1_000).min(i32::MAX as u64) as i32
+    }
 }
 
 /// Whether a V4L2 session failure is the capture format moving under the open
@@ -80,7 +86,7 @@ pub(super) fn arm_stall(since: Option<u64>, started_us: u64) -> Option<u64> {
 /// a session refuses at open/queue (empty AU, unsupported shape), which a fresh
 /// session refuses again. The driver's own coded-size check is the second
 /// parameter-change signal and needs no classifier (it compares whole values).
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn rebuild_kind(
     error: &crate::native_decode::v4l2_decode::V4l2DecodeError,
 ) -> super::RebuildKind {
@@ -97,7 +103,7 @@ pub(super) fn rebuild_kind(
 /// branch exists only there, so — mirroring `vk_direct::presenter_wired` — the rung is
 /// wired exactly where the presenting entry is (the call site additionally requires
 /// this pipeline's `dmabuf` flag: the OpenGL renderer that imports).
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn presenter_wired() -> bool {
     cfg!(target_os = "linux")
 }
@@ -111,7 +117,8 @@ pub(super) fn presenter_wired() -> bool {
 /// decoder requested (`Hardware::Auto`): an explicit VAAPI/Software (or any other
 /// single-backend) choice is the user's selection and this rung must never override
 /// it, mirroring the Vulkan rung's `Auto` requirement in `setup_with_notice`.
-#[allow(dead_code, clippy::too_many_arguments)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rung_eligible(
     native_on: bool,
     codec: Codec,
@@ -123,19 +130,21 @@ pub(super) fn rung_eligible(
     device_found: bool,
     auto_hardware: bool,
 ) -> bool {
-    native_on
-        && matches!(codec, Codec::H264 | Codec::Hevc)
-        && !ten_bit
-        && !chroma444
-        && chroma_packing == 0
-        && !refused
-        && presenter_ready
-        && device_found
-        && auto_hardware
+    dmabuf_rung_eligible(
+        native_on,
+        codec,
+        ten_bit,
+        chroma444,
+        chroma_packing,
+        refused,
+        presenter_ready,
+        device_found,
+        auto_hardware,
+    )
 }
 
 /// The decoder name the rung announces.
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn decoder_name(codec: Codec) -> &'static str {
     match codec {
         Codec::H264 => "h264 v4l2 (direct)",
@@ -145,7 +154,7 @@ pub(super) fn decoder_name(codec: Codec) -> &'static str {
 }
 
 /// Whether a V4L2 M2M decoder node offering `codec` -> NV12 exists (the rung's probe,
-/// `v4l2_decode::probe_all` over `/dev/video0..16`): the rung preempts FFmpeg's order
+/// `v4l2_decode::probe_all` over `/dev/video*`): the rung preempts FFmpeg's order
 /// only when this finds a device. Linux-only ioctls; false everywhere else.
 #[cfg(target_os = "linux")]
 pub(super) fn probe_found(codec: Codec) -> bool {
@@ -155,81 +164,9 @@ pub(super) fn probe_found(codec: Codec) -> bool {
 
 /// Non-Linux: no V4L2 node can be probed (see [`probe_found`]).
 #[cfg(not(target_os = "linux"))]
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn probe_found(_codec: Codec) -> bool {
     false
-}
-
-/// The stream's codec as the native parsers see it (the FFmpeg ladder's `codec_of`).
-fn native_codec_of(setup: &VideoSetup) -> Codec {
-    match super::ffmpeg::codec_of(setup) {
-        crate::media::Codec::H264 => Codec::H264,
-        crate::media::Codec::Hevc => Codec::Hevc,
-        crate::media::Codec::Av1 => Codec::Av1,
-    }
-}
-
-/// The Phase 1 parser behind a sole-owner move: its cros-codecs SPS/PPS cache is `Rc`,
-/// so the parser itself is not `Send`, but it is only ever touched through `&mut` by
-/// the one decoder thread that owns it — moving the whole value transfers that sole
-/// ownership (as in `vk_direct`).
-#[allow(dead_code)]
-struct SendParser(Parser);
-
-// SAFETY: see the type doc; no `Rc` clone is ever shared across threads.
-unsafe impl Send for SendParser {}
-
-/// The HEVC parser behind the same sole-owner move.
-#[allow(dead_code)]
-struct SendHevcParser(HevcParser);
-
-// SAFETY: see `SendParser`; no `Rc` clone is ever shared across threads.
-unsafe impl Send for SendHevcParser {}
-
-/// One parsed access unit, codec-shaped as its parser produced it. Both payloads are
-/// boxed: the parser info structs are far larger than a pointer, and inline variants
-/// would inflate every `Parsed` (and every `Pending` carrying one) to the largest.
-#[cfg(target_os = "linux")]
-#[derive(Clone)]
-enum Parsed {
-    H264(Box<crate::native_decode::PictureInfo>),
-    Hevc(Box<crate::native_decode::HevcPictureInfo>),
-}
-
-/// The parsed access unit's signalled transfer characteristics, when its colour
-/// description is present: the rung's only colour-transfer source (the
-/// negotiated `VideoSetup` carries none), carried into each picture's meta at
-/// drain time (`meta_color_trc`).
-#[cfg(target_os = "linux")]
-fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
-    match parsed {
-        Parsed::H264(info) => info
-            .params
-            .h264
-            .as_ref()
-            .and_then(|h264| h264.vui.as_ref())
-            .and_then(|vui| {
-                vui.colour_description_present_flag
-                    .then_some(u32::from(vui.transfer_characteristics))
-            }),
-        Parsed::Hevc(info) => info.params.vui.as_ref().and_then(|vui| {
-            vui.colour_description_present_flag
-                .then_some(vui.transfer_characteristics)
-        }),
-    }
-}
-
-/// Whether this access unit may open a fresh session: the parsed picture is an
-/// IDR, or the host signalled the frame as IDR (`FrameType::Idr` is the only
-/// keyframe marker the host carries). A fresh session needs exactly what a
-/// keyframe carries — the new parameter sets and no reference to older pictures.
-#[cfg(target_os = "linux")]
-fn parsed_is_keyframe(parsed: &Parsed, frame_type: FrameType) -> bool {
-    frame_type == FrameType::Idr
-        || match parsed {
-            Parsed::H264(info) => info.is_idr,
-            Parsed::Hevc(info) => info.is_idr,
-        }
 }
 
 /// An access unit queued on the OUTPUT queue and not yet matched by a dequeued
@@ -259,13 +196,12 @@ struct OpenedKey {
 /// Live native V4L2 decoder state owned by [`super::Decoder`]. The first access unit
 /// that parses opens the session; until then non-IDR pictures are dropped asking for
 /// a key frame, as the other drivers' session-less states do.
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) struct V4l2Direct {
     setup: VideoSetup,
     shared: Arc<Shared>,
     codec: Codec,
-    parser: SendParser,
-    hevc_parser: SendHevcParser,
+    parsers: H264HevcParsers,
     #[cfg(target_os = "linux")]
     session: Option<crate::native_decode::v4l2_decode::Session>,
     /// The (coded size, profile/level controls) the session was opened or last
@@ -284,7 +220,7 @@ pub(super) struct V4l2Direct {
     rebuilds: u64,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl V4l2Direct {
     pub(super) fn new(setup: VideoSetup, shared: Arc<Shared>) -> Self {
         let last_decoded_count = shared.counters.decoded.load(Ordering::Relaxed);
@@ -293,8 +229,7 @@ impl V4l2Direct {
             setup,
             shared,
             codec,
-            parser: SendParser(Parser::new()),
-            hevc_parser: SendHevcParser(HevcParser::new()),
+            parsers: H264HevcParsers::new(),
             #[cfg(target_os = "linux")]
             session: None,
             #[cfg(target_os = "linux")]
@@ -338,34 +273,161 @@ impl V4l2Direct {
         self.session = None;
         self.opened_key = None;
         self.pending.clear();
-        match self.codec {
-            Codec::H264 => self.parser = SendParser(Parser::new()),
-            Codec::Hevc => self.hevc_parser = SendHevcParser(HevcParser::new()),
-            Codec::Av1 => {}
-        }
+        self.parsers.reset(self.codec);
         self.last_decoded_count = self.shared.counters.decoded.load(Ordering::Relaxed);
-        self.stall_since_us = None;
-        self.said_full = false;
-        self.rebuilds = self.rebuilds.saturating_add(1);
-        super::bump_decoder_generation();
+        finish_rebuild(&mut self.stall_since_us, &mut self.said_full, &mut self.rebuilds);
+    }
+
+    fn push_pending_from_frame(&mut self, parsed: &Parsed, frame: &Frame, started: u64) {
+        self.pending.push_back(Pending {
+            parsed: parsed.clone(),
+            number: frame.number,
+            rtp: frame.rtp_timestamp,
+            receive_us: frame.receive_time_us,
+            enqueue_us: frame.enqueue_time_us,
+            input_us: started,
+            host_latency: frame.host_processing_latency,
+            capture_start_host_us: frame.capture_start_host_us,
+        });
+    }
+
+    /// Drains ready capture pictures (polling up to `async_wait_us` when `wait_for_own` is
+    /// true until `target_number` arrives). Returns `(decoded_any, rebuild_after_drain)`.
+    fn drain_pictures(
+        &mut self,
+        target_number: u32,
+        is_keyframe: bool,
+        rebuilt: bool,
+        wait_for_own: bool,
+    ) -> Result<(bool, bool), String> {
+        use crate::media::{Picture, V4l2Meta};
+
+        let fps_millihz = self.shared.fps_millihz.load(Ordering::Relaxed).max(1);
+        let drain_started = std::time::Instant::now();
+        let mut decoded_any = false;
+        let mut got_own = false;
+        let mut rebuild_after_drain = false;
+
+        loop {
+            let elapsed_us = drain_started
+                .elapsed()
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let timeout_ms = drain_poll_timeout_ms(wait_for_own, got_own, fps_millihz, elapsed_us);
+            let next = self
+                .session
+                .as_ref()
+                .expect("opened above")
+                .wait_next_picture(timeout_ms);
+            let decoded = match next {
+                Ok(Some(decoded)) => decoded,
+                Ok(None) => break,
+                Err(error) => {
+                    if !rebuilt && super::rebuild_decision(rebuild_kind(&error), is_keyframe) {
+                        eprintln!(
+                            "nightjar: native V4L2 capture format changed mid-stream ({error}) on a keyframe; rebuilding the session and retrying this access unit once"
+                        );
+                        rebuild_after_drain = true;
+                        break;
+                    }
+                    self.shared
+                        .counters
+                        .decode_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(format!("native V4L2 dequeue failed: {error}"));
+                }
+            };
+            let Some(pending) = self.pending.pop_front() else {
+                self.shared
+                    .counters
+                    .decode_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                drop(decoded);
+                return Err(
+                    "native V4L2 produced a picture with no queued access unit to attribute it to"
+                        .into(),
+                );
+            };
+            if (target_number.wrapping_sub(pending.number) as i32) <= 0 {
+                got_own = true;
+            }
+            let ready = session::now_us();
+            let counters = &self.shared.counters;
+            counters.decoded.fetch_add(1, Ordering::Relaxed);
+            counters.record_decode_us(ready.saturating_sub(pending.input_us));
+            record_decode_window(&self.shared, pending.enqueue_us, pending.input_us, ready);
+            self.stall_since_us = None;
+            decoded_any = true;
+
+            let (p_display_w, p_display_h) = parsed_display_size(&pending.parsed);
+            let (p_coded_w, p_coded_h) = parsed_coded_size(&pending.parsed);
+            let sei = parsed_sei(&pending.parsed);
+            let transfer = parsed_transfer_characteristics(&pending.parsed);
+            let setup = self.setup;
+            let pts = frame_pts(pending.number, pending.rtp);
+            let (width, height) = (
+                i32::try_from(p_display_w).unwrap_or(setup.width),
+                i32::try_from(p_display_h).unwrap_or(setup.height),
+            );
+            let (lease_w, lease_h) = decoded.lease.coded_size();
+            let (coded_width, coded_height) = (
+                i32::try_from(lease_w)
+                    .unwrap_or_else(|_| i32::try_from(p_coded_w).unwrap_or(width)),
+                i32::try_from(lease_h)
+                    .unwrap_or_else(|_| i32::try_from(p_coded_h).unwrap_or(height)),
+            );
+            let visible = visible_crop(width, height, coded_width, coded_height);
+            let meta = V4l2Meta {
+                width,
+                height,
+                coded_width,
+                coded_height,
+                ten_bit: decoded.lease.capture_fourcc()
+                    == crate::native_decode::v4l2_decode::PIX_FMT_P010,
+                pts,
+                color_space: meta_color_space(&setup),
+                color_range: meta_color_range(&setup),
+                // The AU's parsed VUI transfer (18 for HLG), so the presenter's
+                // HLG route can fire; undescribed reads as 0.
+                color_trc: meta_color_trc(transfer),
+                centred_chroma: false,
+                hdr10_plus_peak: sei.hdr10_plus_peak,
+                dolby_vision: sei.dolby_vision,
+                session_generation: decoded.lease.generation(),
+            };
+            self.shared.queue(Decoded {
+                picture: Picture::V4l2Video {
+                    lease: decoded.lease,
+                    meta,
+                },
+                setup,
+                rtp: pending.rtp,
+                number: pending.number,
+                receive_us: pending.receive_us,
+                enqueue_us: pending.enqueue_us,
+                input_us: pending.input_us,
+                ready_us: ready,
+                host_latency: pending.host_latency,
+                capture_start_host_us: pending.capture_start_host_us,
+                early: 0,
+                first_block_us: 0,
+                visible,
+            });
+        }
+        Ok((decoded_any, rebuild_after_drain))
     }
 
     fn submit_frame_linux(&mut self, frame: &Frame) -> Result<DecodeStatus, String> {
-        use crate::media::{Picture, V4l2Meta};
         use crate::native_decode::v4l2_decode::{Session, SessionParams, V4l2DecodeError};
-        use nightjar_core::sdp::COLOR_RANGE_FULL;
 
         let now_us = session::now_us();
         let decoded_now = self.shared.counters.decoded.load(Ordering::Relaxed);
-        if decoded_now != self.last_decoded_count {
-            self.last_decoded_count = decoded_now;
-            self.stall_since_us = None;
-        }
-        if let Some(since) = self.stall_since_us
-            && now_us.saturating_sub(since) >= SILENT_STALL_US
-        {
-            return Err("native V4L2 video produced no decoded frames within 1.5 s".into());
-        }
+        note_decoded_progress(
+            &mut self.last_decoded_count,
+            &mut self.stall_since_us,
+            decoded_now,
+        );
+        check_stall(self.stall_since_us, now_us, "native V4L2 video")?;
 
         let started = session::now_us();
         // Parse -> open/flush -> queue -> drain, retried exactly once after an
@@ -379,24 +441,13 @@ impl V4l2Direct {
         // stall arm after the loop (they were produced).
         let mut decoded_any = false;
         'attempt: loop {
-            let parsed_result: Result<Parsed, crate::native_decode::ParseError> = match self.codec {
-                Codec::H264 => self
-                    .parser
-                    .0
-                    .parse_access_unit(Codec::H264, frame.data())
-                    .map(|info| Parsed::H264(Box::new(info))),
-                Codec::Hevc => self
-                    .hevc_parser
-                    .0
-                    .parse_access_unit(frame.data())
-                    .map(|info| Parsed::Hevc(Box::new(info))),
-                Codec::Av1 => {
-                    return Err(
+            if self.codec == Codec::Av1 {
+                return Err(
                     "native V4L2 decoder requested but AV1 is not supported (H.264/HEVC only); falling back to FFmpeg"
                         .into(),
                 );
-                }
-            };
+            }
+            let parsed_result = self.parsers.parse_access_unit(self.codec, frame.data());
             let parsed = match parsed_result {
                 Ok(parsed) => parsed,
                 Err(error) => {
@@ -405,9 +456,7 @@ impl V4l2Direct {
                         // (`!rebuilt`: a fresh parser that cannot re-parse the retry AU
                         // has spent the one rebuild — that is the sticky fallback below,
                         // not another pictureless wait for a keyframe.)
-                        if self.stall_since_us.is_none() {
-                            self.stall_since_us = Some(started);
-                        }
+                        arm_stall_since(&mut self.stall_since_us, started);
                         return Ok(DecodeStatus::NeedIdr);
                     }
                     self.shared
@@ -416,10 +465,7 @@ impl V4l2Direct {
                         .fetch_add(1, Ordering::Relaxed);
                     return Err(format!(
                         "native V4L2 {} could not parse the access unit: {error}",
-                        match self.codec {
-                            Codec::Hevc => "HEVC",
-                            _ => "H.264",
-                        }
+                        codec_label(self.codec)
                     ));
                 }
             };
@@ -429,27 +475,7 @@ impl V4l2Direct {
             // 8-bit 4:2:0 only: the rung admits nothing else (the EGL importer takes NV12
             // layers), so a stream outside that shape parsed here refuses visibly and is
             // never copied through another path.
-            let eight_bit_420 = match &parsed {
-                Parsed::H264(info) => {
-                    info.params.chroma_format_idc == 1
-                        && matches!(
-                            (info.params.bit_depth_luma, info.params.bit_depth_chroma),
-                            (8, 8)
-                        )
-                }
-                Parsed::Hevc(info) => {
-                    info.params.chroma_format_idc == 1
-                        && !info.params.separate_colour_plane_flag
-                        && matches!(
-                            (
-                                info.params.bit_depth_luma_minus8,
-                                info.params.bit_depth_chroma_minus8
-                            ),
-                            (0, 0)
-                        )
-                }
-            };
-            if !eight_bit_420 {
+            if !is_eight_bit_420_h264_hevc(&parsed) {
                 self.shared
                     .counters
                     .decode_errors
@@ -462,6 +488,12 @@ impl V4l2Direct {
             let params = match &parsed {
                 Parsed::H264(info) => SessionParams::h264(&info.params),
                 Parsed::Hevc(info) => SessionParams::hevc(&info.params),
+                Parsed::Av1(_) => {
+                    return Err(
+                        "native V4L2 decoder requested but AV1 is not supported (H.264/HEVC only); falling back to FFmpeg"
+                            .into(),
+                    );
+                }
             }
             .map_err(|error| format!("native V4L2 session parameters refused: {error}"))?;
             let key = OpenedKey {
@@ -478,9 +510,7 @@ impl V4l2Direct {
                     decoder_name(self.codec),
                     session.path()
                 );
-                if self.stall_since_us.is_none() {
-                    self.stall_since_us = Some(started);
-                }
+                arm_stall_since(&mut self.stall_since_us, started);
                 self.opened_key = Some(key);
                 self.session = Some(session);
             } else if self.opened_key != Some(key) {
@@ -529,41 +559,61 @@ impl V4l2Direct {
                 );
             }
 
-            let session = self.session.as_ref().expect("opened above");
-            let queued = match session.queue_picture(frame.data(), frame.enqueue_time_us as i64) {
+            let is_keyframe = parsed_is_keyframe(&parsed, frame.frame_type);
+            let queue_result = self
+                .session
+                .as_ref()
+                .expect("opened above")
+                .queue_picture(frame.data(), frame.enqueue_time_us as i64);
+            let queued = match queue_result {
                 Ok(()) => {
-                    self.pending.push_back(Pending {
-                        parsed: parsed.clone(),
-                        number: frame.number,
-                        rtp: frame.rtp_timestamp,
-                        receive_us: frame.receive_time_us,
-                        enqueue_us: frame.enqueue_time_us,
-                        input_us: started,
-                        host_latency: frame.host_processing_latency,
-                        capture_start_host_us: frame.capture_start_host_us,
-                    });
+                    self.push_pending_from_frame(&parsed, frame, started);
                     true
                 }
                 Err(V4l2DecodeError::PipelineFull) => {
-                    // Every output buffer is still in the driver (or every capture buffer
-                    // is leased): drop this AU counted, the next one retries. The AU never
-                    // entered the session; if later frames reference it the driver says so
-                    // (a flagged capture buffer or a stall) and the rung falls back.
-                    self.shared
-                        .counters
-                        .replaced
-                        .fetch_add(1, Ordering::Relaxed);
-                    // No output buffer is free, so this submit may produce nothing: arm the
-                    // stall bound (1.5 s, vk_direct semantics) unless it already runs. The
-                    // drain below may still recover a picture and clear it again.
-                    self.stall_since_us = arm_stall(self.stall_since_us, started);
-                    if !self.said_full {
-                        self.said_full = true;
-                        eprintln!(
-                            "nightjar: native V4L2: every driver buffer is still queued or shown, dropping this frame (counted, not repeated)"
-                        );
+                    // Reclaim a queued picture from the presenter backlog and drain any
+                    // finished capture pictures before retrying queue_picture once.
+                    let _ = self.shared.evict_oldest();
+                    let (drained, rebuild_now) =
+                        self.drain_pictures(frame.number, is_keyframe, rebuilt, false)?;
+                    decoded_any |= drained;
+                    if rebuild_now {
+                        self.reset_for_rebuild();
+                        rebuilt = true;
+                        continue 'attempt;
                     }
-                    false
+                    let retry = self
+                        .session
+                        .as_ref()
+                        .expect("opened above")
+                        .queue_picture(frame.data(), frame.enqueue_time_us as i64);
+                    match retry {
+                        Ok(()) => {
+                            self.push_pending_from_frame(&parsed, frame, started);
+                            true
+                        }
+                        Err(V4l2DecodeError::PipelineFull) => {
+                            self.shared
+                                .counters
+                                .replaced
+                                .fetch_add(1, Ordering::Relaxed);
+                            arm_stall_since(&mut self.stall_since_us, started);
+                            if !self.said_full {
+                                self.said_full = true;
+                                eprintln!(
+                                    "nightjar: native V4L2: every driver buffer is still queued or shown, dropping this frame (counted, not repeated)"
+                                );
+                            }
+                            return Ok(pipeline_full_status(false));
+                        }
+                        Err(error) => {
+                            self.shared
+                                .counters
+                                .decode_errors
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Err(format!("native V4L2 queue failed: {error}"));
+                        }
+                    }
                 }
                 Err(error) => {
                     self.shared
@@ -573,156 +623,10 @@ impl V4l2Direct {
                     return Err(format!("native V4L2 queue failed: {error}"));
                 }
             };
-            let _ = queued;
 
-            // Drain every picture the driver has finished (display order, FIFO attribution).
-            // A `SourceChanged` on a keyframe sets `rebuild_after_drain` and breaks
-            // out; the reset itself runs after this loop, where the `session`
-            // borrow above is no longer live (a whole-`self` reset cannot run
-            // while that borrow is held for the drain loop).
-            let mut rebuild_after_drain = false;
-            loop {
-                let decoded = match session.try_next_picture() {
-                    Ok(Some(decoded)) => decoded,
-                    Ok(None) => break,
-                    Err(error) => {
-                        // In-rung rebuild, once: the capture format moved under the
-                        // open session and this AU is a keyframe carrying the new
-                        // parameters — drop the session (and the FIFO attribution
-                        // with it) and retry this AU on a fresh session. Pictures
-                        // already queued to the presenter this submit stay queued;
-                        // `decoded_any` keeps their stall credit. Anything else —
-                        // a non-keyframe, or a second failure after the rebuild —
-                        // is the sticky fallback exactly as before.
-                        if !rebuilt
-                            && super::rebuild_decision(
-                                rebuild_kind(&error),
-                                parsed_is_keyframe(&parsed, frame.frame_type),
-                            )
-                        {
-                            eprintln!(
-                                "native V4L2 capture format changed mid-stream ({error}) on a keyframe; rebuilding the session and retrying this access unit once"
-                            );
-                            rebuild_after_drain = true;
-                            break;
-                        }
-                        self.shared
-                            .counters
-                            .decode_errors
-                            .fetch_add(1, Ordering::Relaxed);
-                        return Err(format!("native V4L2 dequeue failed: {error}"));
-                    }
-                };
-                let Some(pending) = self.pending.pop_front() else {
-                    self.shared
-                        .counters
-                        .decode_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    drop(decoded);
-                    return Err(
-                    "native V4L2 produced a picture with no queued access unit to attribute it to"
-                        .into(),
-                );
-                };
-                let ready = session::now_us();
-                let counters = &self.shared.counters;
-                counters.decoded.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .decode_us_total
-                    .fetch_add(ready.saturating_sub(pending.input_us), Ordering::Relaxed);
-                let fps_millihz = self.shared.fps_millihz.load(Ordering::Relaxed).max(1);
-                let mut timing = lock(&self.shared.decode_window);
-                if timing.samples == 0 {
-                    timing.first_us = ready;
-                }
-                timing.last_us = ready;
-                timing.samples += 1;
-                timing.queue_us += pending.input_us.saturating_sub(pending.enqueue_us);
-                let budget_us = 2_000_000_000 / u64::from(fps_millihz);
-                timing.late += u32::from(ready.saturating_sub(pending.enqueue_us) >= budget_us);
-                drop(timing);
-                self.stall_since_us = None;
-                decoded_any = true;
-
-                let (p_display_w, p_display_h, p_coded_w, p_coded_h, sei, transfer) =
-                    match &pending.parsed {
-                        Parsed::H264(info) => (
-                            info.params.display_width,
-                            info.params.display_height,
-                            info.params.coded_width,
-                            info.params.coded_height,
-                            &info.sei,
-                            parsed_transfer_characteristics(&pending.parsed),
-                        ),
-                        Parsed::Hevc(info) => (
-                            info.params.display_width,
-                            info.params.display_height,
-                            info.params.coded_width,
-                            info.params.coded_height,
-                            &info.sei,
-                            parsed_transfer_characteristics(&pending.parsed),
-                        ),
-                    };
-                let setup = self.setup;
-                let pts = (i64::from(pending.number) << 32) | i64::from(pending.rtp);
-                let (width, height) = (
-                    i32::try_from(p_display_w).unwrap_or(setup.width),
-                    i32::try_from(p_display_h).unwrap_or(setup.height),
-                );
-                let (lease_w, lease_h) = decoded.lease.coded_size();
-                let (coded_width, coded_height) = (
-                    i32::try_from(lease_w)
-                        .unwrap_or_else(|_| i32::try_from(p_coded_w).unwrap_or(width)),
-                    i32::try_from(lease_h)
-                        .unwrap_or_else(|_| i32::try_from(p_coded_h).unwrap_or(height)),
-                );
-                let visible = (width < coded_width || height < coded_height)
-                    .then_some((width.max(0), height.max(0)));
-                let meta = V4l2Meta {
-                    width,
-                    height,
-                    coded_width,
-                    coded_height,
-                    ten_bit: decoded.lease.capture_fourcc()
-                        == crate::native_decode::v4l2_decode::PIX_FMT_P010,
-                    pts,
-                    color_space: match setup.color_space {
-                        nightjar_core::sdp::COLORSPACE_REC_601 => 5,
-                        nightjar_core::sdp::COLORSPACE_REC_2020 => 9,
-                        _ => 1,
-                    },
-                    color_range: if setup.color_range == COLOR_RANGE_FULL {
-                        2
-                    } else {
-                        1
-                    },
-                    // The AU's parsed VUI transfer (18 for HLG), so the presenter's
-                    // HLG route can fire; undescribed reads as 0.
-                    color_trc: meta_color_trc(transfer),
-                    centred_chroma: false,
-                    hdr10_plus_peak: sei.hdr10_plus_peak,
-                    dolby_vision: sei.dolby_vision,
-                    session_generation: decoded.lease.generation(),
-                };
-                self.shared.queue(Decoded {
-                    picture: Picture::V4l2Video {
-                        lease: decoded.lease,
-                        meta,
-                    },
-                    setup,
-                    rtp: pending.rtp,
-                    number: pending.number,
-                    receive_us: pending.receive_us,
-                    enqueue_us: pending.enqueue_us,
-                    input_us: pending.input_us,
-                    ready_us: ready,
-                    host_latency: pending.host_latency,
-                    capture_start_host_us: pending.capture_start_host_us,
-                    early: 0,
-                    first_block_us: 0,
-                    visible,
-                });
-            }
+            let (drained, rebuild_after_drain) =
+                self.drain_pictures(frame.number, is_keyframe, rebuilt, queued)?;
+            decoded_any |= drained;
             if rebuild_after_drain {
                 self.reset_for_rebuild();
                 rebuilt = true;
@@ -730,12 +634,11 @@ impl V4l2Direct {
             }
             break;
         }
-        // The driver finished nothing this submit (reorder delay, or every buffer
-        // leased/in-driver from the PipelineFull arm above): keep the 1.5 s stall
+        // The driver finished nothing this submit (reorder delay): keep the 1.5 s stall
         // bound running from the first such submit instead of leaving it disarmed
         // after an earlier picture cleared it.
         if !decoded_any {
-            self.stall_since_us = arm_stall(self.stall_since_us, started);
+            arm_stall_since(&mut self.stall_since_us, started);
         }
         Ok(DecodeStatus::Ok)
     }
@@ -744,6 +647,9 @@ impl V4l2Direct {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::native_common::{
+        SILENT_STALL_US, arm_stall, meta_color_trc, pipeline_full_status,
+    };
 
     #[test]
     fn rung_gate_needs_every_condition() {
@@ -959,6 +865,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn parsed_keyframe_detection_reads_each_codec_shape() {
+        use crate::native_decode::{HevcParser, Parser};
         // Linux-only: `Parsed` exists only there. First AU of each bundled
         // clip is the IDR carrying the parameter sets; the host's own IDR
         // marking also counts on its own. (FrameType is in scope via the
@@ -1011,5 +918,16 @@ mod tests {
             Some(300),
             "after output cleared it, the next no-output submit arms afresh"
         );
+    }
+
+    #[test]
+    fn drain_poll_timeout_bounds_wait_by_frame_budget_and_drops_once_own_arrives() {
+        assert_eq!(drain_poll_timeout_ms(true, false, 60_000, 0), 8);
+        assert_eq!(drain_poll_timeout_ms(true, false, 120_000, 0), 5);
+        assert_eq!(drain_poll_timeout_ms(true, false, 120_000, 4_166), 0);
+        assert_eq!(drain_poll_timeout_ms(true, true, 60_000, 0), 0);
+        assert_eq!(drain_poll_timeout_ms(false, false, 60_000, 0), 0);
+        assert_eq!(pipeline_full_status(true), DecodeStatus::Ok);
+        assert_eq!(pipeline_full_status(false), DecodeStatus::NeedIdr);
     }
 }

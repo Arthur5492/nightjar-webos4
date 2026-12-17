@@ -26,9 +26,10 @@ pub(super) const SECTION_COUNT: usize = 10;
 /// game's or profile's settings list every section they have: they are the detail already.
 pub(super) const RAIL_MAIN: [&str; 5] = [en("Recommended"), en("Controller"), en("Mouse & keyboard"), en("Audio"), en("App")];
 
-/// Whether this section's entry sits behind "More settings" on the main settings.
+/// Whether this section's entry sits behind "More settings" on the main settings. An Apple TV
+/// lists every section: a fold is one more stop for the remote, and its few sections fit.
 pub(super) fn rail_folded(section: &str) -> bool {
-    !RAIL_MAIN.contains(&section)
+    !cfg!(target_os = "tvos") && !RAIL_MAIN.contains(&section)
 }
 
 /// Shared default [`Settings`] instance so per-frame settings rendering and diff checks never
@@ -61,8 +62,8 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
     &[&["width", "height", "native_scale"], &["fps"], &["bitrate_kbps"], &["hdr"], &["hdr_max_brightness"], &["lower_bitrate"], &["mobile_bitrate_kbps"], &["codec"], &["hdr_format"],
         &["prefer_yuv444"], &["sdr_10bit"], &["native_decoders"], &["frame_warp"], &["adaptive_quality"], &["quality_min_short_edge"], &["quality_min_fps"],
         &["hdr_desktop_brightness"], &["rtx_hdr"], &["rtx_video"]],
-    &[&["window_mode"], &["video_scaling"], &["stream_orientation"], &["safe_area_fit"], &["flip_screen"], &["vrr"],
-        &["frame_pacing"], &["vsync"], &["fractional_vsync"],
+    &[&["window_mode"], &["video_scaling"], &["stream_orientation"], &["safe_area_fit"], &["flip_screen"], &["vrr", "vrr_tear_free"],
+        &["frame_pacing"], &["vsync"], &["fractional_vsync"], &["phase_lock"],
         &["upscaling"], &["upscale_sharpness"], &["align_video_top"], &["full_range"],
         &["host_display", "virtual_display"], &["virtual_display_scale"], &["virtual_display_dpi"]],
     // Controller, the controller editor: its main rows, then Controllers, Stream menu and USB.
@@ -85,7 +86,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
     &[&["overlay", "overlay_mode"], &["overlay_position"], &["overlay_opacity"], &["auto_reconnect"],
         &["client_roaming", "roaming_metered"], &["network_grace_ms"], &["jumbo_frames"], &["internet_play"], &["wake_on_lan"], &["hide_connection_warnings"],
         &["compact_overlay_device_info"], &["floating_stream_button"], &["dual_screen"], &["second_screen_width", "second_screen_height"], &["input_only_any_host"], &["wake_relay"]],
-    &[&["theme"], &["language"], &["open_on_start", "console_home"], &["quick_resume"], &["ui_sounds"], &["check_updates"], &["windowed_launcher"], &["minimize_to_tray"], &["home_card_size"],
+    &[&["theme"], &["language"], &["open_on_start", "console_home"], &["quick_resume"], &["ui_sounds"], &["check_updates"], &["windowed_launcher"], &["minimize_to_tray"], &["home_card_size"], &["home_artwork"], &["duo_rail_right"],
         &["show_debug_settings"], &["ui_zoom"], &["high_contrast"], &["reduce_motion"]],
     &[&["graphics_card"], &["renderer"], &["display_output"], &["steamos_dock_vrr_recovery"]],
     &[&["error_correction"],
@@ -100,6 +101,8 @@ pub(super) const RESOLUTIONS: [(u32, u32); 15] = [
     (1280, 800), (1920, 1200), (2560, 1600), (3840, 2400),
     (2560, 1080), (3440, 1440), (5120, 1440),
 ];
+
+pub(super) use crate::config::DUO_RESOLUTION;
 
 /// The Second screen resolution menu after the screen's own size: Android's
 /// `resolution_screen2_values`.
@@ -117,8 +120,15 @@ pub(super) const MOBILE_BITRATES_KBPS: [u32; 8] = [0, 3_000, 5_000, 10_000, 15_0
 
 /// The page lays the section list beside the rows from this width on; below it, chips.
 const SIDE_LIST_FROM: f32 = 940.0;
-const SIDE_LIST_W: f32 = 236.0;
-const SIDE_INSET: f32 = 6.0;
+/// The section list's width; narrower on an Apple TV, whose 960 dp canvas keeps it beside the rows.
+const SIDE_LIST_W: f32 = if cfg!(target_os = "tvos") {
+    208.0
+} else {
+    236.0
+};
+/// The section list's inner margin: on an Apple TV room for the focus ring (6 out from an item)
+/// inside the list's edge.
+const SIDE_INSET: f32 = if cfg!(target_os = "tvos") { 12.0 } else { 6.0 };
 const SIDE_ITEM_H: f32 = 44.0;
 /// The width a row's control column takes, as on the other settings pages.
 const CONTROL_W: f32 = 240.0;
@@ -160,9 +170,11 @@ pub(super) use choices::{
     apply_preset, codec_name, display_choice, display_choice_name, display_scale_gate,
     display_scale_name, emulated_controller_name, enhancement_name, error_correction_name,
     fractional_vsync_applies, fractional_vsync_display_reason, hdr_format_name, host_display_name,
-    preset_current, preset_label, preset_section, preset_value, reset_to_defaults, sharp_color,
-    video_driver, Preview,
+    preset_current, preset_label, preset_section, preset_value, reset_to_defaults, set_vrr_choice,
+    sharp_color, video_driver, vrr_choice, vrr_tear_free_applies, Preview, VrrChoice,
 };
+#[cfg(test)]
+pub(super) use choices::vrr_choice_where;
 use super::settings_previews::{self, Mark, Picture};
 pub(super) use rows::{
     network_test_pc, set_start_screen, set_vibration_choice,
@@ -181,7 +193,7 @@ use choices::{
     enhancement_choice, lower_bitrate_name, mouse_name, no_results,
     offers_extended_emulated_controllers, picked_keys, preset_key, roaming_name, scrolling_name,
     sharp_color_name, short_edge_name, system_keys_name, unused_with, video_position_name,
-    window_name, EMULATED_CONTROLLER_BASE, EMULATED_CONTROLLER_EXTENDED,
+    vrr_choice_name, window_name, EMULATED_CONTROLLER_BASE, EMULATED_CONTROLLER_EXTENDED,
 };
 use rows::{
     audio_name, drawable_language_name, guide_hold_name, menu_combo_name,
@@ -204,6 +216,7 @@ pub(super) struct SectionsCtx<'a, 'h> {
     pub(super) layered: bool,
     pub(super) open: &'static str,
     pub(super) vrr_offered: bool,
+    pub(super) vrr_capable: bool,
     pub(super) mobile_shown: bool,
     pub(super) jumbo_offered: bool,
     pub(super) mobile_limit: u32,
@@ -224,6 +237,8 @@ pub(super) struct SectionsCtx<'a, 'h> {
     pub(super) open_page: Option<Screen>,
     pub(super) open_hdr_calibration: bool,
     pub(super) hdr_calibration_summary: String,
+    pub(super) open_color_lut: bool,
+    pub(super) color_lut_summary: String,
     pub(super) probe_device: usize,
     pub(super) gpu_mode: bool,
     pub(super) ten_bit: bool,
@@ -350,8 +365,18 @@ impl Launcher {
                 return;
             }
         }
-        let wide = ui.available_width() >= SIDE_LIST_FROM;
+        // iPhone Duo open and held sideways has little height to give away to a search field and chips
+        // over the rows, and width enough for the list beside them.
+        let duo = safe_area::duo(ui.ctx()).is_some();
+        let fold = safe_area::duo_column_gap(ui.ctx(), ui.ctx().content_rect());
+        // An Apple TV lists the sections down the side, as its own Settings does: a remote's Down
+        // then always goes into the rows, never along a wrapped run of chips.
+        let wide =
+            cfg!(target_os = "tvos") || ui.available_width() >= SIDE_LIST_FROM || fold.is_some();
         let page = ui.available_rect_before_wrap();
+        // The list's right edge and the rows' left one: there, the two sides of the fold.
+        let (list_right, rows_left) = fold
+            .map_or((page.left() + SIDE_LIST_W, page.left() + SIDE_LIST_W + space::XL), |fold| (fold.min, fold.max));
         let mut entries: Vec<(&'static str, Id)> = Vec::new();
         let mut side_bottom = page.top();
         let mut profiles = false;
@@ -360,10 +385,10 @@ impl Launcher {
         let rows_rect = if wide {
             let height_id = Id::unique("settings-side-height");
             let height = ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(0.0);
-            let view_top = ui.clip_rect().top() + chrome::PAGE_TOP;
+            let view_top = ui.clip_rect().top() + chrome::page_top(ui.ctx());
             let fits = height <= ui.clip_rect().bottom() - view_top;
             let top = if fits { page.top().max(view_top) } else { page.top() };
-            let list = Rect::from_min_max(Pos2::new(page.left(), top), Pos2::new(page.left() + SIDE_LIST_W, page.bottom()));
+            let list = Rect::from_min_max(Pos2::new(page.left(), top), Pos2::new(list_right, page.bottom()));
             let mut side = ui.new_child(UiBuilder::new().id_salt("settings-sections").max_rect(list).layout(Layout::top_down(Align::Min)));
             self.search_field(&mut side);
             side.add_space(space::M);
@@ -371,26 +396,30 @@ impl Launcher {
             let drawn = side.min_rect().height();
             ui.data_mut(|d| d.insert_temp(height_id, drawn));
             side_bottom = page.top() + drawn;
-            Rect::from_min_max(Pos2::new(page.left() + SIDE_LIST_W + space::XL, page.top()), page.max)
+            Rect::from_min_max(Pos2::new(rows_left, page.top()), page.max)
         } else {
             self.search_field(ui);
             ui.add_space(space::S);
-            ui.horizontal_wrapped(|ui| {
+            let size = if duo { Size::DUO_CHIP } else { Size::CHIP };
+            let section_chips = |ui: &mut Ui| {
                 // The list's order on a wide window: the simple sections, More settings, then
                 // Profiles (a page of its own, not a section) and the sections of detail.
-                let open = layered || self.settings_view.rail_open();
+                let open = layered || self.settings_view.rail_open() || cfg!(target_os = "tvos");
                 let mut toggled = false;
+                let mut opened_at = None;
+                let mut current_at = None;
                 for folded in [false, true] {
                     if folded && !layered {
-                        if !self.settings_view.searching() {
-                            let more = section_chip(ui, en("More settings"), false);
+                        if !self.settings_view.searching() && !cfg!(target_os = "tvos") {
+                            let more = section_chip(ui, en("More settings"), false, size);
                             more.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, tr("More settings")));
                             self.focus_item(&more, "rail-more", false);
                             chips.push(more.id);
                             toggled = more.clicked();
+                            opened_at = (toggled && !open).then_some(more.rect.left());
                         }
                         if open {
-                            let chip = chip(ui, "Profiles");
+                            let chip = section_chip(ui, en("Profiles"), false, size);
                             self.focus_item(&chip, "profiles-link", false);
                             chips.push(chip.id);
                             profiles = chip.clicked();
@@ -401,7 +430,10 @@ impl Launcher {
                             break;
                         }
                         let current = !self.settings_view.searching() && self.settings_view.section == *name;
-                        let chip = section_chip(ui, name, current);
+                        let chip = section_chip(ui, name, current, size);
+                        if current {
+                            current_at = Some(chip.rect);
+                        }
                         entries.push((*name, chip.id));
                         chips.push(chip.id);
                         if chip.clicked() {
@@ -412,7 +444,52 @@ impl Launcher {
                 if toggled {
                     self.toggle_more_settings(commands);
                 }
-            });
+                (opened_at, current_at)
+            };
+            if duo {
+                // One line that scrolls sideways: wrapped, the chips take two or three lines of a
+                // folded Duo's short screen.
+                let go_to = Id::unique("duo-section-chips-go-to");
+                let mut line = egui::ScrollArea::horizontal()
+                    .id_salt("duo-section-chips")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                // Once the line has been drawn with its new chips: before, the place is past its
+                // end, and the line springs back.
+                match ui.data_mut(|d| d.remove_temp::<(f32, bool)>(go_to)) {
+                    Some((offset, true)) => line = line.horizontal_scroll_offset(offset),
+                    Some((offset, false)) => {
+                        ui.data_mut(|d| d.insert_temp(go_to, (offset, true)));
+                        ui.ctx().request_repaint();
+                    }
+                    None => {}
+                }
+                let line = line.show(ui, |ui| ui.horizontal(section_chips).inner);
+                scroll_right_fade(ui, &line);
+                // More settings adds its chips past the line's end, out of sight: it moves to the
+                // start, so they come into view beside it.
+                let (opened_at, current_at) = line.inner;
+                // Another section, or this one kept from the open phone's list: its chip comes into
+                // view, with the end of the one before it.
+                let seen = Id::unique("duo-section-chips-seen");
+                let now = (self.settings_view.section, ui.ctx().content_rect().width());
+                let new = current_at.is_some() && ui.data(|d| d.get_temp::<(&'static str, f32)>(seen)) != Some(now);
+                if new {
+                    ui.data_mut(|d| d.insert_temp(seen, now));
+                }
+                let hidden = current_at
+                    .filter(|r| new && (r.left() < line.inner_rect.left() || r.right() > line.inner_rect.right() - 2.0 * space::XL))
+                    .map(|r| r.left() - 2.0 * space::XL);
+                if let Some(left) = opened_at.or(hidden) {
+                    let end = (line.content_size.x - line.inner_rect.width()).max(0.0);
+                    let offset = line.state.clamped_offset().x + left - line.inner_rect.left();
+                    // More settings' new chips make the line longer than it is known to be yet.
+                    let offset = if opened_at.is_some() { offset } else { offset.clamp(0.0, end) };
+                    ui.data_mut(|d| d.insert_temp(go_to, (offset, false)));
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                ui.horizontal_wrapped(section_chips);
+            }
             ui.add_space(space::S);
             let rest = ui.available_rect_before_wrap();
             Rect::from_min_max(rest.min, page.max)
@@ -427,10 +504,13 @@ impl Launcher {
         let keys = !matches!(self.input_source, crate::input_source::InputSource::None);
         column.data_mut(|d| d.insert_temp(Id::unique(KEYS_IN_HAND), keys));
         let screen = self.screen;
-        // Android's Presets, above the rows of a section they change; a PC's, game's or profile's
-        // settings and a search have none.
+        self.section_title(&mut column);
+        // Android's Presets, under the section's title and above the rows they change; a PC's,
+        // game's or profile's settings and a search have none.
         if !layered && !self.settings_view.searching() && preset_section(self.settings_view.section) {
             self.presets_row(&mut column);
+            // A card of its own: the rows' group would otherwise join it.
+            column.add_space(space::L);
         }
         self.settings_rows(&mut column, view, commands);
         // Neither child moved the page along: the rows and the list are what it holds.
@@ -442,6 +522,9 @@ impl Launcher {
                     ui.memory_mut(|m| m.request_focus(entry));
                 }
             self.left_to_sections(ui, rows_rect, &entries);
+            if wide {
+                self.right_to_rows(ui, &entries);
+            }
             if !wide {
                 self.chips_to_rows(ui, rows_rect, &chips, &entries);
             }
@@ -497,8 +580,8 @@ impl Launcher {
     fn presets_row(&mut self, ui: &mut Ui) {
         /// The least the label keeps beside the chips.
         const LABEL_MIN: f32 = 120.0;
-        let vrr_offered = self.vrr_offered();
-        let chosen = presets::chosen(&preset_current(&self.settings, vrr_offered));
+        let vrr_capable = self.vrr_capable();
+        let chosen = presets::chosen(&preset_current(&self.settings, vrr_capable));
         let value = chosen.map_or_else(|| tr("Custom").to_owned(), preset_value);
         let mut asked = None;
         group_row(ui, |ui| {
@@ -532,7 +615,12 @@ impl Launcher {
             let mut measured = wide;
             let mut chip = |ui: &mut Ui, at: usize| {
                 let preset = Preset::ALL[at];
-                let chip = section_chip(ui, preset_label(preset), chosen == Some(preset));
+                // An Apple TV runs on mains power: nothing for Battery saver to save.
+                if cfg!(target_os = "tvos") && preset == Preset::BatterySaver {
+                    measured[at] = 0.0;
+                    return;
+                }
+                let chip = section_chip(ui, preset_label(preset), chosen == Some(preset), Size::CHIP);
                 name_for_readers(ui, &chip, preset_label(preset), en("One-tap sets of resolution, frame rate and bitrate."));
                 self.focus_item(&chip, preset_key(preset), false);
                 measured[at] = chip.rect.width();
@@ -575,6 +663,30 @@ impl Launcher {
         }
     }
 
+    /// Right from an entry in the section list goes to the open section's first row, as Left from
+    /// the rows comes back to its entry: the rows are what the list opens, and the nearest control
+    /// to the right of an entry low in the list is some row's halfway down (Streaming's opacity).
+    fn right_to_rows(&mut self, ui: &Ui, entries: &[(&'static str, Id)]) {
+        if egui::Popup::is_any_open(ui.ctx()) {
+            return;
+        }
+        let Some(id) = ui.memory(|m| m.focused()) else {
+            return;
+        };
+        if !entries.iter().any(|&(_, entry)| entry == id) {
+            return;
+        }
+        if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowRight))
+        {
+            // egui's own move is cancelled; the first row takes focus next frame.
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            self.settings_view.focus_rows = true;
+            ui.ctx().request_repaint();
+        }
+    }
+
     /// Left from a control in the rows goes to the open section's entry in the list (its chip
     /// on a narrow window), never to whatever egui's nearest-widget search finds above, such as
     /// the header, another chip or another row's Reset. egui moves the focus at the end of the
@@ -610,6 +722,30 @@ impl Launcher {
         }
     }
 
+    /// The open section's name over its presets and rows, or what a search found.
+    fn section_title(&self, ui: &mut Ui) {
+        if self.settings_view.searching() {
+            ui.label(
+                RichText::new(trf("Results for “{}”", &[&self.settings_view.query.trim()]))
+                    .font(semibold(text::SECTION))
+                    .color(PAPER),
+            );
+        } else {
+            // Under a layer's own title and notice, the section is one step down.
+            let size = if self.screen != Screen::Settings {
+                text::SECTION
+            } else {
+                chrome::PAGE_TITLE
+            };
+            ui.label(
+                RichText::new(tr(self.settings_view.section))
+                    .font(semibold(size))
+                    .color(PAPER),
+            );
+        }
+        ui.add_space(space::M);
+    }
+
     /// The open section's rows, or every row the search finds.
     fn settings_rows(&mut self, ui: &mut Ui, view: &View<'_>, commands: &mut Vec<Command>) {
         let display = self.display;
@@ -618,7 +754,7 @@ impl Launcher {
         let searching = self.settings_view.searching();
         let open = self.settings_view.section;
         let mut links: Vec<(&str, Response)> = Vec::new();
-        let inherited = self.inherited_settings.clone();
+        let inherited = &self.inherited_settings;
         let overrides = &mut self.edit_overrides;
         let own = match self.screen {
             Screen::HostSettings(_) => en("For this PC"),
@@ -633,7 +769,7 @@ impl Launcher {
         }
         let focus_first = focus_first || self.settings_view.focus_rows;
         let mut rows = Rows {
-            layer: layered.then_some((&inherited, overrides)),
+            layer: layered.then_some((inherited, overrides)),
             sources: &self.inherited_from,
             own,
             words: search_words(&self.settings_view.query),
@@ -669,9 +805,14 @@ impl Launcher {
             ios: self.ios,
         };
         let screen = self.screen;
-        // Variable refresh rate needs tearing on Windows: where the swap chain can't, the row is not
-        // drawn and the rows that apply without VRR are.
-        let vrr_offered = Self::vrr_offered_for(self.tearing_supported);
+        // Variable refresh rate needs tearing on Windows and VRR capability on Linux: where the
+        // display can't, VRR is not active (`vrr_capable = false`) even if opt-in Linux dock
+        // recovery keeps the VRR toggle offered (`vrr_offered = true`).
+        let vrr_capable = Self::vrr_offered_for(self.tearing_supported);
+        let vrr_offered = Self::vrr_offered_for(
+            self.tearing_supported
+                || (cfg!(target_os = "linux") && self.settings.steamos_dock_vrr_recovery),
+        );
         // Bitrate on mobile data is the profiles' cap, for every stream: on the main settings, once
         // this device was on mobile data or a cap is set (Android's mobileBitrateShown).
         let mut mobile_limit = self.profiles.mobile_limit_kbps;
@@ -688,8 +829,18 @@ impl Launcher {
         let confirm_reset = &mut self.settings_view.confirm_reset;
         let test_pc = &mut self.settings_view.test_pc;
         let game_info_keys = &mut self.game_info_keys;
-        let s = if layered { &mut self.edit_settings } else { &mut self.settings };
-        let before = s.clone();
+        let s = if layered {
+            &mut self.edit_settings
+        } else {
+            &mut self.settings
+        };
+        let (before_window_mode, before_windowed_launcher, before_wake_relay, before_sharp_color) = (
+            s.window_mode,
+            s.windowed_launcher,
+            s.wake_relay,
+            sharp_color(s),
+        );
+        let before_digest = (!self.settings_dirty).then(|| s.digest());
         let (mut reset_all, mut clear_search) = (false, false);
         // A page the rows open: Controller buttons (with the test on or off), Help, About, the
         // latency benchmark.
@@ -697,16 +848,8 @@ impl Launcher {
         let mut restart = false;
         let mut open_page: Option<Screen> = None;
         let open_hdr_cal;
+        let open_color_lut;
         {
-            if searching {
-                ui.label(RichText::new(trf("Results for “{}”", &[&self.settings_view.query.trim()])).font(semibold(text::SECTION)).color(PAPER));
-            } else {
-                // Under a layer's own title and notice, the section is one step down.
-                let size = if layered { text::SECTION } else { chrome::PAGE_TITLE };
-                ui.label(RichText::new(tr(open)).font(semibold(size)).color(PAPER));
-            }
-            ui.add_space(space::M);
-
             // The GPU decoder's probe runs in the background, on the renderer's adapter and the HDR
             // plane format, and only when it matters: PyroWave is selected or the codec menu is
             // open. PyroWave is not offered while it fails, and the reason is shown with the
@@ -717,8 +860,8 @@ impl Launcher {
                 s.hdr,
                 s.renderer == crate::config::Renderer::Auto,
             );
-            // A TV has no GPU decoder to ask (its PyroWave streams as Automatic).
-            let gpu_decoder_error = if s.codec.is_pyrowave() && !self.tv {
+            // A TV without PyroWave has no decoder to ask (its PyroWave streams as Automatic).
+            let gpu_decoder_error = if s.codec.is_pyrowave() && tv::pyrowave_offered(self.tv) {
                 run_gpu_probe(ui, probe_device, gpu_mode, ten_bit, auto_renderer)
             } else {
                 None
@@ -731,6 +874,7 @@ impl Launcher {
                 layered,
                 open,
                 vrr_offered,
+                vrr_capable,
                 mobile_shown,
                 jumbo_offered,
                 mobile_limit,
@@ -751,6 +895,11 @@ impl Launcher {
                 open_hdr_calibration: false,
                 hdr_calibration_summary: hdr_calibration::summary_for_display(
                     &self.hdr_calibration_store,
+                    &self.current_display_id,
+                ),
+                open_color_lut: false,
+                color_lut_summary: color_lut::summary_for_display(
+                    &self.color_lut_store,
                     &self.current_display_id,
                 ),
                 probe_device,
@@ -779,6 +928,7 @@ impl Launcher {
             restart = ctx.restart;
             open_page = ctx.open_page;
             open_hdr_cal = ctx.open_hdr_calibration;
+            open_color_lut = ctx.open_color_lut;
             self.hdr_display = ctx.hdr_display;
             self.settings_view.hdr_probed = ctx.hdr_probed;
             rows.finish(ui);
@@ -800,17 +950,21 @@ impl Launcher {
                 commands.push(Command::SetSignIn(false));
             }
         }
-        if *s != before {
+        if before_digest.is_some_and(|before| s.digest() != before) {
             self.settings_dirty = true;
         }
         // The Window row moves the launcher's own window at once, as Fullscreen moves a stream's;
         // the other rows wait for the page to close. A PC's, game's or profile's Window value is
         // theirs alone and acts when it streams.
-        if !layered && (s.window_mode != before.window_mode || s.windowed_launcher != before.windowed_launcher || s.wake_relay != before.wake_relay) {
+        if !layered
+            && (s.window_mode != before_window_mode
+                || s.windowed_launcher != before_windowed_launcher
+                || s.wake_relay != before_wake_relay)
+        {
             commands.push(Command::SaveSettings);
         }
         // Switching it is how to ask a PC again that refused it before.
-        if sharp_color(s) != sharp_color(&before) {
+        if sharp_color(s) != before_sharp_color {
             commands.push(Command::AskFullChromaAgain);
         }
         if mobile_limit != self.profiles.mobile_limit_kbps {
@@ -848,6 +1002,12 @@ impl Launcher {
         if open_hdr_cal {
             commands.push(Command::SaveSettings);
             self.open_hdr_calibration();
+        }
+        if open_color_lut {
+            commands.push(Command::SaveSettings);
+            self.color_lut_error = None;
+            self.dialog = Dialog::ColorLut;
+            self.focus_dialog = true;
         }
     }
 

@@ -260,7 +260,7 @@ public class DemoModeTest {
             assertEquals(8, lines.length);
             assertTrue(overlay.getText().toString().contains("119.9 FPS"));
             assertTrue(lines[6], lines[6].startsWith("PC CPU: "));
-            assertTrue(lines[7], lines[7].startsWith("PC GPU 0: "));
+            assertTrue(lines[7], lines[7].startsWith("AMD Radeon RX 7900 XT: "));
             assertFalse(overlay.getText().toString().contains("p95"));
         } finally { restored.destroy(); }
     }

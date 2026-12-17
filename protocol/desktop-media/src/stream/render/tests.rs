@@ -175,3 +175,65 @@ fn full_viewport_video_skips_redundant_clear_and_letterboxed_or_warped_keeps_it(
     assert!(!skip_window_clear(true, &full_4k, (0, 2160), true, false));
     assert!(!skip_window_clear(true, &SDL_FRect { x: f32::NAN, ..full_4k }, (3840, 2160), true, false));
 }
+
+#[test]
+fn linux_opengl_skips_clear_only_for_opaque_full_viewport_sdr_video() {
+    use super::flip::{skip_window_clear_opengl, skip_window_clear_opengl_conditions};
+
+    let full_4k = SDL_FRect { x: 0.0, y: 0.0, w: 3840.0, h: 2160.0 };
+    let output = (3840, 2160);
+    let skip = |renderer_opengl, kms, pq_output, hdr, read_back, has_video, dst: SDL_FRect, warp_identity, output_changed| {
+        skip_window_clear_opengl(renderer_opengl, || {
+            skip_window_clear_opengl_conditions(kms, pq_output, hdr, read_back, has_video, &dst, output, warp_identity, output_changed)
+        })
+    };
+
+    // Confirmed SDL OpenGL renderer, SDR, opaque full-viewport video: skip the clear.
+    assert!(skip(true, false, false, false, false, true, full_4k, true, false));
+    let fill_crop = SDL_FRect { x: -320.0, y: 0.0, w: 4480.0, h: 2160.0 };
+    assert!(skip(true, false, false, false, false, true, fill_crop, true, false));
+
+    // SDL GPU/Vulkan, Metal, KMS (video planes or kmsdrm) keep clearing: not stock OpenGL.
+    assert!(!skip(false, false, false, false, false, true, full_4k, true, false));
+    assert!(!skip(true, true, false, false, false, true, full_4k, true, false));
+
+    // PQ / video-only settle, HDR and screenshot read-back frames keep clearing.
+    assert!(!skip(true, false, true, false, false, true, full_4k, true, false));
+    assert!(!skip(true, false, false, true, false, true, full_4k, true, false));
+    assert!(!skip(true, false, false, false, true, true, full_4k, true, false));
+
+    // Letterbox/pillarbox, missing video, Frame Warp, resize/output change or invalid dimensions keep clearing.
+    let letterboxed = SDL_FRect { x: 0.0, y: 140.0, w: 3840.0, h: 1880.0 };
+    let pillarboxed = SDL_FRect { x: 240.0, y: 0.0, w: 3360.0, h: 2160.0 };
+    assert!(!skip(true, false, false, false, false, true, letterboxed, true, false));
+    assert!(!skip(true, false, false, false, false, true, pillarboxed, true, false));
+    assert!(!skip(true, false, false, false, false, false, full_4k, true, false));
+    assert!(!skip(true, false, false, false, false, true, full_4k, false, false));
+    assert!(!skip(true, false, false, false, false, true, full_4k, true, true));
+    assert!(!skip(true, false, false, false, false, true, SDL_FRect { x: f32::NAN, ..full_4k }, true, false));
+}
+
+#[test]
+fn non_opengl_renderers_skip_the_linux_clear_skip_checks() {
+    use super::flip::skip_window_clear_opengl;
+
+    let mut checked = false;
+    assert!(!skip_window_clear_opengl(false, || {
+        checked = true;
+        true
+    }));
+    assert!(!checked, "non-OpenGL renderers must not evaluate the remaining clear-skip conditions");
+    assert!(skip_window_clear_opengl(true, || true));
+}
+
+#[test]
+fn desktop_phase_lock_requires_host_support_client_setting_and_vsync_mode() {
+    use super::phase_lock_active;
+    use crate::stream::present::PacingMode;
+
+    assert!(phase_lock_active(true, true, PacingMode::Vsync));
+    assert!(!phase_lock_active(true, false, PacingMode::Vsync));
+    assert!(!phase_lock_active(false, true, PacingMode::Vsync));
+    assert!(!phase_lock_active(true, true, PacingMode::HostTimes));
+    assert!(!phase_lock_active(true, true, PacingMode::Immediate));
+}

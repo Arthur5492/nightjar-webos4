@@ -21,7 +21,7 @@ impl Launcher {
             Dialog::ConfirmSleep { host, ask, name, offer } => {
                 let (id, ask) = (*host, *ask);
                 modal(ctx, "confirm-sleep", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(trf("Put {} to sleep?", &[&name])).font(semibold(text::SECTION)));
                     ui.label(
                         RichText::new(tr("The PC sleeps only while no app or stream runs on it. Wake it with Wake up."))
@@ -53,19 +53,25 @@ impl Launcher {
             Dialog::ConfirmPcPower { host, ask, name, action, offer } => {
                 let (id, ask, action) = (*host, *ask, *action);
                 modal(ctx, "confirm-pc-power", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     let title = match action {
                         PcPower::Restart => trf("Restart {}?", &[&name]),
                         PcPower::ShutDown => trf("Shut down {}?", &[&name]),
+                        PcPower::Hibernate => trf("Hibernate {}?", &[&name]),
                     };
                     ui.label(RichText::new(title).font(semibold(text::SECTION)));
-                    ui.label(RichText::new(tr("Apps with unsaved work on the PC can block this.")).color(ON_SURFACE_VARIANT));
+                    let subtitle = match action {
+                        PcPower::Hibernate => tr("The PC saves its session to disk and powers off."),
+                        PcPower::Restart | PcPower::ShutDown => tr("Apps with unsaved work on the PC can block this."),
+                    };
+                    ui.label(RichText::new(subtitle).color(ON_SURFACE_VARIANT));
                     // As Sleep PC: the asking line sits left of the buttons and the action button is
                     // there from the start, only off, so nothing moves under the pointer or the
-                    // focus. Shut down keeps a line's room for the PC saying it cannot wake again.
+                    // focus. Shut down and Hibernate keep a line's room for the PC saying it cannot wake again.
                     let waiting = offer.is_none();
-                    let no_wake = action == PcPower::ShutDown && matches!(offer, Some((_, _, false)));
-                    if action == PcPower::ShutDown {
+                    let powers_off = matches!(action, PcPower::ShutDown | PcPower::Hibernate);
+                    let no_wake = powers_off && matches!(offer, Some((_, _, false)));
+                    if powers_off {
                         ui.add_space(space::M);
                         ui.add_visible(no_wake, egui::Label::new(RichText::new(tr("Once off, this PC may only start with its power button.")).color(ERROR)));
                     }
@@ -73,6 +79,7 @@ impl Launcher {
                         let label = match action {
                             PcPower::Restart => en("Restart"),
                             PcPower::ShutDown => en("Shut down"),
+                            PcPower::Hibernate => en("Hibernate"),
                         };
                         let go = ui.add_enabled_ui(!waiting, |ui| primary_button(ui, label)).inner;
                         if let (true, Some((token, at, _))) = (go.clicked(), offer) {
@@ -95,7 +102,7 @@ impl Launcher {
             Dialog::ConfirmUpdate { host, name, version } => {
                 let id = *host;
                 modal(ctx, "confirm-update", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(trf("Update the streaming app on {} to {}?", &[&name, &version])).font(semibold(text::SECTION)));
                     ui.label(RichText::new(tr("The streaming app restarts to install it, and a stream from this device ends.")).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
@@ -117,7 +124,7 @@ impl Launcher {
             Dialog::PairRequests { only } => {
                 let only = *only;
                 modal(ctx, "pair-requests", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(tr("Pair another device")).font(semibold(text::SECTION)));
                     let waiting: Vec<_> = view.hosts.list.iter().filter(|h| only.is_none_or(|id| h.id == id)).flat_map(|h| h.waiting_to_pair().iter().map(move |r| (h, r))).collect();
                     if waiting.is_empty() {
@@ -161,7 +168,7 @@ impl Launcher {
             Dialog::ApprovePairing { host, request, name, address, pc, pin, busy } => {
                 let id = *host;
                 modal(ctx, "approve-pairing", |ui| {
-                    ui.set_width(380.0);
+                    dialog_width(ui, 380.0);
                     two_rows(ui, trf("{} wants to pair", &[&name]), semibold(text::SECTION));
                     // The one part of the request the device can't choose, first in every language.
                     two_rows(ui, trf("From {0}, for {1}", &[&address, &pc]), semibold(text::BODY));
@@ -203,7 +210,7 @@ impl Launcher {
             }
             Dialog::PairingHelp => {
                 modal(ctx, "pairing-help", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(tr("Connect to your PC")).font(semibold(text::SECTION)));
                     for step in PAIRING_STEPS {
                         ui.label(RichText::new(tr(step)).color(ON_SURFACE_VARIANT));
@@ -250,7 +257,7 @@ impl Launcher {
             Dialog::NetworkTest { stage, calibrate } => {
                 let title = if *calibrate { tr("Network test") } else { tr("Connection test") };
                 modal(ctx, "network-test", |ui| {
-                    ui.set_width(420.0);
+                    dialog_width(ui, 420.0);
                     ui.label(RichText::new(title).font(semibold(text::SECTION)));
                     ui.horizontal(|ui| { spinner(ui, 10.0); ui.label(tr(stage.as_str())); });
                     dialog_buttons(ui, |ui| {
@@ -267,7 +274,7 @@ impl Launcher {
                 let (delay, speed) = (result.delay_line(), result.speed_line());
                 let verdict = result.verdict(bitrate_kbps);
                 modal(ctx, "connection-test", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(tr("Connection test")).font(semibold(text::SECTION)));
                     ui.label(RichText::new(tr(verdict.title)).font(semibold(text::BODY)).color(ON_SURFACE));
                     if let Some(step) = verdict.step {
@@ -302,7 +309,7 @@ impl Launcher {
             }
             Dialog::Shortcut { id, name, chord, error } => {
                 modal(ctx, "shortcut-editor", |ui| {
-                    ui.set_width(420.0);
+                    dialog_width(ui, 420.0);
                     ui.label(RichText::new(if id.is_some() { tr("Edit shortcut") } else { tr("New shortcut") }).font(semibold(text::SECTION)));
                     ui.add_space(space::S);
                     let edit = dialog_field(ui, egui::TextEdit::singleline(name).hint_text(hint(tr("Shortcut name"), regular(text::BODY))));
@@ -342,7 +349,7 @@ impl Launcher {
                 // The keys come from SDL before egui while Dialog::StreamHotkey is active.
                 let title = crate::shortcuts::Action::from_hotkey(id).map_or(id, |action| tr(action.label()));
                 modal(ctx, "stream-hotkey", |ui| {
-                    ui.set_width(420.0);
+                    dialog_width(ui, 420.0);
                     ui.label(RichText::new(title).font(semibold(text::SECTION)));
                     ui.add_space(space::S);
                     ui.label(RichText::new(tr("Press the new keys")).color(ON_SURFACE_VARIANT));
@@ -355,7 +362,7 @@ impl Launcher {
             }
             Dialog::DeleteShortcut { id, name } => {
                 modal(ctx, "delete-shortcut", |ui| {
-                    ui.set_width(420.0);
+                    dialog_width(ui, 420.0);
                     ui.label(RichText::new(trf("Delete {}?", &[&name])).font(semibold(text::SECTION)));
                     dialog_buttons(ui, |ui| {
                         if danger_button(ui, "Delete").clicked() {
@@ -371,7 +378,7 @@ impl Launcher {
             }
             Dialog::ImportShortcuts(entries) => {
                 modal(ctx, "import-shortcuts", |ui| {
-                    ui.set_width(420.0);
+                    dialog_width(ui, 420.0);
                     ui.label(RichText::new(tr("Import keyboard shortcuts?")).font(semibold(text::SECTION)));
                     ui.label(RichText::new(trf("Replace your {} saved shortcuts with {} from this file.", &[&self.shortcuts.data.len(), &entries.data.len()])).color(ON_SURFACE_VARIANT));
                     egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
@@ -391,7 +398,7 @@ impl Launcher {
             }
             Dialog::ProfileName { id, name, settings, error } => {
                 modal(ctx, "profile-name", |ui| {
-                    ui.set_width(420.0);
+                    dialog_width(ui, 420.0);
                     ui.label(RichText::new(if id.is_some() { tr("Rename profile") } else { tr("New profile") }).font(semibold(text::SECTION)));
                     ui.add_space(space::S);
                     let edit = dialog_field(ui, egui::TextEdit::singleline(name).hint_text(hint(tr("Profile name"), regular(text::BODY))));
@@ -432,7 +439,7 @@ impl Launcher {
             }
             Dialog::DeleteProfile { id, name } => {
                 modal(ctx, "delete-profile", |ui| {
-                    ui.set_width(420.0);
+                    dialog_width(ui, 420.0);
                     ui.label(RichText::new(trf("Delete {}?", &[&name])).font(semibold(text::SECTION)));
                     ui.label(RichText::new(tr("If this profile is active, new streams will use main settings instead.")).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {

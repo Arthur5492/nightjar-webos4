@@ -19,9 +19,10 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   property names their families), `SDL_PROP_GPU_DEVICE_CREATE_VULKAN_COMPUTE_QUEUE_BOOLEAN`,
   which gives it one compute queue for PyroWave's decodes (Granite's pick: a family with compute
   but not graphics first, else a second queue of a compute family; device properties name it,
-  its family and index), and `SDL_PROP_GPU_TEXTURE_CREATE_VULKAN_IMAGE_NUMBER`, which
+  its family and index), `SDL_PROP_GPU_TEXTURE_CREATE_VULKAN_IMAGE_NUMBER`, which
   wraps an image the app owns in an `SDL_GPUTexture` (never cycled, moved, transitioned or freed
-  by SDL). The comments it adds to `SDL_gpu.h` are the contract.
+  by SDL), and `SDL_PROP_GPU_TEXTURE_CREATE_VULKAN_IMAGE_ASPECT_NUMBER`, which selects a
+  plane aspect (`COLOR` or `PLANE_0..2`) when wrapping a multi-planar `VkImage`. The comments it adds to `SDL_gpu.h` are the contract.
 - `patches/pq-present.patch` (GPU renderer only) lets the app hand the renderer a SPIR-V
   vertex and fragment shader (`SDL.renderer.create.gpu.pq_vertex_spirv`/`_size` and
   `pq_fragment_spirv`/`_size`) with `SRGB_LINEAR` output: the renderer then draws into an
@@ -41,6 +42,19 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   `VkHdrMetadataEXT` the app keeps in the window property `SDL.window.gpu.hdr_metadata_pointer`,
   each time `SDL.window.gpu.hdr_metadata_serial` changes and on each new swapchain. SDL 3.4.20
   never sets HDR metadata.
+- `patches/metal-highlight-shoulder.patch` (Metal renderer, iOS only: `desktop-media/ios-deps.sh`
+  applies it) tone maps HDR pictures without dimming white: up to 60 % of the headroom, and at
+  least up to white, a picture keeps its brightness, and what is brighter bends so that its peak
+  meets the headroom. SDL's own curve takes white to 72 % where the headroom is 2. The renderer
+  compiles the patched shaders from text only for a window with the property
+  `SDL.window.metal.highlight_shoulder` (Nightjar sets it on iPhone Duo) and tells in
+  `SDL.window.metal.highlight_shoulder_used` whether it did; elsewhere it keeps SDL's metallib.
+- `patches/metal-sharp-downscale.patch` (the same patched shaders, so iPhone Duo only) draws a
+  video picture that is made smaller, as on the folded phone's outer screen, through a Catmull-Rom
+  filter of 6x6 texels for its brightness, held between the four nearest texels. SDL's linear
+  filter skips texels there and small text loses strokes. A picture made up to a tenth larger, as
+  2560x1600 on the open phone, goes through the same filter, where the linear one blurs small text.
+  At its own size or larger still nothing changes.
 - `patches/window-target.patch` (GPU renderer only) draws a frame straight into its swapchain
   image instead of the backbuffer, which SDL 3.4.20 blits to the swapchain at present. The image
   is acquired on the frame's first draw into the window's target (a clear before it is folded into

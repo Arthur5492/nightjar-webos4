@@ -573,10 +573,12 @@ fn is_connect_in_progress(err: &std::io::Error) -> bool {
         use windows_sys::Win32::Networking::WinSock::{WSAEINPROGRESS, WSAEWOULDBLOCK};
         matches!(err.raw_os_error(), Some(code) if code == WSAEWOULDBLOCK || code == WSAEINPROGRESS)
     }
+    // POSIX/Unix (Linux, Android, macOS, iOS): non-blocking TCP connect returns EINPROGRESS.
     #[cfg(unix)]
     {
         err.raw_os_error() == Some(libc::EINPROGRESS)
     }
+    // Non-Windows, non-Unix targets rely solely on ErrorKind::WouldBlock above.
     #[cfg(not(any(windows, unix)))]
     {
         false
@@ -619,6 +621,7 @@ fn poll_connect_ready(socket: &socket2::Socket, timeout: Duration) -> std::io::R
     }
 }
 
+// POSIX/Unix (Linux, Android, macOS, iOS): poll(POLLOUT) waits for non-blocking TCP connect.
 #[cfg(unix)]
 fn poll_connect_ready(socket: &socket2::Socket, timeout: Duration) -> std::io::Result<ConnectPoll> {
     use std::os::unix::io::AsRawFd;
@@ -646,6 +649,7 @@ fn poll_connect_ready(socket: &socket2::Socket, timeout: Duration) -> std::io::R
     }
 }
 
+// Other platforms without WinSock select or POSIX poll fall back to sleeping before retry.
 #[cfg(not(any(windows, unix)))]
 fn poll_connect_ready(_socket: &socket2::Socket, timeout: Duration) -> std::io::Result<ConnectPoll> {
     std::thread::sleep(timeout);

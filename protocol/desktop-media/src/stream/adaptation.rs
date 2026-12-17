@@ -134,14 +134,15 @@ impl Streaming {
     }
 
     /// A new rate from the host: whether the stream has refreshes to spare, and what the hold learned.
-    pub(super) fn stream_rate_changed(&mut self, fps: u32) {
-        self.pacer.set_fps(fps);
-        if fps > 0
+    pub(super) fn stream_rate_changed(&mut self, fps_millihz: u32) {
+        self.pacer.set_fps_millihz(fps_millihz);
+        if fps_millihz > 0
             && let Some(warp) = self.facts.frame_warp.as_ref()
         {
-            warp.set_fps(fps as f32);
+            warp.set_fps(fps_millihz as f32 / 1000.0);
         }
         self.skipped.restart();
+        self.phase.reset();
     }
 
     /// Applies a mode the PC has shown it took: a confirmation, or the size a timed-out request
@@ -177,7 +178,7 @@ impl Streaming {
         if let Some(rates) = &mut self.rate_change {
             rates.fps_set(mode.fps_millihz);
         }
-        self.stream_rate_changed(mode.fps_millihz.div_ceil(1000).max(1));
+        self.stream_rate_changed(mode.fps_millihz);
     }
 
     /// One picture's RTP interval toward confirming an fps-only reconfigure: the host's own frame
@@ -204,19 +205,20 @@ impl Streaming {
         self.mode_before = None;
         self.late_mode = None;
         if let Some((mode, _)) = self.pending_mode.take() {
-            self.stream_rate_changed(mode.fps_millihz.div_ceil(1000));
+            self.stream_rate_changed(mode.fps_millihz);
         }
     }
 
     pub fn follow_display(&mut self, display: Display) {
-        self.pacer
-            .set_min_interval_us(display.refresh_interval_us().unwrap_or(0));
         if display.refresh_hz != self.plan.display.refresh_hz {
             self.skipped.restart();
         }
         self.plan.display = display;
+        let active = self.active_display();
+        self.pacer
+            .set_min_interval_us(active.refresh_interval_us().unwrap_or(0));
         if let Some(warp) = self.frame_warp.as_mut() {
-            warp.set_refresh_hz(display.refresh_hz);
+            warp.set_refresh_hz(active.refresh_hz);
         }
         if !self.facts.reconfigure
             || !self
@@ -351,7 +353,7 @@ impl Streaming {
         }
         if let Some(fps_millihz) = answer.fps_millihz {
             self.facts.fps = fps_millihz.div_ceil(1000) as i32;
-            self.stream_rate_changed(self.facts.fps as u32);
+            self.stream_rate_changed(fps_millihz);
             self.shared
                 .fps_millihz
                 .store(fps_millihz, Ordering::Relaxed);

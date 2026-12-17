@@ -3,10 +3,10 @@
 //! the UI thread through [`Shared`].
 
 use std::collections::VecDeque;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 use std::ffi::OsStr;
 use std::sync::Arc;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,13 +29,14 @@ mod audio_list;
 #[cfg(windows)]
 mod d3d12_direct;
 mod ffmpeg;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 mod macos_vt_direct;
+mod native_common;
 mod shared;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-mod vk_direct;
 mod v4l2_direct;
 mod vaapi_direct;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+mod vk_direct;
 
 pub(super) use audio::AudioDecoder;
 pub use audio::{
@@ -44,6 +45,8 @@ pub use audio::{
 pub use audio_list::{GuardedList, Lockable};
 pub use ffmpeg::MAC_CPU_INSTEAD;
 pub(super) use ffmpeg::{backends_after, map_to_vulkan};
+#[cfg(all(target_os = "linux", test))]
+pub(super) use vk_direct::shared_device as vk_shared_device;
 pub use shared::{Counters, DecodeWindow, Decoded, Events, GpuDevice, Notice, Shared};
 
 use super::pyrowave::Failure;
@@ -73,13 +76,13 @@ fn pyrowave_gpu_failed(error: &dyn std::fmt::Display) -> Notice {
 }
 
 /// The environment override for the native decoder rungs: exact values `"1"` and `"0"` only.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) const NATIVE_DECODER_ENVIRONMENT: &str = "NIGHTJAR_NATIVE_DECODER";
 
 /// The environment's say on the native rungs, tri-state: `"1"` forces them on, `"0"` forces
 /// them off, and anything else (unset, empty, or any other value) leaves the choice to the
 /// `native_decoders` setting. Pure so the mapping tests on any host.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn native_env_override(value: Option<&OsStr>) -> Option<bool> {
     match value {
         Some(value) if value == OsStr::new("1") => Some(true),
@@ -91,7 +94,7 @@ pub(super) fn native_env_override(value: Option<&OsStr>) -> Option<bool> {
 /// Runs `read` at most once across calls sharing `cell` and returns the cached value
 /// thereafter: the pure core of the environment override's caching, testable with a counting
 /// source. Only the environment part is cached; the setting resolves per stream.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 fn native_env_cached(cell: &OnceLock<Option<bool>>, read: impl FnOnce() -> Option<bool>) -> Option<bool> {
     *cell.get_or_init(read)
 }
@@ -99,7 +102,7 @@ fn native_env_cached(cell: &OnceLock<Option<bool>>, read: impl FnOnce() -> Optio
 /// The process's cached environment override for the native rungs (read once, like the old
 /// env-only switch): `Some(true)`/`Some(false)` force the rungs on/off, `None` defers to
 /// the setting.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 fn native_env_override_cached() -> Option<bool> {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
     native_env_cached(&OVERRIDE, || {
@@ -109,13 +112,13 @@ fn native_env_override_cached() -> Option<bool> {
 
 /// One stream's native-rung verdict: the environment override when it speaks, else the
 /// `native_decoders` setting the decoder was built with.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn resolve_native_decoders(env_override: Option<bool>, setting: bool) -> bool {
     env_override.unwrap_or(setting)
 }
 
 /// Whether the native rungs may open for a stream built with `setting` (`Decoder::native_decoders`).
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn native_decoders_enabled(setting: bool) -> bool {
     resolve_native_decoders(native_env_override_cached(), setting)
 }
@@ -149,7 +152,7 @@ pub(super) enum RebuildKind {
 /// reconfigures at every IDR (resolution/format switching at each keyframe)
 /// is served by rebuilds that succeed — capping successes would re-break
 /// exactly that stream. The rebuild count is kept for the log line instead.
-#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+#[allow(dead_code)]
 pub(super) fn rebuild_decision(kind: RebuildKind, is_keyframe: bool) -> bool {
     kind == RebuildKind::ParameterChange && is_keyframe
 }
@@ -173,11 +176,17 @@ pub struct Decoder {
     /// The pictures go straight onto a display plane (`kms_scanout`), which takes 10-bit too.
     kms_planes: bool,
     /// Whether SDL's active renderer is `"metal"` (required for Apple direct VideoToolbox).
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+        allow(dead_code)
+    )]
     metal_renderer: bool,
     /// Whether SDL's active renderer is `"gpu"` (Apple direct VideoToolbox 4:4:4's
     /// plane-shader presenter runs there; 4:2:0 still needs `"metal"`).
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+        allow(dead_code)
+    )]
     gpu_renderer: bool,
     /// Keeps `hardware`'s device alive while this decoder may open on it.
     _device: media::DeviceRef,
@@ -233,22 +242,22 @@ pub struct Decoder {
     /// decoder before it has received frame 1.
     skip_after_frame: bool,
     /// Direct Apple `VTDecompressionSession` decoder (bypasses FFmpeg's synchronous wrapper).
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     vt_direct: Option<macos_vt_direct::VtDirect>,
     /// Direct VideoToolbox failed or was refused by the presenter for this stream: fall back to
     /// FFmpeg for the remainder of the stream.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     vt_direct_refused: bool,
     /// Said once per stream: the packed-444 direct-VideoToolbox refusal below (the
     /// note is re-entered on fallback setups, so it must not repeat).
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     vt_packed444_noted: bool,
     /// Native Vulkan Video H.264 decoder (bypasses FFmpeg; only when native decoders are enabled).
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     vk_direct: Option<vk_direct::VkDirect>,
     /// Native Vulkan video failed or was refused for this stream: fall back to FFmpeg for the
     /// remainder of the stream (sticky, like `vt_direct_refused`).
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     vk_refused: bool,
     /// Native D3D12VA H.264 decoder (bypasses FFmpeg; only when native decoders are enabled, Windows).
     #[cfg(windows)]
@@ -319,15 +328,15 @@ impl Decoder {
             d3d11_rebuilt: false,
             last_d3d11_removal: media::D3d11Removal::None,
             skip_after_frame: false,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             vt_direct: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             vt_direct_refused: false,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             vt_packed444_noted: false,
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
             vk_direct: None,
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
             vk_refused: false,
             #[cfg(windows)]
             d3d12_direct: None,
@@ -358,7 +367,7 @@ impl Decoder {
             .failing
             .since_us
             .map_or(0, |since| now_us.saturating_sub(since) / 1000);
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.vt_direct.is_some() {
             match self.failing.failed(now_us, true, true) {
                 Escalation::Wait => {}
@@ -384,7 +393,7 @@ impl Decoder {
         // branch above: the Reopen/Rebuild stages only log here, so the rung's stall
         // bound gets its chance to fire first, and GiveUp falls back to FFmpeg stickily
         // instead of ending the stream.
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         if self.vk_direct.is_some() {
             match self.failing.failed(now_us, true, true) {
                 Escalation::Wait => {}
@@ -449,7 +458,7 @@ impl Decoder {
             .as_ref()
             .is_some_and(|decoder| match decoder.hardware {
                 Hardware::Vaapi | Hardware::Cuda | Hardware::V4l2m2m => true,
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
                 Hardware::VideoToolbox => true,
                 Hardware::D3d11(_) if decoder.owns_d3d11_device() => true,
                 _ => false,
@@ -509,10 +518,10 @@ impl Decoder {
 
     /// Drops the direct VideoToolbox decoder for this stream and falls back to FFmpeg's decoder
     /// chain (FFmpeg VideoToolbox or software).
-    #[cfg(any(target_os = "macos", target_os = "ios", test))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
     pub(super) fn fallback_from_vt_direct(&mut self, reason: &str) {
         eprintln!("nightjar: direct VideoToolbox unavailable ({reason}); falling back to FFmpeg");
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             self.vt_direct = None;
             self.vt_direct_refused = true;
@@ -529,7 +538,7 @@ impl Decoder {
 
     /// Drops the native Vulkan Video decoder for this stream and falls back to FFmpeg's
     /// decoder chain, stickily (`vk_refused`), mirroring `fallback_from_vt_direct`.
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     pub(super) fn fallback_from_vk_direct(&mut self, reason: &str) {
         eprintln!("nightjar: native Vulkan video unavailable ({reason}); falling back to FFmpeg");
         self.vk_direct = None;
@@ -825,7 +834,7 @@ impl Decoder {
         if ready_us == 0 || ready_us < self.installed_us {
             return false;
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.vt_direct.is_some() {
             self.fallback_from_vt_direct("its pictures cannot be shown");
             return true;
@@ -845,7 +854,7 @@ impl Decoder {
             self.fallback_from_vaapi_direct("its pictures cannot be shown");
             return true;
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         if self.vk_direct.is_some() {
             self.fallback_from_vk_direct("its pictures cannot be shown");
             return true;
@@ -1090,7 +1099,7 @@ impl Decoder {
         // plane shader draws every transfer on `"gpu"` — the renderer a 4:4:4
         // stream is given, kept so its FFmpeg/software fallback (which presents
         // 4:4:4 only there) still works (`macos_vt::vt_rung_admits`).
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if super::macos_vt::vt_rung_admits(self.metal_renderer, self.gpu_renderer, setup.format)
             && !self.vt_direct_refused
             && setup.format & VIDEO_FORMAT_MASK_YUV444 != 0
@@ -1104,7 +1113,7 @@ impl Decoder {
                 "nightjar: packed 4:4:4 is not a plain VideoToolbox surface; FFmpeg decodes packed 4:4:4 for this stream"
             );
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if super::macos_vt::vt_rung_admits(self.metal_renderer, self.gpu_renderer, setup.format)
             && !self.vt_direct_refused
             && let Some(vt_codec) = super::macos_vt::direct_eligible(
@@ -1132,7 +1141,7 @@ impl Decoder {
         // Several native backends can be eligible on Linux. A rejected one must
         // return to FFmpeg, not install another native decoder in the middle of
         // fallback (which expects a populated FFmpeg slot).
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         let native_on = native_decoders_enabled(self.native_decoders);
         #[cfg(target_os = "linux")]
         let native_on = native_on && !self.v4l2_refused && !self.vk_refused && !self.vaapi_refused;
@@ -1274,7 +1283,17 @@ impl Decoder {
                 self.installed_us = session::now_us();
                 return Ok(());
             }
-            if native_on && !self.v4l2_refused && setup.chroma_packing == 0 && !chroma444 {
+            let vk_gpu_present = matches!(self.hardware, Hardware::Auto(gpu, _) | Hardware::Vulkan(gpu) if !gpu.is_null());
+            let vk_next = vk_direct::rung_eligible(
+                native_on,
+                native_codec,
+                ten_bit,
+                chroma444,
+                setup.chroma_packing,
+                self.vk_refused,
+                vk_direct::presenter_wired() && vk_gpu_present,
+            );
+            if native_on && !self.v4l2_refused && !vk_next && setup.chroma_packing == 0 && !chroma444 {
                 if native_codec == NativeCodec::Av1 {
                     eprintln!(
                         "nightjar: native V4L2 decoder requested but AV1 is not supported by it (H.264/HEVC only); falling back to FFmpeg"
@@ -1317,7 +1336,7 @@ impl Decoder {
         // `Hardware::Auto`/`Vulkan` carry the SDL GPU device on Linux). An
         // otherwise-eligible stream that cannot run refuses here, visibly, and takes
         // the FFmpeg ladder below; nothing decodes on the GPU then.
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         {
             use crate::native_decode::Codec as NativeCodec;
             let native_codec = match codec_of(setup) {
@@ -1561,12 +1580,12 @@ impl VideoDecoder for Decoder {
     }
 
     fn recovers_with_rfi(&self) -> bool {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.vt_direct.is_some() {
             return recovers_with_rfi(Some(Hardware::VideoToolbox));
         }
         // H.264 never recovers with reference frame invalidation (`ffmpeg::flushes_on_decode_error`).
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         if self.vk_direct.is_some() {
             return false;
         }
@@ -1594,6 +1613,20 @@ impl VideoDecoder for Decoder {
                 .early_us_total
                 .fetch_add(session::now_us() - start, Ordering::Relaxed);
         }
+    }
+
+    fn chunks(&mut self, chunks: &[session::VideoChunk<'_>]) -> i32 {
+        if let Some(decoder) = &mut self.pyrowave {
+            let start = session::now_us();
+            for chunk in chunks {
+                decoder.chunk(chunk.first, chunk.flags, chunk.data);
+            }
+            self.shared
+                .counters
+                .early_us_total
+                .fetch_add(session::now_us() - start, Ordering::Relaxed);
+        }
+        chunks.len() as i32
     }
 
     /// PyroWave frames decode on their own, so one that a newer frame is already queued behind
@@ -1640,9 +1673,6 @@ impl VideoDecoder for Decoder {
     }
 
     fn cleanup(&mut self) {
-        lock(&self.shared.frames).clear();
-        lock(&self.shared.pacer_backlog).clear();
-        self.in_flight.clear();
         if let Some(summary) = self
             .pyrowave
             .as_ref()
@@ -1717,13 +1747,13 @@ impl VideoDecoder for Decoder {
             }
         }
         self.decoder = None;
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             self.vt_direct = None;
             self.vt_direct_refused = false;
             self.vt_packed444_noted = false;
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         {
             self.vk_direct = None;
             self.vk_refused = false;
@@ -1744,6 +1774,11 @@ impl VideoDecoder for Decoder {
             self.vaapi_refused = false;
         }
         self.pyrowave = None;
+        // Clear queues only after every decoder/callback session is stopped and dropped so late
+        // async callbacks cannot push stale frames into freshly cleared queues.
+        lock(&self.shared.frames).clear();
+        lock(&self.shared.pacer_backlog).clear();
+        self.in_flight.clear();
         // Sticky per-stream setup state must not survive into a reuse of this
         // Decoder: production opens a fresh one per session, so this changes
         // nothing there, but a reused decoder would otherwise start with the
@@ -1820,6 +1855,7 @@ mod cleanup_tests {
             hold_us: 0,
             late: false,
             uploaded: false,
+            phase_sampled: false,
         });
 
         decoder.cleanup();
@@ -1846,11 +1882,11 @@ mod cleanup_tests {
         decoder.pyrowave_failed = true;
         decoder.failing.given_up = true;
         decoder.reused = true;
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             decoder.vt_direct_refused = true;
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         {
             decoder.vk_refused = true;
         }
@@ -1878,9 +1914,9 @@ mod cleanup_tests {
         assert!(!decoder.pyrowave_failed);
         assert!(!decoder.reused);
         assert_eq!(decoder.failing, Failing::default());
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         assert!(!decoder.vt_direct_refused);
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         assert!(!decoder.vk_refused);
         #[cfg(windows)]
         assert!(!decoder.d3d12_refused);
@@ -1891,10 +1927,8 @@ mod cleanup_tests {
 
 #[cfg(test)]
 mod rung_frame_failed_tests {
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     use super::*;
 
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn rung_setup() -> VideoSetup {
         VideoSetup {
             format: nightjar_core::sdp::VIDEO_FORMAT_H264,
@@ -1909,7 +1943,7 @@ mod rung_frame_failed_tests {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     fn no_failure_notice(shared: &Shared) {
         assert!(
             lock(&shared.notices)
@@ -1921,7 +1955,7 @@ mod rung_frame_failed_tests {
 
     /// Drives one pictured-less run through `frame_failed` the way a delayed first IDR
     /// does: reopen and rebuild stages keep the rung, and only GiveUp falls back.
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     fn assert_run_keeps_rung_then_falls_back(
         decoder: &mut Decoder,
         shared: &Shared,
@@ -1949,7 +1983,7 @@ mod rung_frame_failed_tests {
     }
 
     #[test]
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     fn vk_direct_give_up_falls_back_instead_of_ending_the_stream() {
         let shared = Shared::new(Arc::new(|| {}), 8);
         let mut decoder = Decoder::new(shared.clone(), Hardware::None);
@@ -2122,5 +2156,35 @@ mod rung_frame_failed_tests {
             |decoder| decoder.v4l2_direct.is_some(),
             |decoder| decoder.v4l2_direct.is_none() && decoder.v4l2_refused,
         );
+    }
+
+    #[test]
+    fn cleanup_stops_decoders_before_clearing_queues() {
+        let shared = Shared::new(Arc::new(|| {}), 8);
+        let mut decoder = Decoder::new(shared.clone(), Hardware::None);
+        let setup = rung_setup();
+        decoder.setup(&setup).unwrap();
+        let before = decoder_generation();
+        lock(&shared.frames).push_back(Decoded {
+            picture: crate::media::Picture::Taken,
+            setup,
+            rtp: 1,
+            number: 1,
+            receive_us: 0,
+            enqueue_us: 0,
+            input_us: 0,
+            ready_us: 0,
+            host_latency: 0,
+            capture_start_host_us: 0,
+            early: 0,
+            first_block_us: 0,
+            visible: None,
+        });
+        decoder.cleanup();
+        assert!(decoder.decoder.is_none());
+        assert!(lock(&shared.frames).is_empty());
+        assert!(lock(&shared.pacer_backlog).is_empty());
+        assert!(decoder.in_flight.is_empty());
+        let _ = before;
     }
 }

@@ -180,6 +180,8 @@ pub struct RaceProbe {
     /// None without DRM's display check (gamescope).
     #[cfg(target_os = "linux")]
     drm_reader: Option<DrmReader>,
+    #[cfg(target_os = "linux")]
+    wayland: WaylandGrid,
 }
 
 impl RaceProbe {
@@ -217,6 +219,8 @@ impl RaceProbe {
             drm: None,
             #[cfg(target_os = "linux")]
             drm_reader: None,
+            #[cfg(target_os = "linux")]
+            wayland: WaylandGrid::default(),
         }
     }
 
@@ -312,6 +316,7 @@ impl RaceProbe {
         {
             self.drm = None;
             self.settle.restart();
+            self.wayland = WaylandGrid::default();
         }
     }
 
@@ -609,7 +614,8 @@ mod win {
 /// display runs VRR from DRM instead (`drm_vrr`): once the window has been fullscreen and focused
 /// for a second, again when it becomes so after it was not, on a `recheck` and when it moves to
 /// another display. Until a reading comes for a fullscreen, focused window the verdict is
-/// "checking"; a windowed one keeps "no scanline", and so does a reading that cannot tell.
+/// "checking". A windowed stream falls back to its V-Sync setting. An inconclusive
+/// fullscreen reading leaves the verdict to the scan line check.
 #[cfg(not(windows))]
 impl RaceProbe {
     fn start_unavailable(around: Surroundings, topic: &'static str) -> Self {
@@ -659,7 +665,116 @@ impl RaceProbe {
     fn decide_unavailable(&mut self, around: Surroundings) {
         #[cfg(target_os = "linux")]
         if self.decide_drm(around) { return; }
+        #[cfg(target_os = "linux")]
+        if around.tearing
+            && self.drm_reader.is_some()
+            && self.wayland.fixed
+            && !self.fixed_refresh()
+        {
+            use super::scanline::{RaceCapability, Reason};
+
+            eprintln!(
+                "nightjar: {}: uneven picture spacing on a fixed Wayland refresh grid",
+                self.topic
+            );
+            self.verdict = Verdict::Off(
+                Reason::NoVrr,
+                RaceCapability {
+                    tearing: true,
+                    vrr: false,
+                    flip_inferred: false,
+                    scanline: false,
+                },
+            );
+            self.log_change();
+            return;
+        }
         self.decide(around);
+    }
+}
+
+/// A Wayland compositor can pace the surface at a fixed refresh even when
+/// the physical output is unavailable to us. We bind wp_presentation v1,
+/// where a varying output must report a zero period. Also require a full
+/// display check's worth of vblank-aligned timestamps and recurring errors.
+/// Evenly spaced pictures alone tell us nothing about VRR.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WaylandGrid {
+    last: Option<(u32, u64)>,
+    period_ns: u32,
+    expected: u32,
+    aligned: u32,
+    previous_turns: u32,
+    first_hitch_us: Option<u64>,
+    fixed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl WaylandGrid {
+    fn observe(&mut self, shown: &super::wl_presentation::Shown, hz: f32, fps_millihz: u32) {
+        use super::wl_presentation::{Outcome, VSYNC};
+
+        let period = shown.refresh_ns;
+        let display = f64::from(hz);
+        let fps = f64::from(fps_millihz) / 1000.0;
+        let expected = nightjar_policy::vsync::rate_multiple(display, fps).unwrap_or(1);
+        let synced =
+            matches!(shown.outcome, Outcome::Presented { flags, .. } if flags & VSYNC != 0);
+        let Some(at) = shown.glass_us().filter(|_| {
+            synced
+                && expected > 1
+                && period != 0
+                && (1e9 / f64::from(period) - display).abs() <= 0.5
+        }) else {
+            *self = Self::default();
+            return;
+        };
+        let last = self.last.replace((shown.frame, at));
+        let Some((_, previous_us)) = last.filter(|(frame, _)| {
+            self.period_ns == period
+                && self.expected == expected
+                && frame.wrapping_add(1) == shown.frame
+        }) else {
+            *self = Self {
+                period_ns: period,
+                expected,
+                last: self.last,
+                ..Self::default()
+            };
+            return;
+        };
+        let elapsed_ns = at.saturating_sub(previous_us).saturating_mul(1000);
+        let interval = u64::from(period);
+        let turns = elapsed_ns.saturating_add(interval / 2) / interval;
+        // A 60 fps picture on a 120 Hz grid should last two refreshes.
+        // Three followed by one (or the reverse) is the hitch we can fix.
+        if turns == 0
+            || turns.abs_diff(u64::from(expected)) > 1
+            || elapsed_ns.abs_diff(turns * interval) > interval / 64
+        {
+            self.aligned = 0;
+            self.previous_turns = 0;
+            self.first_hitch_us = None;
+            return;
+        }
+        self.aligned = self.aligned.saturating_add(1);
+        let turns = turns as u32;
+        if self.aligned >= super::scanline::FIXED_FRAMES
+            && turns != expected
+            && self.previous_turns + turns == 2 * expected
+        {
+            // Moving to a lower delay after startup can put several pictures
+            // on adjacent vblanks in one burst. Require another such event
+            // at least half a second later, and forget isolated hitches.
+            let first = self.first_hitch_us.get_or_insert(at);
+            match at.saturating_sub(*first) {
+                0..500_000 => {}
+                500_000..=5_000_000 => self.fixed = true,
+                _ => *first = at,
+            }
+        }
+        self.previous_turns = turns;
     }
 }
 
@@ -683,6 +798,20 @@ fn drm_reader(topic: &str, gamescope: bool) -> Option<DrmReader> {
 
 #[cfg(target_os = "linux")]
 impl RaceProbe {
+    /// Direct readings take priority. A recheck starts fresh on the next output.
+    pub(super) fn observe_wayland(
+        &mut self,
+        shown: &super::wl_presentation::Shown,
+        hz: f32,
+        fps_millihz: u32,
+    ) {
+        if self.drm_reader.is_some()
+            && !matches!(self.drm, Some(super::drm_vrr::Reading::Vrr { .. }))
+        {
+            self.wayland.observe(shown, hz, fps_millihz);
+        }
+    }
+
     /// Reads the outputs on a thread: the ioctls are quick, but none of it belongs on the render thread.
     fn read_drm_in_background(&mut self, reader: DrmReader, display: super::drm_vrr::Display) {
         let slot = self.drm_slot.clone();
@@ -699,17 +828,25 @@ impl RaceProbe {
     }
 
     /// Takes a reading for this display into the verdict. Returns false to leave the verdict to
-    /// the scan line check, which has no scan line here: without DRM (gamescope), for a reading
-    /// that cannot tell, and before the first reading while the window is not fullscreen and
-    /// focused. That says "no scanline", or keeps a "no VRR" read before.
+    /// the scan line check if DRM is unavailable or inconclusive, or the window is not
+    /// fullscreen. Window state can then override a previous affirmative DRM reading.
     fn decide_drm(&mut self, around: Surroundings) -> bool {
         if self.drm_reader.is_none() { return false; }
         if let Some(reading) = take_current(&self.drm_slot, self.generation) {
             eprintln!("nightjar: {}: {}", self.topic, reading.line());
+            if matches!(reading, super::drm_vrr::Reading::Vrr { .. }) {
+                self.wayland = WaylandGrid::default();
+            }
             self.drm = Some(reading);
         }
+        if !around.fullscreen {
+            if self.drm.as_ref().is_some_and(super::drm_vrr::Reading::runs) {
+                self.drm = None;
+            }
+            return false;
+        }
         match self.drm {
-            None if !(around.fullscreen && around.focused) => return false,
+            None if !around.focused => return false,
             Some(super::drm_vrr::Reading::Unknown(_)) => return false,
             _ => {}
         }
@@ -740,7 +877,7 @@ fn surroundings(renderer: *mut SDL_Renderer, mode_tears: bool, content_hz: f64) 
     let chain_tears = true;
     let surroundings = Surroundings {
         tearing: mode_tears && chain_tears,
-        fullscreen: has(SDL_WINDOW_FULLSCREEN),
+        fullscreen: has(SDL_WINDOW_FULLSCREEN) || crate::kms::active() || crate::handheld::gamescope(),
         focused: has(SDL_WINDOW_INPUT_FOCUS),
         content_hz,
     };

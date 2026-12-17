@@ -95,9 +95,13 @@ pub struct Settings {
     pub windowed_launcher: bool,
     pub video_scaling: VideoScaling,
     pub align_video_top: bool,
-    /// The display has variable refresh (G-Sync, FreeSync, HDMI VRR); enables Real VRR and
-    /// tear-free pacing automatically.
+    /// The display has variable refresh (G-Sync, FreeSync, HDMI VRR).
     pub vrr: bool,
+    /// Tear-free VRR (Windows and Linux, with `vrr`): On (`true`, default) waits out a scan
+    /// under way on Windows, commits synchronized flips on Linux KMS, and keeps `MAILBOX` on
+    /// Wayland; Fastest (`false`) presents immediately (`IMMEDIATE` on Wayland, async flips on
+    /// KMS, no scan-wait on Windows) for lowest latency and may tear.
+    pub vrr_tear_free: bool,
     /// Without VRR: wait for the display's refresh (no tearing).
     pub vsync: bool,
     /// Without VRR: how pictures wait for the display (Android's `frame_pacing`).
@@ -107,6 +111,9 @@ pub struct Settings {
     /// refreshes (`nightjar_policy::vsync::refreshes_per_frame`). The client holds each picture until
     /// the refresh that opens its turn and keeps the swap chain's sync interval at 1.
     pub fractional_vsync: bool,
+    /// Display phase lock (Android's `checkbox_phase_lock`): send display-latch timing reports
+    /// (`0x5530`) to compatible hosts so captures land right before scanout.
+    pub phase_lock: bool,
     /// The performance overlay is on (Android's `checkbox_enable_perf_overlay`), showing
     /// `overlay_mode` in the `overlay_position` corner. The stream menu and its shortcut change
     /// these and keep them.
@@ -240,6 +247,9 @@ pub struct Settings {
     /// The USB devices (vendor:product, `usb::auto_key`) attached to the PC whenever they are
     /// plugged in during a stream; ticked per device in the stream controls. Empty by default.
     pub usb_auto: Vec<String>,
+    /// USB devices (vendor:product, `usb::auto_key`) hidden from the stream controls and never
+    /// offered or auto-forwarded (e.g. built-in cameras or network adapters, nightjar#369).
+    pub usb_ignored: Vec<String>,
     /// Clipboard sync: what is copied here goes on the PC's clipboard and the PC's copies come
     /// here, as text, with a Rubylight PC that allows this device its clipboard (0x5508,
     /// stream/clipboard_sync.rs). Off by default.
@@ -309,6 +319,8 @@ pub struct Settings {
     pub home_layout: HomeLayout,
     pub home_group: HomeGroup,
     pub home_card_size: CardSize,
+    /// iPhone Duo open: the launcher's side bar stands at the right edge, not the left.
+    pub duo_rail_right: bool,
     /// What Home's rows and All games sort by, and which way.
     pub home_sort: HomeSort,
     pub home_order: HomeOrder,
@@ -330,6 +342,9 @@ pub struct Settings {
     pub control_center_scale: u32,
     /// Brighter text, black surfaces and thicker outlines and focus rings.
     pub high_contrast: bool,
+    /// Show the featured game's hero artwork and ambient backdrop behind Home (Android's
+    /// `checkbox_home_artwork`). Does not affect tile covers or game detail pages.
+    pub home_artwork: bool,
     /// "Show debug settings" (Android's `checkbox_show_debug_settings`): the settings list shows the
     /// Debug section. It shows anyway while a Debug setting is not at its default. Not a per-PC or
     /// per-game override.
@@ -449,7 +464,28 @@ pub fn step_zoom(percent: u32, direction: i32) -> u32 {
     UI_ZOOM_STEPS[at as usize]
 }
 
+/// iPhone Duo: offered right after Native there, and what it starts with. As wide as the open
+/// screen, and low enough that a maximised window's close sign clears the round corner when Fit draws
+/// it pixel for pixel; under Native the corner hides most of it. Only the picture's outermost corners
+/// are still cut.
+pub const DUO_RESOLUTION: (u32, u32) = (2670, 1808);
+
+/// The bitrate an iPhone Duo starts with.
+pub const DUO_BITRATE_KBPS: u32 = 80_000;
+
 impl Settings {
+    /// What a new install starts with on an iPhone Duo instead of the usual defaults; an install
+    /// that has settings keeps them. Multi-touch, the glass being the size of a small tablet's. The
+    /// keyboard stays down when a text field on the PC takes the focus, as it covers half of the
+    /// picture; the Control Center opens it. The picture has the size made for the open screen
+    /// ([`DUO_RESOLUTION`]) at [`DUO_BITRATE_KBPS`].
+    pub fn start_on_duo(&mut self) {
+        self.touch_mode = nightjar_policy::touch_modes::TouchMode::MultiTouch;
+        self.keyboard_follows_text_fields = false;
+        (self.width, self.height) = DUO_RESOLUTION;
+        self.bitrate_kbps = DUO_BITRATE_KBPS;
+    }
+
     /// Whether these settings draw through the GPU renderer, which Linux picks at start: SDL's
     /// "gpu" renderer runs the shader passes (packed full chroma, HDR, PyroWave, upscaling, and
     /// the plane pass that 4:4:4 and 10-bit pictures need).
@@ -483,6 +519,7 @@ pub fn gpu_need_label(need: &'static str) -> &'static str {
         "upscaling" => en("Upscaling"),
         "4:4:4" => en("4:4:4 full color"),
         "10-bit SDR" => en("10-bit SDR color"),
+        "color LUT" => en("3D LUT color calibration"),
         other => other,
     }
 }

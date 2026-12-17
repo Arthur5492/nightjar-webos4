@@ -48,12 +48,14 @@ fn desktop_ux_control_settings_default_off_and_override_scopes_match() {
     assert!(!defaults.pointer_region_lock);
     assert!(!defaults.disable_ui_gamepad);
     assert!(!defaults.floating_stream_button);
+    assert!(defaults.home_artwork);
 
     // Layer-overridable stream settings vs global app settings.
     assert!(DESKTOP_OVERRIDE_KEYS.contains(&"pointer_region_lock"));
     assert!(DESKTOP_OVERRIDE_KEYS.contains(&"floating_stream_button"));
     assert!(!DESKTOP_OVERRIDE_KEYS.contains(&"minimize_to_tray"));
     assert!(!DESKTOP_OVERRIDE_KEYS.contains(&"disable_ui_gamepad"));
+    assert!(!DESKTOP_OVERRIDE_KEYS.contains(&"home_artwork"));
 
     let mut custom = defaults;
     custom.minimize_to_tray = true;

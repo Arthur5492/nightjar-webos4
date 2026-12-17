@@ -56,6 +56,13 @@ impl StudioLayout {
         Self::SteamDeck,
     ];
 
+    /// The layouts the preview offers: no Steam Deck connects to an Apple TV.
+    pub fn offered() -> impl Iterator<Item = Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|layout| !(cfg!(target_os = "tvos") && *layout == Self::SteamDeck))
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Xbox => tr("Xbox"),
@@ -197,6 +204,8 @@ pub(in crate::ui) fn stop_test(ui: &mut Ui, pads: &PadsView, hold: &mut Option<(
             ui.label(format!("{} {}  ·  {}", tr("Hold"), east, tr("Stop test")));
             if held.is_some() {
                 ui.add(egui::ProgressBar::new((elapsed / 1.2) as f32).desired_width(80.0));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(16));
             }
         });
     }
@@ -238,8 +247,7 @@ fn studio(
             .size()
             .x
     };
-    let pills_w: f32 = StudioLayout::ALL
-        .into_iter()
+    let pills_w: f32 = StudioLayout::offered()
         .map(|l| {
             ui.painter()
                 .layout_no_wrap(l.label().to_owned(), semibold(text::CAPTION), *ON_SURFACE)
@@ -248,7 +256,7 @@ fn studio(
                 + 16.0
         })
         .sum::<f32>()
-        + 6.0 * (StudioLayout::ALL.len().saturating_sub(1) as f32);
+        + 6.0 * (StudioLayout::offered().count().saturating_sub(1) as f32);
     let side_by_side = avail >= 560.0;
     let header_stacked = avail < 520.0 || title_w + scope_w + 12.0 + pills_w > inner_w;
     let header_h = if header_stacked { 58.0 } else { 32.0 };
@@ -332,8 +340,7 @@ fn paint_header(
     } else {
         inner.top() + 1.0
     };
-    let pills: Vec<_> = StudioLayout::ALL
-        .into_iter()
+    let pills: Vec<_> = StudioLayout::offered()
         .map(|layout| {
             let words = layout.label();
             let g =
@@ -1062,5 +1069,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stop_test_requests_repaints_while_east_held_and_exits_after_hold_duration() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        };
+        use std::time::Duration;
+
+        crate::theme::own_palette();
+        let ctx = egui::Context::default();
+        let buttons = Arc::new(AtomicU32::new(0));
+        let input = Arc::clone(&buttons);
+        let pads = PadsView {
+            pads: vec![PadEntry {
+                index: 0,
+                key: "pad".into(),
+                name: "Pad".into(),
+                brand: crate::pads_view::PadBrand::Xbox,
+                read_raw: Some(Arc::new(move || (input.load(Ordering::Relaxed), [0; 6]))),
+            }],
+            ..PadsView::default()
+        };
+        let mut hold = None;
+        let mut t = 1.0_f64;
+        let mut step = |time: f64| {
+            let mut exited = false;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                exited = stop_test(ui, &pads, &mut hold);
+            });
+            out.textures_delta.clear();
+            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            (exited, delay)
+        };
+
+        // Settle initial egui font/layout frames with East released.
+        let mut idle_delay = Duration::ZERO;
+        for _ in 0..8 {
+            let (exited, delay) = step(t);
+            assert!(!exited);
+            idle_delay = delay;
+            t += 0.05;
+        }
+        assert!(
+            idle_delay > Duration::from_secs(1),
+            "released stop_test should stay idle: {idle_delay:?}"
+        );
+
+        // Hold East steadily with no new input events; drive frames strictly by `repaint_delay`.
+        buttons.store(
+            1 << crate::gamepad_types::sdl_button_index::EAST,
+            Ordering::Relaxed,
+        );
+        let mut exited = false;
+        let mut frames = 0;
+        for _ in 0..100 {
+            frames += 1;
+            let (done, delay) = step(t);
+            if done {
+                exited = true;
+                break;
+            }
+            assert!(
+                delay <= Duration::from_millis(20),
+                "stop_test must schedule timely repaints while East is held (frame {frames}): {delay:?}"
+            );
+            t += delay.max(Duration::from_millis(1)).as_secs_f64();
+        }
+        assert!(
+            exited,
+            "holding East must exit controller test within 1.2s without extra events"
+        );
+        assert!(hold.is_none());
     }
 }

@@ -1,9 +1,6 @@
 //! Annex-B NAL unit framing for the native decoders: a zero-allocation scanner over one access
-//! unit yielding each NAL payload with its exact byte range in the unit. The semantics
-//! (3- and 4-byte start codes, trailing-zero trimming between units, empty units skipped)
-//! mirror the VideoToolbox submit path's scanner in `stream/macos_vt.rs`
-//! (`for_each_annex_b_unit`), copied rather than imported because that module is cfg-gated for
-//! macOS and carries VT-specific framing policy this layer deliberately does not share.
+//! unit yielding each NAL payload with its exact byte range in the unit. VideoToolbox
+//! also uses this scanner when converting to length-prefixed samples.
 
 use std::ops::Range;
 
@@ -93,19 +90,14 @@ impl<'a> AnnexB<'a> {
 /// The first start code at or after `from`: its position and length (3 for `00 00 01`, 4 for
 /// `00 00 00 01`).
 fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
-    let mut i = from;
-    while i + 2 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if data[i + 2] == 1 {
-                return Some((i, 3));
-            }
-            if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                return Some((i, 4));
-            }
-        }
-        i += 1;
+    // Both prefixes end in 00 00 01. Search for that suffix in bulk, then
+    // include the optional zero only when it belongs to this search window.
+    let at = from + memchr::memmem::find(&data[from..], &[0, 0, 1])?;
+    if at > from && data[at - 1] == 0 {
+        Some((at - 1, 4))
+    } else {
+        Some((at, 3))
     }
-    None
 }
 
 /// All NAL units of an access unit, in order.
@@ -140,6 +132,18 @@ mod tests {
         let units: Vec<&[u8]> = nal_units(&au).map(|u| u.payload).collect();
         assert_eq!(units, [&[0x67, 0xAA][..], &[0x68, 0xBB, 0xCC][..]]);
         assert_eq!(ranges(&au), [(4, 6, 4), (9, 12, 3)]);
+    }
+
+    #[test]
+    fn start_codes_across_search_boundaries_keep_their_lengths_and_payloads() {
+        for pad in 0..=128 {
+            let mut au = vec![0x55; pad];
+            au.extend_from_slice(&[0, 0, 1, 0x41, 0, 0, 3, 1, 0, 0, 0, 0, 0, 1, 0x65, 0]);
+            assert_eq!(
+                ranges(&au),
+                [(pad + 3, pad + 8, 3), (pad + 14, pad + 15, 4)]
+            );
+        }
     }
 
     #[test]

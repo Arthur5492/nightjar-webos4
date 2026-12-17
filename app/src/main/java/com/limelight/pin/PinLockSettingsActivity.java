@@ -65,6 +65,15 @@ public class PinLockSettingsActivity extends NightjarActivity {
     }
 
     @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+            store = null;
+        }
+        super.onDestroy();
+    }
+
+    @Override
     protected void onStart() {
         super.onStart();
         if (store.hasPin() && !verified && !awaiting) {

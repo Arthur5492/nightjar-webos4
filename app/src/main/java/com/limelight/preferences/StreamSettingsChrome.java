@@ -29,10 +29,11 @@ import com.limelight.ui.AppTheme;
 import com.limelight.ui.GlassForm;
 import com.limelight.ui.GlassHost;
 import com.limelight.ui.NavigationDialogBuilder;
-import com.limelight.ui.NightSkyView;
+import com.limelight.ui.StageView;
 import com.limelight.ui.ShellBar;
 import com.limelight.ui.VideoScaling;
 import com.limelight.utils.ProblemReport;
+import com.limelight.utils.UiHelper;
 
 import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserException;
@@ -52,7 +53,8 @@ import java.util.List;
 final class StreamSettingsChrome {
     // Kept by a reset: the language is applied by the OS, the others are actions
     private static final List<String> RESET_EXCLUDED_KEYS = Arrays.asList(
-            PreferenceConfiguration.LANGUAGE_PREF_STRING, "export_latency_csv", "about_app", "check_updates_now", "gpu_driver");
+            PreferenceConfiguration.LANGUAGE_PREF_STRING, "export_latency_csv", "about_app", "check_updates_now",
+            "gpu_driver", StreamSettings.COLOR_LUT_KEY);
 
     private final StreamSettings activity;
     com.limelight.console.PageChrome chrome;
@@ -81,10 +83,7 @@ final class StreamSettingsChrome {
             ((ViewGroup) activity.findViewById(R.id.settings_bottom_row)).addView(search, params);
             activity.findViewById(R.id.settings_chrome).setVisibility(View.GONE);
         }
-        NightSkyView sky = activity.findViewById(R.id.settings_sky);
-        // A rail and a pane fill the screen: the moon would stand behind the rows' text. A phone's stands over its title.
-        if (form != GlassForm.PHONE) sky.setMoonShown(false);
-        sky.setMoonAtEnd();
+        StageView sky = activity.findViewById(R.id.settings_sky);
         host.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if (r - l != or - ol || b - t != ob - ot) host.setAmbient(sky.bake(r - l, b - t), false, 0);
         });
@@ -98,7 +97,6 @@ final class StreamSettingsChrome {
         android.content.res.Resources res = activity.fullSizeContext().getResources();
         float density = res.getDisplayMetrics().density;
         GlassForm form = chrome != null ? chrome.form() : GlassForm.of(activity);
-        ((NightSkyView) activity.findViewById(R.id.settings_sky)).setSafeTop(top);
         View frame = activity.findViewById(R.id.settings_frame);
         if (form == GlassForm.PHONE) {
             frame.setPadding(left, top + Math.round(24 * density), right, 0);
@@ -268,12 +266,12 @@ final class StreamSettingsChrome {
         // Android TV (e.g. Shield TV, nightjar#7) typically lacks a working DocumentsUI file picker,
         // so offer Send to PC directly alongside the document picker (mirroring ProblemReport.show).
         if (StreamSettings.isTelevision(activity)) {
-            new NavigationDialogBuilder(activity)
+            UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
                     .setTitle(R.string.title_export_latency_csv)
                     .setNegativeButton(android.R.string.cancel, null)
                     .setNeutralButton(R.string.host_profile_save, (dialog, which) -> launchLatencyCsvPicker(csv))
                     .setPositiveButton(R.string.files_share_label, (dialog, which) -> ProblemReport.sendLatencyCsvToPc(activity, csv))
-                    .show();
+                    .create());
             return;
         }
         launchLatencyCsvPicker(csv);
@@ -416,6 +414,7 @@ final class StreamSettingsChrome {
         String key = preference.getKey();
         return TouchMode.PREF.equals(key) || VideoScaling.PREF.equals(key)
                 || OverlayChoice.ENABLED_KEY.equals(key) || AppTheme.THEME.equals(key) || "gpu_driver".equals(key)
+                || StreamSettings.COLOR_LUT_KEY.equals(key)
                 || SwitchPairChoice.forKey(key) != null;
     }
 

@@ -2,8 +2,10 @@
 
 use super::*;
 
+mod loop_times;
+pub(crate) use loop_times::LoopTimes;
 mod runtime;
-pub(crate) use runtime::{PendingEnd, TimerResolution};
+pub(crate) use runtime::{PendingEnd, StreamDiskIo, TimerResolution};
 use runtime::{REASON_WAIT, save_stream_settings};
 
 impl App {
@@ -45,10 +47,13 @@ impl App {
         );
         // Without V-Sync the GPU renderer tears where it can (`prefers_immediate`); the property
         // holds for the stream, so the VRR pacing's later interval changes follow it too.
-        // A VRR stream without Tear-free VRR accepts tearing (`wl_scanout::vrr_tearing`).
+        // Without V-Sync the GPU renderer tears where it can (`prefers_immediate`); the property
+        // holds for the stream, so the VRR pacing's later interval changes follow it too.
+        // A VRR stream with `vrr_tear_free = false` ("Fastest") presents `IMMEDIATE` on Wayland
+        // unless `NIGHTJAR_WAYLAND_VRR_TEARING=0` overrides it (`wl_scanout::vrr_tearing`).
         #[cfg(target_os = "linux")]
         sdl::set_vrr_tearing(stream::wl_scanout::vrr_tearing(
-            true,
+            settings.vrr_tear_free,
             stream::wl_scanout::env_on(stream::wl_scanout::VRR_TEARING_ENV),
         ));
         // "HDR brightness follows the desktop": an installed description follows it in place.
@@ -86,37 +91,29 @@ impl App {
             };
             match stream_window_mode(wanted, handheld::gamescope(), kms::active()) {
                 WindowMode::Fullscreen => {
-                    let mut mode: SDL_DisplayMode = std::mem::zeroed();
                     let id = SDL_GetDisplayForWindow(self.window);
-                    if SDL_GetClosestFullscreenDisplayMode(
-                        id,
+                    let refresh_hz =
+                        fullscreen_refresh_hz(connecting.vrr(), &mode_refresh_rates(id), facts.fps);
+                    sdl::enter_exclusive_fullscreen(
+                        self.window,
                         facts.width,
                         facts.height,
-                        fullscreen_refresh_hz(connecting.vrr(), &mode_refresh_rates(id), facts.fps),
-                        true,
-                        &mut mode,
-                    ) {
-                        SDL_SetWindowFullscreenMode(self.window, &mode);
-                    } else {
-                        SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
-                    }
-                    SDL_SetWindowFullscreen(self.window, true);
+                        refresh_hz,
+                    );
                 }
                 // Own Space is SDL's fullscreen on the desktop's mode, as Borderless: whether that
                 // goes to a Space was decided at start (`sdl::fullscreen_spaces`).
                 WindowMode::Borderless | WindowMode::Space => {
-                    SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
-                    SDL_SetWindowFullscreen(self.window, true);
+                    sdl::set_window_fullscreen(self.window, true);
                 }
                 // The launcher may be fullscreen from its Window setting: a windowed stream
                 // leaves it (not under gamescope, where there is no desktop to be on).
                 WindowMode::Windowed if !handheld::fills_screen() => {
-                    SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
-                    SDL_SetWindowFullscreen(self.window, false);
+                    sdl::set_window_fullscreen(self.window, false);
                 }
                 WindowMode::Windowed => {}
             }
-            SDL_SyncWindow(self.window);
+            sdl::sync_window(self.window);
         }
         self.remember_recent(&connecting);
         // A stream with full chroma: what its PC offered is kept for the next launch there.
@@ -146,9 +143,13 @@ impl App {
         {
             streaming.mobile.pad_layout_portrait = layout;
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let ui_win = ios_bridge::uikit_window(self.window);
+            #[cfg(target_os = "ios")]
+            if let Some(size) = startup::ios_phone_panel(self.window) {
+                streaming.set_panel_size(size);
+            }
             let with_mic = settings.microphone
                 && !streaming.microphone_muted
                 && streaming.facts.role != nightjar_core::http::AppRole::RemoteMonitor
@@ -182,6 +183,10 @@ impl App {
         if !self.is_renderer_lost() {
             streaming.display_changed(self.renderer);
         }
+        // iPhone Duo: learn now, while the stream may start on the inner screen whose fold
+        // marks the phone, that a later close is a move to the other screen.
+        #[cfg(target_os = "ios")]
+        let _ = ios_bridge::is_foldable(ios_bridge::uikit_window(self.window));
         if stream::own_lowering_at_start(
             manual_bitrate,
             settings.lower_bitrate.keeps(),
@@ -253,7 +258,12 @@ impl App {
         let decoder_notes: Vec<String> = Vec::new();
         let packed_note = self.packed_note.take();
         let pyrowave_note = self.pyrowave_note.take();
-        let steamos_vrr_overlay_note = self.steamos_vrr_overlay_note.take();
+        let steamos_vrr_overlay_note = if streaming.plan.vrr {
+            self.steamos_vrr_overlay_note.take()
+        } else {
+            self.steamos_vrr_overlay_note = None;
+            None
+        };
         let dock_vrr_note = self.dock_vrr_note.take();
         let kms_notes = std::mem::take(&mut self.kms_notes);
         let notices: Vec<&str> = hdr_note
@@ -296,21 +306,39 @@ impl App {
         } else {
             None
         };
-        let pad = handheld::gamescope()
-            .then(|| {
-                let style =
-                    crate::glyphs::Style::of_brands(self.pads.pads.iter().map(gamepad::Pad::brand));
-                pad_menu_hint(self.pads.menu_combo(), self.pads.quit_combo(), |combo| {
-                    style.quit_combo(combo)
-                })
-            })
-            .flatten();
+        // Under gamescope the controller is the input; on an Apple TV the controller's combo is
+        // named when a controller was the last thing pressed, and the remote's Play/Pause
+        // (`stream::input`) when the remote was.
+        let source = self.launcher.input_source;
+        let pad = (handheld::gamescope()
+            || (cfg!(target_os = "tvos") && matches!(source, input_source::InputSource::Pad(_))))
+        .then(|| {
+            let style =
+                crate::glyphs::Style::of_brands(self.pads.pads.iter().map(gamepad::Pad::brand));
+            // Start+Back as a PlayStation or Switch controller names them (Options+Share).
+            let start_back = (style != crate::glyphs::Style::Xbox)
+                .then(|| style.chord(&[style.start(), style.select()]));
+            pad_menu_hint(
+                self.pads.menu_combo(),
+                self.pads.quit_combo(),
+                start_back,
+                |combo| style.quit_combo(combo),
+            )
+        })
+        .flatten()
+        .or_else(|| {
+            (cfg!(target_os = "tvos") && source == input_source::InputSource::Remote)
+                .then(|| tr("Play/Pause on the remote opens the Control Center").to_owned())
+        });
         let toast = start_toast(
             warning,
             (!notices.is_empty()).then_some(notices.as_str()),
             pad,
+            source.names_keys(),
         );
-        streaming.show_toast(toast);
+        if !toast.is_empty() {
+            streaming.show_toast(toast);
+        }
         // Controllers this PC has no player slot for: said below the start's own notice.
         if let Some(refused) = self.pads.refused_notice() {
             streaming.add_toast(refused);
@@ -362,7 +390,7 @@ impl App {
         {
             let wishes = stream::kms_scanout::Wishes {
                 tearing: pacing != stream::present::PacingMode::Vsync,
-                tear_free: true,
+                tear_free: settings.vrr_tear_free,
                 vrr: settings.vrr,
                 fps: streaming.facts.fps.max(1) as u32,
             };
@@ -373,6 +401,7 @@ impl App {
                 wishes,
             );
         }
+        self.loop_times = LoopTimes::default();
         self.streaming = Some((streaming, TimerResolution::begin()));
         self.start_second_screen(&settings);
     }
@@ -506,6 +535,21 @@ impl App {
         let Some((mut streaming, _timer)) = self.streaming.take() else {
             return;
         };
+        self.overlay.disk_io.flush_and_join(
+            &self.launcher.settings,
+            &self.store,
+            Some(&streaming),
+            &self.waker,
+        );
+        if let Some(err) = self.overlay.disk_io.take_settings_error() {
+            eprintln!("nightjar: saving settings failed: {err}");
+            if first_save_failure(&mut self.save_failed_told) {
+                self.launcher.notify(
+                    tr("Changes could not be saved"),
+                    save_failed_text(self.store.dir()),
+                );
+            }
+        }
         // The lock watch belongs to the stream: stop it with the stream, so no
         // observer or poller outlives the stream it was started for.
         drop(self.session_lock.take());
@@ -620,9 +664,10 @@ impl App {
         self.overlay.pc_keyboard.visible = false;
         let (stop, teardown) = streaming.finish(self.window, &mut self.pads);
         self.ui_feedback.resume_after_stream();
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let ui_win = ios_bridge::uikit_window(self.window);
+            ios_bridge::allow_turning(ui_win, true);
             ios_bridge::request_orientation(
                 ui_win,
                 nightjar_policy::touch_modes::StreamOrientation::Rotate,
@@ -713,14 +758,15 @@ impl App {
     }
 
     pub(crate) fn stream_frame(&mut self) {
+        let turn_start = Instant::now();
         // A second screen that fails during the stream says so on it; the launcher's frames
         // only run again once the stream has ended.
         self.second_screen_step();
         let window = self.window;
         let renderer = self.renderer;
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         let ios_info = ios_bridge::display_info(ios_bridge::uikit_window(window));
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         let ios_info: Option<ios_bridge::DisplayInfo> = None;
         let display = startup::display_of_with_info(window, ios_info);
         self.overlay.cached_ios_info = ios_info;
@@ -730,19 +776,74 @@ impl App {
             || self
                 .streaming
                 .as_ref()
-                .is_some_and(|(s, _)| s.device_removed());
+                .is_some_and(|(s, _)| s.render_device_lost());
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         if let Some(info) = ios_info {
+            let safe = nightjar_policy::panel_follow::Insets {
+                top: info.safe_top.max(0.0),
+                bottom: info.safe_bottom.max(0.0),
+                left: info.safe_left.max(0.0),
+                right: info.safe_right.max(0.0),
+            };
+            #[cfg(target_os = "ios")]
+            if streaming.settings.hdr {
+                startup::follow_headroom(window);
+            }
+            // iPhone Duo half open with the fold lying across the window (a stream in portrait):
+            // the picture stands above the fold and the on-screen controls below it. With the
+            // fold standing upright (a stream in landscape) the picture keeps the whole screen: a
+            // half would show it at about a quarter of its size however little the phone is bent.
+            let half_open = ios_bridge::known_foldable()
+                .then(|| ios_bridge::fold_division(ios_bridge::uikit_window(window)))
+                .flatten();
+            if ios_bridge::known_foldable()
+                && let Some(free) = streaming.mobile.turn_lock.for_stream(
+                    streaming.settings.stream_orientation, half_open.is_some(), turn_start,
+                )
+            {
+                eprintln!("nightjar: the stream {}", if free { "may turn upright" } else { "stays sideways" });
+                ios_bridge::allow_turning(ios_bridge::uikit_window(window), free);
+            }
+            let fold = half_open.filter(|fold| fold.w > fold.h);
+            let (insets, controls) = match fold {
+                Some(fold) => {
+                    let (mut w, mut h) = (0, 0);
+                    // SAFETY: live SDL window on the main thread.
+                    unsafe { SDL_GetWindowSize(window, &mut w, &mut h) };
+                    let size = (w as f32, h as f32);
+                    (
+                        nightjar_policy::panel_follow::pane_above_fold(size, safe, fold).unwrap_or(safe),
+                        nightjar_policy::panel_follow::pane_below_fold(size, safe, fold),
+                    )
+                }
+                None => (safe, None),
+            };
+            let controls = controls.map(|pane| stream::mobile_runtime::SafeInsets {
+                top: pane.top,
+                bottom: pane.bottom,
+                left: pane.left,
+                right: pane.right,
+            });
+            if controls != streaming.mobile.controls_pane {
+                // A posture change need not resize the window or deliver finger-up events.
+                // Release the old controls and redraw even on a static desktop.
+                if controls.is_some() != streaming.mobile.controls_pane.is_some() {
+                    streaming.forget_fingers(&self.pads);
+                }
+                streaming.mobile.controls_pane = controls;
+                streaming.mobile.last_video_rect = None;
+                streaming.needs_redraw = true;
+            }
             streaming
                 .mobile
                 .set_cached_safe_insets(stream::mobile_runtime::SafeInsets {
-                    top: info.safe_top.max(0.0),
-                    bottom: info.safe_bottom.max(0.0),
-                    left: info.safe_left.max(0.0),
-                    right: info.safe_right.max(0.0),
+                    top: insets.top,
+                    bottom: insets.bottom,
+                    left: insets.left,
+                    right: insets.right,
                 });
         }
         // SAFETY: the window lives as long as the app.
@@ -765,7 +866,7 @@ impl App {
             }
             // SAFETY: a live window.
             let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
-            streaming.audio_follows_focus(focused && !locked_now);
+            streaming.set_session_locked(locked_now, focused);
         }
         let sc26_events = self.pads.take_sc26_events();
         let sc26_opened_menu =
@@ -803,11 +904,12 @@ impl App {
         streaming.follow_fullscreen(window);
         // Automatic mouse mode: the PC's cursor states the notices brought, with the window.
         streaming.follow_mouse(window);
+        streaming.keep_focus_on_duo(window);
         streaming.follow_curtain(window, &mut self.pads);
         #[cfg(windows)]
         streaming.follow_tab_chord(window);
         streaming.pump();
-        streaming.follow_display(display);
+        streaming.follow_display(startup::duo_inner(display));
         if streaming.export_statistics {
             streaming.save_statistics(&self.store.dir().join("statistics"));
         }
@@ -822,10 +924,9 @@ impl App {
                 std::env::consts::ARCH,
                 self.launcher.settings.decoder,
             );
-            match logfile::logs_dir().and_then(|dir| logfile::write_report(&dir, &header)) {
-                Ok(_) => streaming.show_toast(tr("Problem report saved.")),
-                Err(e) => streaming.show_toast(format!("{}: {e}", tr("Could not save the report"))),
-            }
+            self.overlay
+                .disk_io
+                .request_problem_report(header, &self.waker);
         }
         let pad_active = super::controllers_allowed_for(
             streaming,
@@ -840,13 +941,36 @@ impl App {
         } else {
             streaming.wait()
         };
+        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
         let wait = match wait {
-            stream::Wait::For(d) if self.pads.has_sc26() && (pad_active || menu_visible) => {
-                stream::Wait::For(d.min(Duration::from_millis(16)))
+            stream::Wait::For(d) => {
+                let mut d = d;
+                if self.pads.has_sc26() && (pad_active || menu_visible) {
+                    d = d.min(Duration::from_millis(16));
+                }
+                if let Some(flush_in) = self
+                    .overlay
+                    .disk_io
+                    .next_flush_in(Instant::now(), pointer_dragging)
+                {
+                    d = d.min(flush_in);
+                }
+                stream::Wait::For(d)
             }
             other => other,
         };
+        let request = match wait {
+            stream::Wait::Now => Duration::ZERO,
+            stream::Wait::For(d) => d,
+        };
+        let before_events = Instant::now();
         self.wait_stream_events(wait, menu_frame, menu_visible, pad_active, direct_pad_us);
+        let after_events = Instant::now();
+        // Service due 250 Hz controller-mouse ticks immediately after event waiting, before any
+        // presentation or render pass can delay packet transmission.
+        if let Some((streaming, _)) = self.streaming.as_mut() {
+            streaming.tick_controller_mouse(&mut self.pads);
+        }
         // A held D-pad or stick steps the stream menu again, as in the launcher.
         if self.streaming.as_ref().is_some_and(|(s, _)| s.menu_visible) {
             if self.repeat_navigation()
@@ -861,7 +985,7 @@ impl App {
             || self
                 .streaming
                 .as_ref()
-                .is_some_and(|(s, _)| s.device_removed());
+                .is_some_and(|(s, _)| s.render_device_lost());
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
@@ -914,13 +1038,7 @@ impl App {
                     streaming.needs_redraw = true;
                 }
                 FingerTapAction::OnScreenControls => {
-                    streaming.settings.show_onscreen_controls =
-                        !streaming.settings.show_onscreen_controls;
-                    if !streaming.settings.show_onscreen_controls {
-                        streaming.release_virtual_pad(&self.pads);
-                        streaming.mobile.osc_was_active = false;
-                    }
-                    streaming.needs_redraw = true;
+                    streaming.toggle_onscreen_controls(&self.pads);
                 }
                 FingerTapAction::RightClick => {
                     streaming.session.input(|q| {
@@ -970,12 +1088,28 @@ impl App {
         if streaming.update_overlay() && streaming.overlay_visible {
             streaming.note_overlay_updated();
         }
+        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
         save_stream_settings(
             &mut self.launcher.settings,
             &self.store,
-            &mut self.save_failed_told,
+            &mut self.overlay.disk_io,
             streaming,
+            pointer_dragging,
+            self.overlay.osc_editor.active,
+            &self.waker,
         );
+        if let Some(err) = self.overlay.disk_io.take_settings_error() {
+            eprintln!("nightjar: saving settings failed: {err}");
+            if first_save_failure(&mut self.save_failed_told) {
+                streaming.show_toast(save_failed_text(self.store.dir()));
+            }
+        }
+        if let Some(result) = self.overlay.disk_io.take_problem_report_result() {
+            match result {
+                Ok(()) => streaming.show_toast(tr("Problem report saved.")),
+                Err(e) => streaming.show_toast(format!("{}: {e}", tr("Could not save the report"))),
+            }
+        }
         // macOS asks for the password for a USB device or to remove Nightjar's USB helper, and
         // its prompt may not say why: the stream does, again and again for as long as the
         // prompt is up.
@@ -1011,10 +1145,12 @@ impl App {
         let screenshot = std::mem::take(&mut self.screenshot_requested);
         sdl::read_back_frames(renderer, screenshot);
         let dir = self.screenshot_dir.clone();
+        let waker = self.waker.clone();
         let main_renderer = self.renderer;
         let gui_overlay = &mut self.gui_overlay;
         let mut released_textures = false;
         let overlay = &mut self.overlay;
+        let before_present = Instant::now();
         streaming.present(renderer, |s, renderer| {
             // The overlay draws into a display plane's own renderer while the planes show the
             // stream (`kms_scanout`): the gui's textures move to the renderer it draws with.
@@ -1038,16 +1174,27 @@ impl App {
                     .map_or(0, |d| d.as_millis());
                 let path = dir.join(format!("nightjar-stream-{stamp}.png"));
                 // Only the pixels are copied here; the PNG encodes on a background thread and
-                // the toast above announces it when it lands.
-                match sdl::screenshot_async(renderer, path) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        eprintln!("nightjar: screenshot failed: {e}");
-                        s.show_toast(trf("Screenshot failed: {}", &[&e]));
-                    }
+                // wakes the main loop via `waker` when the result lands.
+                let wake = waker.clone();
+                if let Err(e) = sdl::screenshot_async_with_waker(renderer, path, move || wake()) {
+                    eprintln!("nightjar: screenshot failed: {e}");
+                    s.show_toast(trf("Screenshot failed: {}", &[&e]));
                 }
             }
         });
+        if let Some(report) = self.loop_times.observe(
+            [
+                turn_start,
+                before_events,
+                after_events,
+                before_present,
+                Instant::now(),
+            ],
+            request,
+            streaming.replaced_pictures(),
+        ) {
+            eprintln!("{report}");
+        }
         if released_textures {
             reset_launcher_textures(&mut self.hosts, &mut self.launcher, &self.gui.ctx);
         }
@@ -1057,14 +1204,24 @@ impl App {
             streaming.show_toast(trf("Could not save shortcuts: {}", &[&e]));
         }
         if std::mem::take(&mut self.overlay.osc_layout_dirty) {
-            let dir = self.store.dir();
-            if let Ok(json) = serde_json::to_vec_pretty(&streaming.mobile.pad_layout_landscape) {
-                let _ = std::fs::write(dir.join("osc_layout_landscape.json"), json);
-            }
-            if let Ok(json) = serde_json::to_vec_pretty(&streaming.mobile.pad_layout_portrait) {
-                let _ = std::fs::write(dir.join("osc_layout_portrait.json"), json);
-            }
+            let pointer_dragging = self.gui.ctx.dragged_id().is_some();
+            self.overlay.disk_io.schedule_osc(
+                Instant::now(),
+                !self.overlay.osc_editor.active,
+                pointer_dragging,
+            );
         }
+        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
+        self.overlay.disk_io.flush_ready(
+            Instant::now(),
+            pointer_dragging,
+            streaming.menu_visible,
+            self.overlay.osc_editor.active,
+            &self.launcher.settings,
+            &self.store,
+            streaming,
+            &self.waker,
+        );
         // No picture for 12 s after the start means the stream never came up.
         if streaming.facts.role != nightjar_core::http::AppRole::InputOnly
             && !streaming.has_picture()
@@ -1090,7 +1247,7 @@ impl App {
         // The stream ends on it (`render_device_ended`); the launcher then makes the renderer again.
         // SAFETY: reading the event type.
         self.note_render_device(SDL_EventType(unsafe { event.r#type }));
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.take_pairing_url(event) {
             return;
         }
@@ -1170,7 +1327,7 @@ impl App {
             || self
                 .streaming
                 .as_ref()
-                .is_some_and(|(s, _)| s.device_removed())
+                .is_some_and(|(s, _)| s.render_device_lost())
         {
             if crate::render_device::is_exit_event(kind)
                 && let Some((s, _)) = self.streaming.as_mut()
@@ -1184,11 +1341,52 @@ impl App {
         };
         if matches!(
             kind,
+            SDL_EVENT_WINDOW_RESIZED
+                | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+                | SDL_EVENT_WINDOW_DISPLAY_CHANGED
+                | SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED
+                | SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
+                | SDL_EVENT_DISPLAY_ADDED
+                | SDL_EVENT_DISPLAY_REMOVED
+        ) {
+            self.overlay.zoom_dirty = true;
+        }
+        // iPhone Duo's own headroom updates leave the display as it was (`startup::follow_headroom`).
+        #[cfg(target_os = "ios")]
+        // SAFETY: the window member is read for a window event only.
+        let headroom_only = kind == SDL_EVENT_WINDOW_HDR_STATE_CHANGED
+            && unsafe { event.window.data2 } == startup::HEADROOM_ONLY;
+        #[cfg(not(target_os = "ios"))]
+        let headroom_only = false;
+        if matches!(
+            kind,
             SDL_EVENT_WINDOW_HDR_STATE_CHANGED
                 | SDL_EVENT_WINDOW_DISPLAY_CHANGED
                 | SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
-        ) {
+        ) && !headroom_only
+        {
             streaming.display_changed(self.renderer);
+        }
+        // iPhone Duo: opening or closing the phone moves the app between its outer and inner
+        // screens, which UIKit reports as a resize of the window, not a display change. The
+        // stream then follows the new screen as it follows a display change: its size, rate,
+        // HDR headroom and display link (`startup::ios_phone_panel`).
+        #[cfg(target_os = "ios")]
+        if matches!(kind, SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
+            && let Some(size) = startup::ios_phone_panel(self.window)
+            && streaming.panel_resized(size)
+        {
+            // Settings shows the screen's size once the stream ends.
+            self.launcher.display = stream_display_of(self.window);
+            streaming.display_changed(self.renderer);
+            // The fingers were on the other screen, and the orb lay in another place: both start over.
+            streaming.forget_fingers(&self.pads);
+            self.gui.clear_touch_state();
+            self.overlay.floating_orb_finger = None;
+            self.overlay.floating_orb.last_rect = None;
+            if self.overlay.floating_orb.reset_interaction() {
+                self.gui.pointer_gone();
+            }
         }
         if kind == SDL_EVENT_WINDOW_FOCUS_LOST {
             self.gui.clear_touch_state();
@@ -1445,32 +1643,39 @@ pub(crate) const HDR_OFF_NOTE: &str =
 
 /// The toast a stream starts with: a network warning, the PyroWave fallback and what became of
 /// 4:4:4 and 10-bit SDR, else the way to the Control Center: `pad`, the controller's
-/// ([`pad_menu_hint`], under gamescope), or the stream hotkeys.
+/// ([`pad_menu_hint`], under gamescope and on an Apple TV), or the stream hotkeys where `keys`
+/// (a keyboard in hand, `InputSource::names_keys`); else nothing.
 pub(crate) fn start_toast(
     warning: Option<&str>,
     color: Option<&str>,
     pad: Option<String>,
+    keys: bool,
 ) -> String {
     let lines: Vec<&str> = warning.into_iter().chain(color).collect();
     if !lines.is_empty() {
         lines.join("\n")
     } else {
-        pad.unwrap_or_else(controls_hint)
+        pad.or_else(|| keys.then(controls_hint)).unwrap_or_default()
     }
 }
 
 /// Under gamescope, where the controller is the input and Steam keeps the Guide button, the
 /// start toast names the chosen "Buttons to show/hide the Control Center" (`name`, as the controller
-/// names its buttons); None when it is Unset (the hotkeys then), or the same as the quit combo.
+/// names its buttons; `start_back`, Start+Back in the names of a controller that is no Xbox's);
+/// None when it is Unset (the hotkeys then), or the same as the quit combo.
 pub(crate) fn pad_menu_hint(
     menu: crate::config::GamepadMenuCombo,
     quit: crate::config::GamepadQuitCombo,
+    start_back: Option<String>,
     name: impl Fn(crate::config::GamepadQuitCombo) -> String,
 ) -> Option<String> {
     use crate::config::GamepadMenuCombo;
     match (menu, menu.quit()) {
         (GamepadMenuCombo::Unset, _) => None,
-        (_, None) => Some(tr("Start+Back opens the Control Center").to_owned()),
+        (_, None) => Some(match start_back {
+            Some(names) => trf("{} opens the Control Center", &[&names]),
+            None => tr("Start+Back opens the Control Center").to_owned(),
+        }),
         (_, Some(combo)) if combo == quit => None,
         (_, Some(combo)) => Some(trf("{} opens the Control Center", &[&name(combo)])),
     }

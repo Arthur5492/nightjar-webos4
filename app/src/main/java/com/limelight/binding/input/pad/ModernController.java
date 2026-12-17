@@ -7,6 +7,7 @@ import android.graphics.Rect;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -43,7 +44,8 @@ public final class ModernController {
     static final String PREFS = "osc_modern";
     static final String GLOBAL_KEY = PadLayoutKeys.ROOT;
     /** The classic controller's resends: some hosts drop a report that follows another closely. */
-    private static final long[] RESEND_MS = {25, 50, 75};
+    private static final long RESEND_INTERVAL_MS = 25L;
+    private static final int RESEND_COUNT = 3;
 
     private final Context context;
     private final FrameLayout frame;
@@ -60,6 +62,9 @@ public final class ModernController {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Map<PadLayout.Control, PadControlView> views = new EnumMap<>(PadLayout.Control.class);
     private final Runnable resend;
+    private boolean resendScheduled;
+    private long lastChangedUptimeMs;
+    private int resendsSentForChange;
     private final View.OnLayoutChangeListener resize;
     private PadLayout layout;
     private boolean perGame, shown = true, landscape;
@@ -116,7 +121,25 @@ public final class ModernController {
         this.overlay = new PadCustomOverlay(context, frame, painter.skin, heldInputs, gamepad, this::changed);
         this.overlay.setLayoutSwitchListener(this::switchToPreset);
         this.landscape = landscape();
-        resend = gamepad::resend;
+        resend = new Runnable() {
+            @Override
+            public void run() {
+                resendScheduled = false;
+                long now = SystemClock.uptimeMillis();
+                long elapsed = now - lastChangedUptimeMs;
+                if (elapsed < RESEND_INTERVAL_MS) {
+                    resendScheduled = true;
+                    handler.postDelayed(this, RESEND_INTERVAL_MS - elapsed);
+                    return;
+                }
+                gamepad.resend();
+                resendsSentForChange++;
+                if (resendsSentForChange < RESEND_COUNT) {
+                    resendScheduled = true;
+                    handler.postDelayed(this, RESEND_INTERVAL_MS);
+                }
+            }
+        };
         resize = (v, l, t, r, b, ol, ot, or, ob) -> {
             if (r - l != or - ol || b - t != ob - ot
                     || frame.getPaddingLeft() != lastPadL || frame.getPaddingTop() != lastPadT
@@ -293,12 +316,17 @@ public final class ModernController {
         // The acceleration curve and the Trackpad speed reach the pointer touchpad's motion model, here and in
         // applyAppearance; the speed sets how far Camera mode turns, PointerMove applies it to the pointer.
         String curve = prefs.trackpadAcceleration ? prefs.trackpadAccelerationCurve : PointerAcceleration.LINEAR;
+        overlay.setDefaultStickAimConfig(curve, prefs.trackpadSpeed);
         for (PadLayout.Control control : PadLayout.Control.values()) {
             if (forcedHidden(control)) continue;
             PadControlView view = new PadControlView(context, control, painter, gamepad, this::changed, keys);
             view.configureStick(prefs.oscFloatingSticks, prefs.oscStickDeadzone / 100f);
             view.setHaptics(prefs.vibrateOsc);
             view.setHapticStyle(layout.spec(control).haptic);
+            view.setDragAim(layout.spec(control).dragAim);
+            view.setAimForwarder(overlay.aimForwarder(),
+                    PadCustomOverlay.CONTROL_TOKEN_BASE + control.ordinal(),
+                    () -> overlay.prepareButtonAim(true));
             view.setStickTouch(prefs.oscSteamControls);
             view.setTouchSink(this::touch);
             view.setPointerSink(pointerSink);
@@ -501,8 +529,12 @@ public final class ModernController {
     }
 
     private void changed() {
-        handler.removeCallbacks(resend);
-        for (long delay : RESEND_MS) handler.postDelayed(resend, delay);
+        lastChangedUptimeMs = SystemClock.uptimeMillis();
+        resendsSentForChange = 0;
+        if (!resendScheduled) {
+            resendScheduled = true;
+            handler.postDelayed(resend, RESEND_INTERVAL_MS);
+        }
     }
 
     public void show() {
@@ -541,9 +573,12 @@ public final class ModernController {
         painter.setGlyph(layout.glyph());
         painter.setFacesSwapped(layout.facesSwapped());
         String curve = prefs.trackpadAcceleration ? prefs.trackpadAccelerationCurve : PointerAcceleration.LINEAR;
+        overlay.setDefaultStickAimConfig(curve, prefs.trackpadSpeed);
         for (Map.Entry<PadLayout.Control, PadControlView> entry : views.entrySet()) {
             PadControlView view = entry.getValue();
-            view.setHapticStyle(layout.spec(entry.getKey()).haptic);
+            PadLayout.Spec spec = layout.spec(entry.getKey());
+            view.setHapticStyle(spec.haptic);
+            view.setDragAim(spec.dragAim);
             if (entry.getKey() == PadLayout.Control.POINTER_PAD) {
                 view.configurePointer(layout.pointerMode() == PadLayout.PointerMode.CAMERA, curve, prefs.trackpadSpeed);
             }
@@ -555,6 +590,8 @@ public final class ModernController {
         for (PadControlView view : views.values()) view.release();
         overlay.releaseInput();
         handler.removeCallbacks(resend);
+        resendScheduled = false;
+        resendsSentForChange = 0;
         gamepad.releaseAll();
         heldInputs.releaseAll();
     }

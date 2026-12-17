@@ -147,11 +147,11 @@ pub(crate) fn connect(
     let route = crate::network::route(&plan.record.address);
     let toward = route.toward;
     let network = plan.network.toward(toward);
-    let family = plan.info.capabilities.family();
-    let client_wireless = tells_host_wireless(true, family, network.wireless());
+    let supports_wireless_hint = plan.info.capabilities.supports_client_wireless_hint();
+    let client_wireless = tells_host_wireless(true, supports_wireless_hint, network.wireless());
     let routed_link_mbps = network.wired_link_mbps();
     if network.wireless() && !client_wireless {
-        eprintln!("nightjar: not telling the PC the route is wireless: the PC is not a Rubylight host");
+        eprintln!("nightjar: not telling the PC the route is wireless: the PC does not support the wireless-route hint");
     }
     eprintln!(
         "nightjar: route to the PC: {}",
@@ -367,11 +367,11 @@ pub(crate) fn connect(
             settings.audio_passthrough,
             settings.mute_audio,
         ),
-        haptics_pcm: !cfg!(target_os = "ios")
+        haptics_pcm: !cfg!(any(target_os = "ios", target_os = "tvos"))
             && settings.controllers
             && settings.controller_audio
             && role != AppRole::RemoteMonitor,
-        ps_speaker_pcm: !cfg!(target_os = "ios")
+        ps_speaker_pcm: !cfg!(any(target_os = "ios", target_os = "tvos"))
             && settings.controllers
             && settings.controller_audio
             && role != AppRole::RemoteMonitor,
@@ -462,6 +462,9 @@ pub(crate) fn connect(
         interrupt,
     )
     .map_err(|e| {
+        if e.video_abandoned {
+            lock(&shared.teardowns).push(crate::stream::Teardown::abandoned());
+        }
         let host_failure = ((plan.recovery.is_none() || (packed444 && e.code == 400))
             && nightjar_policy::launch::refused_in_handshake(Some(e.stage.name())))
         .then(|| {
@@ -479,7 +482,7 @@ pub(crate) fn connect(
                 host_failure.as_deref(),
             );
         ConnectError {
-            retryable: recovery::transient_start(e.stage, e.code),
+            retryable: !e.video_abandoned && recovery::transient_start(e.stage, e.code),
             cause: start_cause(e.stage),
             message: start_failure_text(format!("Could not start the stream: {e}"), e.stage, || {
                 plan.recovery.is_none().then_some(host_failure).flatten()
@@ -630,9 +633,10 @@ pub(crate) fn connect(
             & nightjar_core::control::negotiation::feature::PEN_TOUCH_EVENTS
             != 0
             && role != AppRole::RemoteMonitor,
-        phase_lock: outcome
-            .host_control_messages
-            .contains(&rubylight_protocol::phase_lock::REPORT_MESSAGE_TYPE),
+        phase_lock: settings.phase_lock
+            && outcome
+                .host_control_messages
+                .contains(&rubylight_protocol::phase_lock::REPORT_MESSAGE_TYPE),
         early_decode: early_state(
             early,
             outcome.negotiated_video_format & VIDEO_FORMAT_MASK_PYROWAVE != 0,

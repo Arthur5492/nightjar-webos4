@@ -153,8 +153,16 @@ impl Evidence {
         map.insert("restartOffered".into(), Value::from(self.restart_offered));
         map.insert("shutdownOffered".into(), Value::from(self.shutdown_offered));
         map.insert(
+            "hibernateOffered".into(),
+            Value::from(self.hibernate_offered),
+        );
+        map.insert(
             "restartShutdownPermission".into(),
             Value::from(self.restart_shutdown_permission),
+        );
+        map.insert(
+            "hibernatePermission".into(),
+            Value::from(self.native_sleep_permission),
         );
         map.insert("updateOffered".into(), Value::from(self.update_offered));
         map.insert("pairingOffered".into(), Value::from(self.pairing_offered));
@@ -367,7 +375,9 @@ impl Evidence {
             mic_only_offered: opt_bool("micOnlyOffered")?,
             restart_offered: opt_bool("restartOffered")?,
             shutdown_offered: opt_bool("shutdownOffered")?,
+            hibernate_offered: opt_bool("hibernateOffered")?,
             restart_shutdown_permission: opt_bool("restartShutdownPermission")?,
+            native_sleep_permission: opt_bool("hibernatePermission")?,
             update_offered: opt_bool("updateOffered")?,
             pairing_offered: opt_bool("pairingOffered")?,
             pairing_permission: opt_bool("pairingPermission")?,

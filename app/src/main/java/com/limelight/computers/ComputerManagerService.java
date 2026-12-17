@@ -100,6 +100,46 @@ public class ComputerManagerService extends Service {
     private volatile boolean pollingActive;
     private volatile boolean destroyed;
     private boolean discoveryServiceBound;
+    private static final class HubSyncClientFactory implements com.limelight.nativeapi.HubSyncController.ClientFactory {
+        private final java.lang.ref.WeakReference<ComputerManagerService> serviceRef;
+        private volatile Context appContext;
+        private volatile String uniqueId;
+        private volatile boolean cleared;
+
+        HubSyncClientFactory(ComputerManagerService service) {
+            this.serviceRef = new java.lang.ref.WeakReference<>(service);
+        }
+
+        void setUniqueId(String uniqueId) {
+            this.uniqueId = uniqueId;
+        }
+
+        void clear() {
+            cleared = true;
+            appContext = null;
+            uniqueId = null;
+            serviceRef.clear();
+        }
+
+        @Override
+        public com.limelight.nativeapi.NativeApiClient create(ComputerDetails d) {
+            if (cleared) return null;
+            Context ctx = appContext;
+            if (ctx == null) {
+                ComputerManagerService service = serviceRef.get();
+                if (service == null) return null;
+                ctx = service.getApplicationContext();
+                if (ctx != null) {
+                    appContext = ctx;
+                } else {
+                    ctx = service;
+                }
+            }
+            return com.limelight.nativeapi.HubSyncController.nativeClientFor(ctx, d, uniqueId);
+        }
+    }
+
+    private final HubSyncClientFactory hubSyncClients = new HubSyncClientFactory(this);
 
     private ConnectivityManager.NetworkCallback networkCallback;
     private ConnectivityManager.NetworkCallback vpnCallback;
@@ -227,6 +267,10 @@ public class ComputerManagerService extends Service {
             }
         }
 
+        public boolean waitForHostManagerReady() {
+            return awaitHostManagerHandle() != 0 && !destroyed;
+        }
+
         public void waitForPollingStopped() {
             long handle = awaitHostManagerHandle();
             if (handle != 0) NightjarHostsJni.hostManagerWaitForPollingStopped(handle);
@@ -283,8 +327,9 @@ public class ComputerManagerService extends Service {
         }
 
         public ComputerDetails getComputer(String uuid) {
+            if (uuid == null) return null;
             long handle = awaitHostManagerHandle();
-            if (handle == 0 || uuid == null) return null;
+            if (handle == 0) return null;
             String raw = NightjarHostsJni.hostManagerGetSnapshot(handle, uuid);
             if (raw == null || raw.isEmpty()) return null;
             try {
@@ -577,6 +622,7 @@ public class ComputerManagerService extends Service {
             if (destroyed) return;
             IdentityManager ids = new IdentityManager(this);
             idManager = ids;
+            hubSyncClients.setUniqueId(ids.getUniqueId());
             String certPem = "";
             String keyPem = "";
             LimelightCryptoProvider crypto = PlatformBinding.getCryptoProvider(this);
@@ -764,9 +810,11 @@ public class ComputerManagerService extends Service {
                 if (snap.optBoolean("needs_vpn_stun", false) && details.uuid != null) {
                     scheduleVpnStun(details.uuid, details.externalPort);
                 }
-                if (details.state == ComputerDetails.State.ONLINE) wakeTargets.polled(details);
+                // Offline invalidates a pending read and lets the next wake refresh immediately.
+                wakeTargets.polled(details);
                 final Context appCtx = getApplicationContext();
-                com.limelight.nativeapi.HubSyncController.onPumpSnapshot(this, details, d -> com.limelight.nativeapi.HubSyncController.nativeClientFor(appCtx, d));
+                com.limelight.nativeapi.HubSyncController.onPumpSnapshot(
+                        appCtx == null ? this : appCtx, details, hubSyncClients);
                 ComputerManagerListener currentListener = listener;
                 if (currentListener != null && !destroyed) currentListener.notifyComputerUpdated(details);
             } catch (Json.SyntaxException ignored) {
@@ -828,6 +876,8 @@ public class ComputerManagerService extends Service {
 
     @Override
     public void onDestroy() {
+        hubSyncClients.clear();
+        com.limelight.nativeapi.HubSyncController.clearPendingClients(hubSyncClients);
         synchronized (discoveryServiceConnection) {
             destroyed = true;
             discoveryServiceConnection.notifyAll();
@@ -864,11 +914,39 @@ public class ComputerManagerService extends Service {
             activeVpnNetworks.clear();
             hostManagerLock.notifyAll();
         }
-        if (handle != 0) NightjarHostsJni.hostManagerDestroy(handle);
+        if (handle != 0) {
+            NightjarHostsJni.hostManagerStopPolling(handle);
+        }
         Thread events = eventThread;
         eventThread = null;
         if (events != null) {
             events.interrupt();
+        }
+        if (handle != 0) {
+            Thread destroyThread = new Thread(() -> {
+                if (events != null && events != Thread.currentThread()) {
+                    try {
+                        events.join(500);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                awaitTermination(networkChanges, 200);
+                awaitTermination(internetPlayCalls, 200);
+                awaitTermination(wakeRequests, 200);
+                NightjarHostsJni.hostManagerDestroy(handle);
+            }, "host-manager-destroy");
+            destroyThread.setDaemon(true);
+            destroyThread.start();
+        }
+    }
+
+    private static void awaitTermination(ExecutorService executor, long timeoutMs) {
+        if (executor == null) return;
+        try {
+            executor.awaitTermination(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -910,8 +988,7 @@ public class ComputerManagerService extends Service {
         String certB64 = optNull(snap, "server_cert_b64");
         if (certB64 != null) target.serverCert = decodeCert(certB64);
         if (si != null) {
-            int port = target.activeAddress != null ? target.activeAddress.port : NvHTTP.DEFAULT_HTTP_PORT;
-            NvHTTP.applyServerInfoSnapshot(target, si, port);
+            NvHTTP.applyServerInfoSnapshot(target, si);
         } else {
             String capsRaw = optNull(snap, "capabilities_json");
             if (capsRaw != null && !capsRaw.isEmpty()) {

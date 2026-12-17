@@ -78,5 +78,29 @@ public class NvConnectionFoundationAbrTest {
         }
 
         @Override public void cancelPendingRequests() { cancellations++; }
+
+        @Override public JSONObject sendFoundationAbrFeedback(JSONObject feedback) throws IOException {
+            requests.add(feedback);
+            try {
+                return new JSONObject().put("newBitrate", 24000);
+            } catch (org.json.JSONException e) {
+                throw new IOException(e);
+            }
+        }
+    }
+
+    @Test
+    public void sendFoundationAbrFeedbackUsesFoundationAbrHttpNotNullableHttpField() throws Exception {
+        Http abr = new Http();
+        NvConnection connection = new NvConnection(null, new ComputerDetails.AddressTuple("127.0.0.1", 47989),
+                47984, "test", new StreamConfiguration.Builder().build(), null, null);
+        // Set only foundationAbrHttp while leaving http null; sendFoundationAbrFeedback must still route cleanly.
+        java.lang.reflect.Field f = NvConnection.class.getDeclaredField("foundationAbrHttp");
+        f.setAccessible(true);
+        f.set(connection, abr);
+        JSONObject fb = new JSONObject().put("currentBitrate", 30000);
+        JSONObject reply = connection.sendFoundationAbrFeedback(fb);
+        assertEquals(24000, reply.getInt("newBitrate"));
+        assertSame(fb, abr.requests.get(abr.requests.size() - 1));
     }
 }

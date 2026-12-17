@@ -3,18 +3,12 @@
 //! provider `0x003C`, application 4) peak in nits, and the Dolby Vision RPU summary
 //! (`vdr_rpu_profile`, base-layer full-range flag, L1 `max_pq`, `source_max_pq`).
 //!
-//! The walks deliberately mirror the two in-tree references so both decode paths report the
-//! same numbers: `media::Frame::hdr10_plus_peak` semantics (FFmpeg stores MaxSCL as the
-//! rational `raw/100000`; the mapping `10000 * num/den` makes the raw 17-bit value worth
-//! `raw / 10` nits — see `stream/direct.rs`'s MaxSCL test) and the VideoToolbox submit path's
-//! stateless SEI/RPU walk in `stream/macos_vt.rs` (`hdr10_plus_peak_from_sei`,
-//! `dolby_vision_from_rpu`), whose Dolby Vision walk is mirrored here field for field. The
-//! HDR10+ T.35 walk below is the single source both paths share: `stream/macos_vt.rs`
-//! imports [`hdr10_plus_peak_from_t35`] and [`RbspReader`] from this module instead of
-//! carrying a second copy.
+//! The native HEVC validator and VideoToolbox framer feed the same SEI/RPU reader as
+//! they walk each access unit. HDR10+ MaxSCL follows `media::Frame::hdr10_plus_peak`:
+//! FFmpeg stores `raw/100000`, so a 10000-nit PQ peak gives `raw / 10` nits.
 //! All scans are bounded: a truncated or malformed message yields `None` for that piece,
 //! never a partial peak and never a panic, so a picture without dynamic metadata decodes
-//! exactly as before. AV1 metadata OBUs are deferred with the AV1 parser (Phase 2).
+//! exactly as before. AV1 metadata OBUs have their own reader below.
 
 use super::framing::nal_units;
 use super::types::Codec;
@@ -41,10 +35,26 @@ pub struct DolbyVisionRaw {
     pub source_max_pq: u16,
 }
 
+impl SeiMetadata {
+    /// Consume one HEVC NAL during an existing Annex-B walk. Keep the first
+    /// valid message of each kind even when other messages are truncated.
+    pub(crate) fn observe_hevc(&mut self, payload: &[u8]) {
+        match super::framing::hevc_nal_type(payload) {
+            Some(39) if self.hdr10_plus_peak.is_none() => {
+                self.hdr10_plus_peak = payload.get(2..).and_then(hdr10_plus_peak_from_sei_payload);
+            }
+            Some(62) if self.dolby_vision.is_none() => {
+                self.dolby_vision = payload.get(2..).and_then(dolby_vision_from_rpu_payload);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Extracts HDR10+ and Dolby Vision metadata from one access unit by scanning its NAL
 /// headers (bounded; stops as soon as both pieces for this codec are found). HEVC reads
 /// prefix-SEI type 39 and RPU type 62; H.264 reads SEI type 6 for HDR10+ only; AV1 yields
-/// nothing until its parser lands.
+/// nothing here because it uses OBUs.
 pub fn sei_metadata(codec: Codec, au: &[u8]) -> SeiMetadata {
     let mut found = SeiMetadata::default();
     match codec {
@@ -53,24 +63,7 @@ pub fn sei_metadata(codec: Codec, au: &[u8]) -> SeiMetadata {
                 if found.hdr10_plus_peak.is_some() && found.dolby_vision.is_some() {
                     break;
                 }
-                let Some(nal_type) = super::framing::hevc_nal_type(unit.payload) else {
-                    continue;
-                };
-                match nal_type {
-                    39 if found.hdr10_plus_peak.is_none() => {
-                        found.hdr10_plus_peak = unit
-                            .payload
-                            .get(2..)
-                            .and_then(hdr10_plus_peak_from_sei_payload);
-                    }
-                    62 if found.dolby_vision.is_none() => {
-                        found.dolby_vision = unit
-                            .payload
-                            .get(2..)
-                            .and_then(dolby_vision_from_rpu_payload);
-                    }
-                    _ => {}
-                }
+                found.observe_hevc(unit.payload);
             }
         }
         Codec::H264 => {
@@ -165,8 +158,7 @@ fn t35_skip(reader: &mut RbspReader<'_>, end: usize, count: usize) -> Option<()>
 /// set, then the first window's three 17-bit MaxSCL values. FFmpeg stores MaxSCL as
 /// `raw/100000` and `hdr10_plus_peak` maps it back with `10000 * num/den`, i.e.
 /// `raw / 10` here; `media::Frame::hdr10_plus_peak` behaviour is mirrored exactly
-/// (window 0 only, a zero peak is no peak). Shared with `stream/macos_vt.rs`, which
-/// imports this function and [`RbspReader`] rather than carrying a second copy.
+/// (window 0 only, a zero peak is no peak).
 pub(crate) fn hdr10_plus_peak_from_t35(reader: &mut RbspReader<'_>, end: usize) -> Option<f32> {
     const HEADER: [u8; 6] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
     for want in HEADER {
@@ -239,12 +231,110 @@ fn skip_ue_coef(reader: &mut RbspReader<'_>, fixed: bool, denom_bits: u32) -> Op
 /// display-management data, and its version-1 extension blocks. Anything this stateless
 /// walk cannot do — a `use_prev_vdr_rpu` frame, compressed DM above level 1, an unsupported
 /// `rpu_format`, a mapping method past polynomial/MMR — yields `None`, never a guessed peak.
-/// This mirrors `stream/macos_vt.rs::dolby_vision_from_rpu` field for field.
 pub fn dolby_vision_from_rpu_payload(payload: &[u8]) -> Option<DolbyVisionRaw> {
     let mut reader = RbspReader::new(payload);
     if reader.byte()? != 25 {
         return None; // RPU NAL prefix byte
     }
+    dolby_vision_from_rpu_body(&mut reader)
+}
+
+/// Extracts HDR10+ peak and Dolby Vision Profile 10.1 RPU metadata from one AV1
+/// `OBU_METADATA` payload (starting at `metadata_type` LEB128).
+pub fn av1_metadata_obu_sei(payload: &[u8]) -> SeiMetadata {
+    let Some((metadata_type, rest)) = read_leb128(payload) else {
+        return SeiMetadata::default();
+    };
+    if metadata_type != 4 {
+        // Only METADATA_TYPE_ITUT_T35 carries HDR10+ or Dolby Vision RPUs.
+        return SeiMetadata::default();
+    }
+    let mut found = SeiMetadata::default();
+    if let Some(peak) = hdr10_plus_peak_from_t35(&mut RbspReader::raw(rest), rest.len() * 8) {
+        found.hdr10_plus_peak = Some(peak);
+    }
+    if let Some(dovi) = dolby_vision_from_av1_t35(rest) {
+        found.dolby_vision = Some(dovi);
+    }
+    found
+}
+
+fn read_leb128(data: &[u8]) -> Option<(u64, &[u8])> {
+    let mut value = 0u64;
+    for (i, &byte) in data.iter().take(8).enumerate() {
+        value |= u64::from(byte & 0x7F) << (i * 7);
+        if byte & 0x80 == 0 {
+            return Some((value, &data[i + 1..]));
+        }
+    }
+    None
+}
+
+fn read_emdf_variable(reader: &mut RbspReader<'_>, count: u32) -> Option<u32> {
+    let mut value = 0u32;
+    for _ in 0..8 {
+        value = value.checked_shl(count)?.checked_add(reader.bits(count)?)?;
+        if reader.bit()? == 0 {
+            return Some(value);
+        }
+        value = value.checked_add(1)?;
+    }
+    None
+}
+
+/// Parses an AV1 ITU-T T.35 Dolby Vision Profile 10 EMDF container (`0xB5 0x00 0x3B 0x00 0x00 0x08 0x00`)
+/// and extracts the embedded RPU body (which omits the HEVC `0x19` prefix and emulation prevention).
+pub fn dolby_vision_from_av1_t35(t35: &[u8]) -> Option<DolbyVisionRaw> {
+    const HEADER: [u8; 7] = [0xB5, 0x00, 0x3B, 0x00, 0x00, 0x08, 0x00];
+    let body = t35.strip_prefix(&HEADER)?;
+    let mut reader = RbspReader::raw(body);
+    let version = reader.bits(2)?;
+    if version == 3 {
+        read_emdf_variable(&mut reader, 2)?;
+    }
+    let key_id = reader.bits(3)?;
+    if key_id == 7 {
+        read_emdf_variable(&mut reader, 3)?;
+    }
+    for _ in 0..64 {
+        let mut payload_id = reader.bits(5)?;
+        if payload_id == 0 {
+            return None;
+        }
+        if payload_id == 31 {
+            payload_id = payload_id.checked_add(read_emdf_variable(&mut reader, 5)?)?;
+        }
+        if reader.bit()? == 1 {
+            reader.skip(12)?; // smploffste
+        }
+        if reader.bit()? == 1 {
+            read_emdf_variable(&mut reader, 11)?; // duratione
+        }
+        if reader.bit()? == 1 {
+            read_emdf_variable(&mut reader, 2)?; // groupide
+        }
+        if reader.bit()? == 1 {
+            let codec_data_size = reader.bits(8)? as usize;
+            reader.skip(codec_data_size.checked_mul(8)?)?;
+        }
+        let _discard_unknown = reader.bit()?;
+        let payload_size = read_emdf_variable(&mut reader, 8)? as usize;
+        if payload_size > 65_536 {
+            return None;
+        }
+        if payload_id == 256 {
+            let mut rpu_bytes = Vec::with_capacity(payload_size);
+            for _ in 0..payload_size {
+                rpu_bytes.push(reader.bits(8)? as u8);
+            }
+            return dolby_vision_from_rpu_body(&mut RbspReader::raw(&rpu_bytes));
+        }
+        reader.skip(payload_size.checked_mul(8)?)?;
+    }
+    None
+}
+
+fn dolby_vision_from_rpu_body(reader: &mut RbspReader<'_>) -> Option<DolbyVisionRaw> {
     if reader.bits(6)? != 2 {
         return None; // rpu_type
     }
@@ -333,7 +423,7 @@ pub fn dolby_vision_from_rpu_payload(payload: &[u8]) -> Option<DolbyVisionRaw> {
                         return None; // linear interpolation: FFmpeg rejects it here too
                     }
                     for _ in 0..=order_minus1 + 1 {
-                        skip_se_coef(&mut reader, fixed, denom_bits)?;
+                        skip_se_coef(reader, fixed, denom_bits)?;
                     }
                 }
                 1 => {
@@ -342,10 +432,10 @@ pub fn dolby_vision_from_rpu_payload(payload: &[u8]) -> Option<DolbyVisionRaw> {
                     if order_minus1 > 2 {
                         return None;
                     }
-                    skip_se_coef(&mut reader, fixed, denom_bits)?;
+                    skip_se_coef(reader, fixed, denom_bits)?;
                     for _ in 0..order_minus1 + 1 {
                         for _ in 0..7 {
-                            skip_se_coef(&mut reader, fixed, denom_bits)?;
+                            skip_se_coef(reader, fixed, denom_bits)?;
                         }
                     }
                 }
@@ -356,9 +446,9 @@ pub fn dolby_vision_from_rpu_payload(payload: &[u8]) -> Option<DolbyVisionRaw> {
     if use_nlq {
         for _ in 0..3 {
             reader.skip(el_bit_depth as usize)?;
-            skip_ue_coef(&mut reader, fixed, denom_bits)?;
-            skip_ue_coef(&mut reader, fixed, denom_bits)?;
-            skip_ue_coef(&mut reader, fixed, denom_bits)?;
+            skip_ue_coef(reader, fixed, denom_bits)?;
+            skip_ue_coef(reader, fixed, denom_bits)?;
+            skip_ue_coef(reader, fixed, denom_bits)?;
         }
     }
 
@@ -416,7 +506,7 @@ pub fn dolby_vision_from_rpu_payload(payload: &[u8]) -> Option<DolbyVisionRaw> {
 }
 
 /// One SEI payloadType/payloadSize run starting from its first byte (0xFF bytes count 255
-/// each, the final byte adds its value). Shared with `stream/macos_vt.rs`.
+/// each, the final byte adds its value).
 pub(crate) fn sei_varlen(reader: &mut RbspReader<'_>, first: u8) -> Option<u32> {
     let mut value = 0u32;
     let mut cur = first;
@@ -431,14 +521,14 @@ pub(crate) fn sei_varlen(reader: &mut RbspReader<'_>, first: u8) -> Option<u32> 
 }
 
 /// MSB-first bit reader over an RBSP byte stream (emulation-prevention bytes skipped on the
-/// fly), returning `None` past the end so malformed SEI/RPU payloads stop the walk. Shared
-/// with `stream/macos_vt.rs` (its SEI/RPU walks read through this type).
+/// fly), returning `None` past the end so malformed SEI/RPU payloads stop the walk.
 pub(crate) struct RbspReader<'a> {
     data: &'a [u8],
     pos: usize,
     zeros: u8,
     cur: u8,
     left: u32,
+    unescape: bool,
     pub(crate) consumed: usize,
 }
 
@@ -450,6 +540,20 @@ impl<'a> RbspReader<'a> {
             zeros: 0,
             cur: 0,
             left: 0,
+            unescape: true,
+            consumed: 0,
+        }
+    }
+
+    /// Raw MSB-first bit reader without Annex-B `0x00 0x00 0x03` unescaping (used by AV1 OBUs).
+    pub(crate) fn raw(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            zeros: 0,
+            cur: 0,
+            left: 0,
+            unescape: false,
             consumed: 0,
         }
     }
@@ -458,15 +562,17 @@ impl<'a> RbspReader<'a> {
         loop {
             let byte = *self.data.get(self.pos)?;
             self.pos += 1;
-            if self.zeros >= 2 && byte == 3 {
-                self.zeros = 0;
-                continue;
+            if self.unescape {
+                if self.zeros >= 2 && byte == 3 {
+                    self.zeros = 0;
+                    continue;
+                }
+                self.zeros = if byte == 0 {
+                    self.zeros.saturating_add(1)
+                } else {
+                    0
+                };
             }
-            self.zeros = if byte == 0 {
-                self.zeros.saturating_add(1)
-            } else {
-                0
-            };
             return Some(byte);
         }
     }
@@ -505,16 +611,34 @@ impl<'a> RbspReader<'a> {
     }
 
     pub(crate) fn skip(&mut self, count: usize) -> Option<()> {
+        // Upper bound on remaining RBSP bits (emulation-prevention bytes can only
+        // reduce the real count): reject impossible skips upfront in O(1) before
+        // touching the loop.
+        let max_available = self
+            .data
+            .len()
+            .saturating_sub(self.pos)
+            .saturating_mul(8)
+            .saturating_add(self.left as usize);
+        if count > max_available {
+            return None;
+        }
         let mut remaining = count;
-        while remaining > 0 {
-            if self.left == 0 {
-                self.cur = self.fetch_byte()?;
-                self.left = 8;
-            }
-            let take = (remaining as u32).min(self.left);
+        if self.left > 0 {
+            let take = remaining.min(self.left as usize) as u32;
             self.left -= take;
             remaining -= take as usize;
             self.consumed += take as usize;
+        }
+        while remaining >= 8 {
+            self.fetch_byte()?;
+            remaining -= 8;
+            self.consumed += 8;
+        }
+        if remaining > 0 {
+            self.cur = self.fetch_byte()?;
+            self.left = 8 - remaining as u32;
+            self.consumed += remaining;
         }
         Some(())
     }
@@ -714,6 +838,23 @@ mod tests {
     }
 
     #[test]
+    fn hevc_validation_collects_metadata_and_still_checks_later_nals() {
+        let clip = crate::mp4::read(crate::latency_bench::HEVC_CLIP).unwrap();
+        let hdr = hevc_sei_au([4000, 9000, 2500]);
+        let mut au = vec![0, 0, 0, 1];
+        au.extend_from_slice(nal_units(&hdr).next().unwrap().payload);
+        au.extend_from_slice(&clip.samples[0]);
+        let mut parser = crate::native_decode::HevcParser::new();
+        let info = parser.parse_access_unit(&au).unwrap();
+        assert_eq!(info.sei.hdr10_plus_peak, Some(900.0));
+        let next = parser.parse_access_unit(&clip.samples[1]).unwrap();
+        assert_eq!(next.sei.hdr10_plus_peak, None);
+
+        au.extend_from_slice(&[0, 0, 1, 0x26]); // truncated two-byte HEVC header
+        assert!(parser.parse_access_unit(&au).is_err());
+    }
+
+    #[test]
     fn hdr10plus_rejects_zero_wrong_provider_and_truncation() {
         assert_eq!(
             sei_metadata(Codec::Hevc, &hevc_sei_au([0, 0, 0])).hdr10_plus_peak,
@@ -890,5 +1031,148 @@ mod tests {
             None,
             "prefix alone is not an RPU"
         );
+    }
+
+    #[test]
+    fn rbsp_reader_skip_rejects_large_and_u32_multiple_counts_without_hanging() {
+        let data = [0xAA, 0xBB, 0xCC, 0xDD];
+        // Both aligned (left == 0) and unaligned (left > 0) states must reject a
+        // 2^32-bit skip (and larger multiples/offsets) immediately instead of
+        // truncating `(remaining as u32)` to 0 and looping forever.
+        let mut huge_skips = vec![usize::MAX];
+        if let Ok(two_pow_32) = usize::try_from(1u64 << 32) {
+            huge_skips.extend([two_pow_32, two_pow_32 + 3, two_pow_32 * 3]);
+        }
+        for skip_bits in huge_skips {
+            let mut aligned = RbspReader::new(&data);
+            assert_eq!(
+                aligned.skip(skip_bits),
+                None,
+                "aligned skip({skip_bits:#x})"
+            );
+
+            let mut unaligned = RbspReader::new(&data);
+            assert_eq!(unaligned.bits(3), Some(0b101));
+            assert_eq!(
+                unaligned.skip(skip_bits),
+                None,
+                "unaligned skip({skip_bits:#x})"
+            );
+        }
+
+        // Zero-bit skip is a no-op whether aligned or mid-byte.
+        let mut zero = RbspReader::new(&data);
+        assert_eq!(zero.skip(0), Some(()));
+        assert_eq!(zero.consumed, 0);
+        assert_eq!(zero.bits(3), Some(0b101));
+        assert_eq!(zero.skip(0), Some(()));
+        assert_eq!(zero.consumed, 3);
+
+        // Emulation-prevention byte (`00 00 03 01 AB` -> 4 RBSP bytes = 32 bits,
+        // even though the raw slice has 5 bytes = 40 bits): skipping 33 bits passes
+        // the raw upper-bound check and must still return None at unescaped EOF,
+        // while skipping across `00 00 03` must preserve alignment and state.
+        let escaped = [0x00, 0x00, 0x03, 0x01, 0xAB];
+        let mut over = RbspReader::new(&escaped);
+        assert_eq!(over.skip(33), None);
+        let mut exact = RbspReader::new(&escaped);
+        assert_eq!(exact.bits(4), Some(0));
+        assert_eq!(exact.skip(20), Some(())); // finishes 0x00, skips 0x00, unescapes 0x03, skips 0x01
+        assert_eq!(exact.consumed, 24);
+        assert_eq!(exact.byte(), Some(0xAB));
+        assert_eq!(exact.skip(1), None);
+    }
+
+    #[test]
+    fn crafted_dv_rpu_with_u32_multiple_ext_block_len_returns_none_instantly() {
+        // Craft a valid DV RPU header up to version-1 extension blocks, then emit a
+        // non-L1 extension block with `ue() == 0x2000_0000` -> `block_bits == 2^32`.
+        // Before the DDA-01 fix, `RbspReader::skip(0x1_0000_0000)` truncated
+        // `remaining as u32` to 0 and spun forever at 100% CPU.
+        let mut w = BitWriter::default();
+        w.write_bits(25, 8); // prefix byte
+        w.write_bits(2, 6); // rpu_type
+        w.write_bits(0, 11); // rpu_format
+        w.write_bits(8, 4); // vdr_rpu_profile
+        w.write_bits(1, 4); // vdr_rpu_level
+        w.write_bool(true); // vdr_seq_info_present_flag
+        w.write_bool(false); // chroma_resampling_explicit_filter_flag
+        w.write_bits(0, 2); // coefficient data type: fixed point
+        w.ue(16); // coef_log2_denom
+        w.write_bits(0, 2); // vdr_rpu_normalized_idc
+        w.write_bool(true); // bl_video_full_range_flag
+        w.ue(2); // bl_bit_depth_minus8 (10-bit)
+        w.ue(2); // el_bit_depth_minus8
+        w.ue(2); // vdr_bit_depth_minus8
+        w.write_bool(false); // spatial_resampling_filter_flag
+        w.write_bits(1, 3); // dm_compression = 1 (skips uncompressed matrix)
+        w.write_bool(false); // el_spatial_resampling_filter_flag
+        w.write_bool(true); // disable_residual_flag
+        w.write_bool(true); // dm_present_flag
+        w.write_bool(false); // use_prev_vdr_rpu_flag
+        w.ue(0); // vdr_rpu_id
+        w.ue(0); // mapping_color_space
+        w.ue(0); // mapping_chroma_format_idc
+        for _ in 0..3 {
+            w.ue(0); // num_pivots_minus2 -> 2 pivots
+            w.zeros(2 * 10);
+        }
+        w.ue(0); // num_x_partitions_minus1
+        w.ue(0); // num_y_partitions_minus1
+        for _ in 0..3 {
+            w.ue(0); // polynomial
+            w.ue(0); // order_minus1
+            w.write_bool(false); // linear interpolation off
+            for _ in 0..2 {
+                w.se(0);
+                w.zeros(16);
+            }
+        }
+        // Display management (compressed = 1).
+        w.ue(0); // affected_dm_metadata_id
+        w.ue(0); // current_dm_metadata_id
+        w.ue(0); // scene_refresh_flag
+        w.ue(1); // num_ext_blocks
+        w.align();
+        w.ue(0x2000_0000); // block_len -> block_bits = 0x1_0000_0000 (2^32)
+        w.write_bits(2, 8); // level 2 (non-L1 -> triggers skip of block_bits)
+        w.write_bits(0xFF, 8); // trailing byte so left > 0 / reader not yet at EOF
+
+        assert_eq!(dolby_vision_from_rpu_payload(&w.bytes), None);
+    }
+
+    #[test]
+    fn crafted_hdr10plus_sei_with_huge_declared_payload_size_returns_none_instantly() {
+        // Non-T.35 SEI message declaring an absurd payloadSize whose skip exceeds the
+        // payload buffer, plus a malformed T.35 message (type 4) whose resync skip
+        // exceeds the buffer: both must terminate immediately with None.
+        let mut unknown_sei = vec![0x05]; // user_data_unregistered (not type 4)
+        unknown_sei.extend(std::iter::repeat_n(0xFF, 16));
+        unknown_sei.push(0x01); // payloadSize = 16 * 255 + 1 = 4081 bytes (32648 bits)
+        unknown_sei.push(0xAA);
+        assert_eq!(hdr10_plus_peak_from_sei_payload(&unknown_sei), None);
+
+        let mut bad_t35_sei = vec![0x04]; // user_data_registered_itu_t_t35
+        bad_t35_sei.extend(std::iter::repeat_n(0xFF, 16));
+        bad_t35_sei.push(0x01);
+        bad_t35_sei.extend_from_slice(&[0x00, 0x01, 0x02]); // wrong header -> resync skip
+        assert_eq!(hdr10_plus_peak_from_sei_payload(&bad_t35_sei), None);
+    }
+
+    #[test]
+    fn av1_profile_10_1_metadata_obu_extracts_dolby_vision() {
+        // Real Rubylight host AV1 Dolby Vision Profile 10.1 OBU fixture (1-byte header + 2-byte LEB128 size).
+        let obu = include_bytes!("../../tests/fixtures/dovi-101-rpu.bin");
+        assert_eq!((obu[0] >> 3) & 0xF, 5, "fixture must be OBU_METADATA");
+        let (_, payload) = read_leb128(&obu[1..]).expect("fixture OBU size");
+        let sei = av1_metadata_obu_sei(payload);
+        let dovi = sei
+            .dolby_vision
+            .expect("AV1 Dolby Vision 10.1 RPU must parse");
+        assert!(dovi.l1_max_pq.is_some() || dovi.source_max_pq > 0);
+        // Truncations must return None cleanly without panicking.
+        for cut in [0usize, 1, 5, 10, 20, payload.len().saturating_sub(1)] {
+            let _ = av1_metadata_obu_sei(&payload[..cut.min(payload.len())]);
+        }
     }
 }

@@ -128,13 +128,11 @@ public class WiredLinkTest {
                 new Route("wlan0", false, false, false, 24, true, false), ethernet("eth0", 24, true))));
     }
 
-    @Test public void onlyARubylightHostOnAWirelessRouteWithTheSettingOnIsTold() {
-        for (HostCapabilities.Family family : HostCapabilities.Family.values()) {
-            boolean rubylight = family == HostCapabilities.Family.RUBYLIGHT;
-            assertEquals(family.name(), rubylight, WiredLink.tellsHostWireless(true, family, true));
-            assertFalse(WiredLink.tellsHostWireless(false, family, true));
-            assertFalse(WiredLink.tellsHostWireless(true, family, false));
-        }
+    @Test public void onlyACapableHostOnAWirelessRouteWithTheSettingOnIsTold() {
+        assertTrue(WiredLink.tellsHostWireless(true, true, true));
+        assertFalse(WiredLink.tellsHostWireless(false, true, true));
+        assertFalse(WiredLink.tellsHostWireless(true, true, false));
+        assertFalse(WiredLink.tellsHostWireless(true, false, true));
     }
 
     @Test public void subnetMatchesPrefixLengthsAndFamilies() throws Exception {

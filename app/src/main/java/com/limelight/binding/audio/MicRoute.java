@@ -779,7 +779,7 @@ public class MicRoute {
     }
 
     /** Runs {@code changed} when an input or output audio device comes or goes; null stops watching. */
-    public void watch(Runnable changed) {
+    public synchronized void watch(Runnable changed) {
         if (audio == null) return;
         if (callback != null) {
             audio.unregisterAudioDeviceCallback(callback);

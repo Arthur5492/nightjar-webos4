@@ -541,3 +541,20 @@ fn a_cover_file_names_its_app() {
     assert_eq!(art_app("7.png"), None);
     assert_eq!(art_app("notes.img"), None);
 }
+
+#[test]
+fn a_new_install_tells_itself_from_one_with_settings_and_a_duo_starts_it_differently() {
+    use nightjar_policy::touch_modes::TouchMode;
+    let dir = std::env::temp_dir().join(format!("nightjar-duo-first-start-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::at(dir.clone()).unwrap();
+    assert!(store.is_new());
+    let mut settings = store.settings();
+    assert_eq!((settings.width, settings.height, settings.bitrate_kbps), (0, 0, 0), "every device's default is the author's");
+    settings.start_on_duo();
+    assert_eq!((settings.width, settings.height, settings.bitrate_kbps), (2670, 1808, 80_000));
+    assert_eq!((settings.touch_mode, settings.keyboard_follows_text_fields), (TouchMode::MultiTouch, false));
+    store.save_settings(&settings).unwrap();
+    assert!(!store.is_new());
+    let _ = std::fs::remove_dir_all(dir);
+}

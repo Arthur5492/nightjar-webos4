@@ -10,8 +10,8 @@ use std::time::Duration;
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong, jstring};
-use nightjar_core::hosts::manager::{HostManager, HostSnapshot, LinkAddOutcome};
 use nightjar_core::hosts::HostEntry;
+use nightjar_core::hosts::manager::{HostManager, HostSnapshot, LinkAddOutcome};
 use nightjar_core::http::ClientIdentity;
 use nightjar_policy::hosts::{EndpointSlot, HostReachState};
 use serde::{Deserialize, Serialize};
@@ -117,10 +117,7 @@ fn snapshot_to_dto(s: &HostSnapshot) -> JniSnapshotDto {
 }
 
 fn jbytes(env: &JNIEnv, arr: &JByteArray) -> Option<Vec<u8>> {
-    if arr.is_null() {
-        return None;
-    }
-    env.convert_byte_array(arr).ok()
+    crate::bridge::byte_array_vec(env, arr)
 }
 
 fn jb(v: bool) -> jboolean {
@@ -145,7 +142,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostMana
         jstr(&mut env, &key_pem),
     ) {
         (Some(uid), Some(cert), Some(key)) if !uid.is_empty() => {
-            ClientIdentity::from_pem(&uid, &cert, &key).ok().map(Arc::new)
+            ClientIdentity::from_pem(&uid, &cert, &key)
+                .ok()
+                .map(Arc::new)
         }
         _ => None,
     };
@@ -359,7 +358,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostMana
     let Ok(sha) = <[u8; 32]>::try_from(sha_vec) else {
         return new_jstring(&env, UNREACHABLE);
     };
-    let (outcome, snap) = bridge.manager.add_computer_for_link(input_to_entry(dto), sha);
+    let (outcome, snap) = bridge
+        .manager
+        .add_computer_for_link(input_to_entry(dto), sha);
     let code = match outcome {
         LinkAddOutcome::Added => 0,
         LinkAddOutcome::Unreachable => 1,
@@ -383,8 +384,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostMana
     let Some(bridge) = HOST_MANAGERS.get(handle) else {
         return JNI_FALSE;
     };
-    let (Some(raw), Some(reply)) = (jstr(&mut env, &dto_json), jstr(&mut env, &internet_play_reply))
-    else {
+    let (Some(raw), Some(reply)) = (
+        jstr(&mut env, &dto_json),
+        jstr(&mut env, &internet_play_reply),
+    ) else {
         return JNI_FALSE;
     };
     let Ok(dto) = serde_json::from_str::<JniHostInputDto>(&raw) else {
@@ -588,9 +591,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostMana
         return;
     };
     let reply = jstr(&mut env, &reply_json).filter(|s| !s.is_empty());
-    let _ = bridge
-        .manager
-        .import_internet_play(&uuid, reply.as_deref());
+    let _ = bridge.manager.import_internet_play(&uuid, reply.as_deref());
 }
 
 #[unsafe(no_mangle)]

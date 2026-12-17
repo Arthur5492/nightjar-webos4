@@ -4,6 +4,7 @@ mod about;
 mod backdrop;
 mod cards;
 mod chrome;
+mod color_lut;
 pub mod control_center;
 pub mod control_center_cards;
 mod controller_studio;
@@ -63,7 +64,9 @@ use crate::console::{self, EndAction, GameState, Source};
 use crate::hosts::{Apps, Art, Handed, Host, Hosts, PcPowerStep, Reach, SleepStep, UpdateStep};
 use nightjar_policy::http::PcPower;
 use crate::strings::{en, tr, trf};
-use crate::stream_types::{pyrowave_bitrate_warning, stream_mode, Display};
+use crate::stream_types::{
+    Display, pyrowave_bitrate_warning, stream_mode, stream_mode_default_bitrate,
+};
 use crate::theme::*;
 use cards::*;
 use dialogs::*;
@@ -117,8 +120,8 @@ pub struct Launcher {
     custom_size: Option<Screen>,
     custom_fps: Option<Screen>,
     pub controller_key: String,
-    /// Drawn on a TV (the webOS app): Settings leaves out what only the desktop app does
-    /// (`settings::tv`).
+    /// Drawn on a TV (the webOS and Apple TV apps): Settings leaves out what only the desktop app
+    /// does (`settings::tv`).
     pub tv: bool,
     /// Drawn on iOS / iPadOS: Settings hides desktop-only rows and exposes mobile touch,
     /// orientation, on-screen controls, and haptics settings (`settings::ios`).
@@ -264,6 +267,14 @@ pub struct Launcher {
     pub latency_bench: crate::latency_bench_state::Bench,
     /// Per-display HDR calibration store (`hdr-calibration.json`).
     pub hdr_calibration_store: nightjar_policy::hdr_calibration::CalibrationStore,
+    /// Per-display 3D LUT color calibration store (`color-luts.json`).
+    pub color_lut_store: nightjar_policy::color_lut::ColorLutStore,
+    /// Last plain-English `.cube` import/save error displayed inside the Color LUT modal.
+    pub color_lut_error: Option<String>,
+    /// Whether the active display's `(sdr, hdr)` assigned `.njlut` asset file is missing on disk.
+    pub color_lut_missing_assets: (bool, bool),
+    /// Renderer/mode note shown when 3D LUT calibration cannot run on the active renderer.
+    pub color_lut_renderer_note: Option<String>,
     /// Active 3-step interactive HDR calibration wizard state.
     pub hdr_calibration: nightjar_policy::hdr_calibration::CalibrationSession,
     /// Normalized display id (`DisplayMatcher::id`) for the window's active monitor.
@@ -305,13 +316,16 @@ fn auto_zoom_now(ctx: &egui::Context) -> u32 {
 
 impl Launcher {
     /// Whether this platform and display offer VRR in the settings UI: matches `startup.rs`,
-    /// where Linux always enables tearing/VRR probing, Windows queries the DXGI swap chain, macOS
-    /// requires a variable display + `NIGHTJAR_MAC_VRR=1`, and iOS leaves `tearing_supported` off.
+    /// where Linux checks DRM `vrr_capable` (plus opt-in GR10 dock recovery), Windows queries the
+    /// DXGI swap chain, macOS requires a variable display + `NIGHTJAR_MAC_VRR=1`, and iOS leaves
+    /// `tearing_supported` off.
     pub(in crate::ui) fn vrr_offered_for(tearing_supported: bool) -> bool {
-        tearing_supported || cfg!(target_os = "linux")
+        tearing_supported
     }
 
-    pub(in crate::ui) fn vrr_offered(&self) -> bool {
+    /// Whether the current display actually supports VRR right now (without Linux dock-recovery
+    /// opt-in overriding a negative connector capability check).
+    pub(in crate::ui) fn vrr_capable(&self) -> bool {
         Self::vrr_offered_for(self.tearing_supported)
     }
 
@@ -337,7 +351,7 @@ impl Launcher {
             custom_size: None,
             custom_fps: None,
             controller_key: String::new(),
-            tv: false,
+            tv: cfg!(target_os = "tvos"),
             ios: cfg!(target_os = "ios"),
             controller_mapping: crate::gamepad_types::Mapping::default(),
             controller_test: false,
@@ -413,6 +427,10 @@ impl Launcher {
             files: Default::default(),
             latency_bench: Default::default(),
             hdr_calibration_store: Default::default(),
+            color_lut_store: Default::default(),
+            color_lut_error: None,
+            color_lut_missing_assets: (false, false),
+            color_lut_renderer_note: None,
             hdr_calibration: Default::default(),
             current_display_id: "default".into(),
             current_display_name: String::new(),
@@ -437,6 +455,62 @@ impl Launcher {
             commands.push(Command::SaveSettings);
         }
         self.sync_look(&ctx, view.hosts);
+        // What had focus before this frame: a TV's arrows go from it (`gui::tv_focus`).
+        let focus_before = ctx.memory(|m| m.focused());
+        // A TV never leaves nothing focused, or the remote has nothing to move from: egui drops
+        // focus on Escape (an Apple TV's Menu) and with a list's option when the list closes. Focus
+        // goes back at once to the page's item it was last on (what opened the list or menu); with
+        // that gone, a press puts it on the page's or dialog's first item, and does only that (a
+        // controller's first press does the same, `controller_key`).
+        if cfg!(target_os = "tvos") {
+            let last_id = Id::unique("tv-last-focus");
+            match focus_before {
+                // A page's or the chrome's item, not a list's option or a menu's row: those are
+                // gone once it closes, and focus goes back to what opened it.
+                Some(id)
+                    if ctx
+                        .read_response(id)
+                        .is_some_and(|r| r.layer_id.order <= egui::Order::Middle) =>
+                {
+                    ctx.data_mut(|d| d.insert_temp(last_id, id));
+                }
+                Some(_) => {}
+                None => {
+                    let pressed = ctx.input(|i| {
+                        i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                egui::Event::Key {
+                                    key: Key::ArrowUp
+                                        | Key::ArrowDown
+                                        | Key::ArrowLeft
+                                        | Key::ArrowRight
+                                        | Key::Enter,
+                                    pressed: true,
+                                    ..
+                                }
+                            )
+                        })
+                    });
+                    let last = ctx
+                        .data(|d| d.get_temp::<Id>(last_id))
+                        .filter(|id| ctx.read_response(*id).is_some());
+                    if !egui::Popup::is_any_open(&ctx) && (pressed || last.is_some()) {
+                        // Back at once on what opened the list or menu that closed; a press
+                        // with that gone puts it on the page's or dialog's first item.
+                        match last {
+                            Some(id) => ctx.memory_mut(|m| {
+                                m.request_focus(id);
+                                m.move_focus(egui::FocusDirection::None);
+                            }),
+                            None if matches!(self.dialog, Dialog::None) => self.focus_screen = true,
+                            None => self.focus_dialog = true,
+                        }
+                        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                    }
+                }
+            }
+        }
         if self.screen == Screen::HdrCalibration {
             self.hdr_calibration_overlay(&ctx, &mut commands);
             self.draw_toast(&ctx);
@@ -546,10 +620,10 @@ impl Launcher {
         self.ambient.prepare(&ctx, want);
         let under = ui.painter().clone();
         let backdrop_slot = under.add(egui::Shape::Noop);
-        let margin = chrome::page_margin(full.width());
+        let (left, right) = chrome::page_margins(&ctx, full.width());
         let content = Rect::from_min_max(
-            Pos2::new(full.left() + margin, full.top() + chrome::PAGE_TOP),
-            Pos2::new(full.right() - margin, full.bottom() - 16.0),
+            Pos2::new(full.left() + left, full.top() + chrome::page_top(&ctx)),
+            Pos2::new(full.right() - right, full.bottom() - 16.0),
         );
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)));
         let ui = &mut child;
@@ -568,9 +642,8 @@ impl Launcher {
         self.settle_play(&view, &sources, &mut commands);
         let brand = self.top_bar(&ctx, &view, blocked, &mut commands);
         self.back_slot = None;
-        let safe = safe_area::safe_area(&ctx);
         // Every page scrolls whole beneath the chrome, so whatever is revealed rests below it.
-        self.scroll_inset = chrome::PAGE_TOP + safe.top;
+        self.scroll_inset = chrome::page_top(&ctx);
         ui.add_enabled_ui(!blocked, |ui| {
             match self.screen {
                 Screen::Home => {
@@ -668,6 +741,8 @@ impl Launcher {
         self.button_hints(&ctx, &view);
         if safe_area::uses_bottom_tab_bar(&ctx, full) {
             self.bottom_tab_bar(&ctx, blocked, &mut commands);
+        } else if let Some(duo) = safe_area::duo(&ctx) {
+            self.side_rail(&ctx, duo, blocked, &mut commands);
         }
         // A Files page left while it transfers: its transfers go on, and this opens it again. One
         // that failed meanwhile keeps it until the page shows the failure.
@@ -679,6 +754,16 @@ impl Launcher {
                 }
                 commands.push(Command::OpenFiles(host));
             }
+        // An Apple TV moves focus by row and column, past what egui's cone reaches. Menus,
+        // dialogs, the numpad and open lists keep their own keys.
+        if cfg!(target_os = "tvos")
+            && !self.panel_is_up(&view)
+            && !egui::Popup::is_any_open(&ctx)
+            && self.library_popover.is_none()
+            && !numpad::is_open(&ctx)
+        {
+            crate::gui::tv_focus(&ctx, focus_before);
+        }
         self.draw_toast(&ctx);
         commands
     }
@@ -703,8 +788,8 @@ impl Launcher {
         use backdrop::Want;
         match self.screen {
             Screen::Home => match &self.hero {
-                Some(hero) => home::ambient_for(view, hero.host, hero.app, &hero.title),
-                None => Want::Stage,
+                Some(hero) if self.settings.home_artwork => home::ambient_for(view, hero.host, hero.app, &hero.title),
+                _ => Want::Stage,
             },
             Screen::Game { host, app } => {
                 let game = sources.iter().find(|s| s.id == host).and_then(|s| s.library).and_then(|l| l.games.iter().find(|g| g.app_id == app));
@@ -743,23 +828,38 @@ impl Launcher {
             Screen::LatencyBenchmark => tr("Latency benchmark").to_owned(),
             Screen::HdrCalibration => tr("HDR display calibration").to_owned(),
         };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            ui.set_min_height(chrome::BACK_SIZE);
-            // Back names where it leads when that is a destination's page, so a screen reader tells
-            // it from the destination of the same name in the row above.
-            let said = match self.screen {
-                Screen::Apps(_) if self.trail.last().is_none_or(|(s, _)| *s == Screen::Hosts) => en("Back to PCs"),
-                Screen::Profiles | Screen::Controllers | Screen::Shortcuts | Screen::StreamHotkeys | Screen::About | Screen::LatencyBenchmark | Screen::HdrCalibration => en("Back to Settings"),
-                _ => en("Back"),
-            };
-            let (slot, _) = ui.allocate_exact_size(Vec2::splat(chrome::BACK_SIZE), Sense::hover());
+        // Back names where it leads when that is a destination's page, so a screen reader tells
+        // it from the destination of the same name in the row above.
+        let said = match self.screen {
+            Screen::Apps(_) if self.trail.last().is_none_or(|(s, _)| *s == Screen::Hosts) => en("Back to PCs"),
+            Screen::Profiles | Screen::Controllers | Screen::Shortcuts | Screen::StreamHotkeys | Screen::About | Screen::LatencyBenchmark | Screen::HdrCalibration => en("Back to Settings"),
+            _ => en("Back"),
+        };
+        // iPhone Duo's Back stands on the side rail: the row keeps no room for it, and a page with
+        // nothing else in its row has no row.
+        let on_rail = safe_area::duo(ui.ctx()).is_some();
+        if on_rail {
+            let slot = Rect::from_min_size(ui.cursor().min, Vec2::splat(chrome::BACK_SIZE));
             if self.sticky_back(ui, slot, tr(said)).clicked() {
                 self.back_pressed = true;
             }
-            if !title.is_empty() {
-                // A long name ends in an ellipsis before the page's actions.
-                let room = ui.available_width() - self.header_width - 2.0 * space::M;
+            if title.is_empty() {
+                return;
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.set_min_height(chrome::BACK_SIZE);
+            if !on_rail {
+                let (slot, _) = ui.allocate_exact_size(Vec2::splat(chrome::BACK_SIZE), Sense::hover());
+                if self.sticky_back(ui, slot, tr(said)).clicked() {
+                    self.back_pressed = true;
+                }
+            }
+            // A long name ends in an ellipsis before the page's actions.
+            let room = ui.available_width() - self.header_width - 2.0 * space::M;
+            // A folded Duo held upright has room for the actions alone: no title rather than three dots.
+            if !title.is_empty() && (!on_rail || room >= 2.0 * chrome::BACK_SIZE) {
                 ui.allocate_ui(vec2(room.max(0.0), chrome::BACK_SIZE), |ui| {
                     ui.add(egui::Label::new(RichText::new(title).font(bold(chrome::PAGE_TITLE)).color(PAPER)).truncate());
                 });

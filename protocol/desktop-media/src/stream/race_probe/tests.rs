@@ -364,6 +364,121 @@ fn reads_on(_: &super::super::drm_vrr::Display) -> super::super::drm_vrr::Readin
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn recurring_uneven_turns_on_a_wayland_grid_can_complete_an_inconclusive_check() {
+    use super::super::wl_presentation::{Outcome, Shown, VSYNC};
+
+    let mut probe = drm_probe(reads_on);
+    probe.drm = Some(super::super::drm_vrr::Reading::Unknown(
+        "no matching CRTC".into(),
+    ));
+    let mut now = 1_000_000;
+    for frame in 1..=440 {
+        let turns = match frame {
+            // A burst during startup, then two separate hitches much later.
+            63 | 67 | 390 | 439 => 3,
+            64 | 68 | 391 | 440 => 1,
+            _ => 2,
+        };
+        now += 8_333 * turns;
+        let shown = Shown {
+            frame,
+            ready_us: now - 7_000,
+            requested_us: now - 6_000,
+            refresh_ns: 8_333_333,
+            outcome: Outcome::Presented {
+                to_glass_ns: Some(6_000_000),
+                flags: VSYNC,
+            },
+        };
+        probe.observe_wayland(&shown, 120.0, 60_000);
+        probe.decide_unavailable(around());
+        assert_eq!(probe.fixed_refresh(), frame == 440, "picture {frame}");
+    }
+
+    // A real reading always wins, and evidence belongs to this display.
+    probe.drm = Some(reads_on(&dp1(0)));
+    probe.decide_unavailable(around());
+    assert!(probe.verdict().refreshes_on_present());
+    probe.forget();
+    probe.drm = Some(super::super::drm_vrr::Reading::Unknown("moved".into()));
+    probe.decide_unavailable(around());
+    assert!(!probe.fixed_refresh());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wayland_needs_a_matching_grid_and_an_actual_cadence_error() {
+    use super::super::wl_presentation::{Outcome, Shown, VSYNC};
+
+    let check = |hz, fps, period, flags, jitter, skip, correction: bool| {
+        let mut grid = WaylandGrid::default();
+        let mut now = 1_000_000;
+        for frame in 1..=130 {
+            let turns = match frame {
+                87 | 127 if correction => 1,
+                88 | 128 if correction => 3,
+                _ => 2,
+            };
+            now += 8_333 * turns;
+            if frame == skip {
+                continue;
+            }
+            grid.observe(
+                &Shown {
+                    frame,
+                    ready_us: now - 7_000,
+                    requested_us: now - 6_000 + u64::from(frame % 2) * jitter,
+                    refresh_ns: period,
+                    outcome: Outcome::Presented {
+                        to_glass_ns: Some(6_000_000),
+                        flags,
+                    },
+                },
+                hz,
+                fps,
+            );
+        }
+        grid.fixed
+    };
+    let ns = 8_333_333;
+    assert!(check(120.0, 60_000, ns, VSYNC, 0, 0, true));
+    assert!(
+        !check(120.0, 60_000, ns, VSYNC, 0, 0, false),
+        "already steady"
+    );
+    assert!(
+        !check(120.0, 60_000, 0, VSYNC, 0, 0, true),
+        "variable or unknown refresh"
+    );
+    assert!(
+        !check(120.0, 60_000, ns, 0, 0, 0, true),
+        "no vblank confirmation"
+    );
+    assert!(
+        !check(120.0, 60_000, ns, VSYNC, 900, 0, true),
+        "timestamps off the grid"
+    );
+    assert!(
+        !check(120.0, 60_000, ns, VSYNC, 0, 87, true),
+        "missing feedback"
+    );
+    assert!(
+        !check(120.0, 60_000, ns, VSYNC, 0, 65, true),
+        "too few consecutive samples"
+    );
+    assert!(!check(120.0, 120_000, ns, VSYNC, 0, 0, true), "one-to-one");
+    assert!(
+        !check(120.0, 50_000, ns, VSYNC, 0, 0, true),
+        "not an integer multiple"
+    );
+    assert!(
+        !check(144.0, 72_000, ns, VSYNC, 0, 0, true),
+        "another output's period"
+    );
+}
+
+#[cfg(target_os = "linux")]
 fn dp1(_: u32) -> super::super::drm_vrr::Display {
     super::super::drm_vrr::Display { name: Some("DP-1".into()), width: 3440, height: 1440, refresh_hz: 144.0 }
 }
@@ -387,7 +502,7 @@ fn linux_reads_drm_a_second_after_the_window_settles_again_when_it_moves_and_on_
     let windowed = Surroundings { fullscreen: false, ..around() };
     let mut probe = drm_probe(reads_off);
     probe.fold_unavailable(windowed, 1, at(0), dp1);
-    assert_eq!(probe.line(), "off (no scanline)", "a windowed stream shows what it did before");
+    assert_eq!(probe.line(), "off (not fullscreen)", "a windowed stream yields Reason::Windowed so VRR falls back to V-Sync + phase lock");
     probe.fold_unavailable(around(), 1, at(100), dp1);
     assert_eq!(*probe.verdict(), Verdict::Checking, "fullscreen and focused: reading soon");
     probe.fold_unavailable(around(), 1, at(1000), dp1);
@@ -447,6 +562,51 @@ fn linux_takes_the_drm_reading_for_its_display_and_a_recheck_reads_again() {
     *probe.drm_slot.lock().unwrap() = Some((1, Reading::Unknown("two outputs".into())));
     probe.decide_unavailable(around());
     assert_eq!(probe.line(), "off (no scanline)", "as before there was a reading");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_windowed_vrr_falls_back_to_vsync_and_restores_on_fullscreen() {
+    use super::super::present::{PacingMode, VrrPacing, VrrSync, pacing_for, without_vrr};
+    use crate::config::{Settings, WindowMode};
+
+    let settings = Settings {
+        window_mode: WindowMode::Windowed,
+        vrr: true,
+        vsync: true,
+        phase_lock: true,
+        ..Settings::default()
+    };
+    let (mut mode, vrr) = pacing_for(&settings, true, false);
+    assert!(vrr);
+    assert_eq!(mode, PacingMode::HostTimes);
+    let fallback = without_vrr(&settings);
+    let mut pacing = VrrPacing::new(true, fallback, VrrSync::Off, mode);
+    let mut probe = drm_probe(reads_on);
+    let start = Instant::now();
+    let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+    let windowed = Surroundings { fullscreen: false, ..around() };
+
+    // Starts windowed on a VRR-capable Linux display: Reason::Windowed falls back to V-Sync.
+    probe.fold_unavailable(windowed, 1, at(0), dp1);
+    assert_eq!(probe.line(), "off (not fullscreen)");
+    pacing.step(&mut mode, Some(probe.verdict()), 0);
+    assert_eq!((mode, pacing.fell_back), (PacingMode::Vsync, true));
+
+    // Toggling to fullscreen settles DRM VRR_ENABLED=1 and restores HostTimes.
+    probe.fold_unavailable(around(), 1, at(100), dp1);
+    probe.fold_unavailable(around(), 1, at(1100), dp1);
+    read_done(&probe);
+    probe.fold_unavailable(around(), 1, at(1110), dp1);
+    assert!(probe.verdict().refreshes_on_present(), "{}", probe.line());
+    pacing.step(&mut mode, Some(probe.verdict()), 1_110_000);
+    assert_eq!((mode, pacing.fell_back), (PacingMode::HostTimes, false));
+
+    // Toggling back to windowed clears active DRM VRR and falls back to V-Sync again.
+    probe.fold_unavailable(windowed, 1, at(1200), dp1);
+    assert_eq!(probe.line(), "off (not fullscreen)");
+    pacing.step(&mut mode, Some(probe.verdict()), 1_200_000);
+    assert_eq!((mode, pacing.fell_back), (PacingMode::Vsync, true));
 }
 
 #[test]

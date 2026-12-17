@@ -160,8 +160,19 @@ impl Streaming {
         } else {
             None
         }
-        .map(|host| crate::usb::Panel::new(session.usb_forwarder(host, || {}), settings.usb_auto.clone()));
+        .map(|host| {
+            crate::usb::Panel::new(
+                session.usb_forwarder(host, || {}),
+                settings.usb_auto.clone(),
+                settings.usb_ignored.clone(),
+            )
+        });
         (usb, usb_refused)
+    }
+
+    /// Lifetime counter for correlating replacements with main-loop stalls.
+    pub fn replaced_pictures(&self) -> u64 {
+        self.shared.counters.replaced.load(Ordering::Relaxed)
     }
 
     /// Moves decoded pictures into the pacer; sends a clock sync probe when due.
@@ -200,6 +211,14 @@ impl Streaming {
         }
         let mut frames = std::mem::take(&mut self.taken_frames);
         std::mem::swap(&mut *lock(&self.shared.frames), &mut frames);
+        if !frames.is_empty()
+            && (self.pacer.mode == PacingMode::HostTimes || self.pacer.host_grid())
+        {
+            // Observe the live compressed decode queue once for the whole drained batch so a
+            // render-thread stall draining several ready pictures does not count one sample
+            // multiple times and falsely trip `decoder_behind`.
+            self.pacer.observe_decode_queue(self.session.decode_queue_len());
+        }
         for mut decoded in frames.drain(..) {
             let coded = decoded
                 .picture
@@ -211,6 +230,9 @@ impl Streaming {
                 let pending = self.pending_mode.map(|(mode, at)| ((i32::from(mode.width), i32::from(mode.height)), at));
                 let ((width, height), confirmed, late) = self.stream_sizes.arrive_mode(coded, pending, Instant::now());
                 decoded.visible = Some((width, height));
+                if (self.facts.width, self.facts.height) != (width, height) && crate::ios_bridge::known_foldable() {
+                    eprintln!("nightjar: the picture is now {width}x{height}");
+                }
                 self.facts.width = width;
                 self.facts.height = height;
                 if confirmed || late {
@@ -221,7 +243,7 @@ impl Streaming {
                         Some(ModeApply::Rate(mode)) => {
                             self.pending_mode = None;
                             self.late_mode = None;
-                            self.stream_rate_changed(mode.fps_millihz.div_ceil(1000));
+                            self.stream_rate_changed(mode.fps_millihz);
                         }
                         // The timeout already put the old mode back: apply the whole asked mode.
                         Some(ModeApply::Whole(mode)) => {
@@ -246,11 +268,6 @@ impl Streaming {
             }
             self.last_arrival = Some((decoded.rtp, decoded.receive_us));
             self.doctor.arrived(decoded.number, decoded.rtp, decoded.host_latency, decoded.receive_us, self.facts.fps.max(0) as u32);
-            // Frames still waiting to be decoded: a queue that stays non-empty makes this
-            // picture's lateness the backlog's.
-            if self.pacer.mode == PacingMode::HostTimes || self.pacer.host_grid() {
-                self.pacer.set_decode_queue(self.session.decode_queue_len());
-            }
             self.pacer.accept(decoded);
         }
         self.taken_frames = frames;
@@ -275,7 +292,7 @@ impl Streaming {
                     u32::from(before.requested.height),
                     before.requested.fps_millihz.div_ceil(1000),
                 );
-                self.stream_rate_changed(before.fps_millihz.div_ceil(1000).max(1));
+                self.stream_rate_changed(before.fps_millihz);
             }
             let quality_on = self.quality_mode != QualityMode::Off;
             self.quality_policy = None;
@@ -304,7 +321,7 @@ impl Streaming {
         };
         // Frame Warp's next look at whether the held picture goes out again with a new shift.
         let repeat = self.frame_warp.as_ref()
-            .and_then(|warp| warp.repeat_due_us(refresh_period_us(self.plan.display.refresh_hz)));
+            .and_then(|warp| warp.repeat_due_us(refresh_period_us(self.active_refresh_hz())));
         let due = match (due, repeat) {
             (Some(due), Some(repeat)) => Some(due.min(repeat)),
             (due, repeat) => due.or(repeat),
@@ -324,17 +341,30 @@ impl Streaming {
                     Wait::For(Duration::from_micros(due - now))
                 }
             }
-            None => Wait::For(Duration::from_millis(if self.controller_mouse_active || self.guide_waiting || self.audio_status.0.iter().any(|flags| *flags != 0) { 20 } else if self.overlay_visible { 250 } else { 500 })),
+            None => Wait::For(Duration::from_millis(if self.guide_waiting || self.audio_status.0.iter().any(|flags| *flags != 0) { 20 } else if self.overlay_visible { 250 } else { 500 })),
         };
         // A hide from the PC waiting out its delay, a held shortcut's release, the launch
-        // curtain's quiet watch, an idle overlay fallback and the end of automatic mouse mode's
-        // recentring window wake the loop when due.
+        // curtain's quiet watch, an idle overlay fallback, the 250 Hz controller-mouse tick,
+        // and the end of automatic mouse mode's recentring window wake the loop when due.
         let now = Instant::now();
         let overlay_wake = self
             .overlay_redraw_at
             .filter(|_| self.overlay_visible)
             .map(|due| due.saturating_duration_since(now));
-        let wake = [self.cursor.hide_in(now), self.shortcut_release_in(now), self.curtain_wake_in(now), overlay_wake, self.mouse_update_in()]
+        let controller_mouse_wake = self
+            .controller_mouse_active
+            .then(|| {
+                self.controller_mouse_next_tick
+                    .map_or(crate::controller_mouse::TICK_PERIOD, |due| due.saturating_duration_since(now))
+            });
+        let wake = [
+            self.cursor.hide_in(now),
+            self.shortcut_release_in(now),
+            self.curtain_wake_in(now),
+            overlay_wake,
+            controller_mouse_wake,
+            self.mouse_update_in(),
+        ]
             .into_iter()
             .flatten()
             .min();
@@ -346,6 +376,9 @@ impl Streaming {
 
     /// Whether a display plane may still take the pictures (`kms_scanout`).
     pub(super) fn kms_usable(&self) -> bool {
+        if lut::gates_direct_paths(self.lut.is_active()) {
+            return false;
+        }
         #[cfg(target_os = "linux")]
         return self.kms.as_ref().is_some_and(kms_scanout::Scanout::usable);
         #[cfg(not(target_os = "linux"))]
@@ -356,6 +389,9 @@ impl Streaming {
     /// renderer, as before, with a notice the first time the planes give up.
     #[cfg(target_os = "linux")]
     pub(super) fn scan_out(&mut self, decoded: &pipeline::Decoded) -> bool {
+        if lut::gates_direct_paths(self.lut.is_active()) {
+            return false;
+        }
         let Some(kms) = self.kms.as_mut().filter(|kms| kms.usable()) else { return false };
         let (scaling, top) = (self.settings.video_scaling, self.settings.align_video_top);
         let result = match self.texture.scanout_hdr(decoded) {

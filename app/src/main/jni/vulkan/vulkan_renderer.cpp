@@ -82,6 +82,16 @@ const uint32_t* warpFragShaderCode(size_t* sizeBytes) {
     return kVideoWarpFragSpv;
 }
 
+const uint32_t* lutFragShaderCode(size_t* sizeBytes) {
+    *sizeBytes = sizeof(kVideoLutFragSpv);
+    return kVideoLutFragSpv;
+}
+
+const uint32_t* warpLutFragShaderCode(size_t* sizeBytes) {
+    *sizeBytes = sizeof(kVideoWarpLutFragSpv);
+    return kVideoWarpLutFragSpv;
+}
+
 bool VulkanRenderer::ConversionKey::operator==(const ConversionKey& other) const {
     return externalFormat == other.externalFormat && format == other.format && ycbcr == other.ycbcr &&
            model == other.model && range == other.range &&
@@ -274,14 +284,9 @@ VulkanRenderer::VulkanRenderer(const NdkApi* ndk, const RendererConfig& config)
              config.displayRefreshHz > 1.0f ? static_cast<int64_t>(1e9 / config.displayRefreshHz) : 16'666'667,
              static_cast<JitterBuffer>(config.jitterBuffer)) {
     char value[PROP_VALUE_MAX] = {};
-    // The setting asks for a front buffer aligned to the scan; to force a mode either way,
-    // adb shell setprop debug.moonlight.front_buffer 0 (off), 1 (drawn on arrival, tearing) or 2.
-    // The setting only takes it for host frame timing, which paces the front buffer's draws, and
-    // lowest latency, which shows frames on arrival anyway. The other modes pick a frame at each
-    // vsync, which a front buffer would bypass by drawing every frame as it arrives.
-    const bool frontBufferMode = pacer_.mode() == PacingMode::HostTimed || pacer_.mode() == PacingMode::MinLatency;
-    frontBufferRequested_ = config.frontBuffer && frontBufferMode;
-    frontBufferAligned_ = frontBufferRequested_;
+    // The opt-in draws on arrival. The diagnostic override also supports aligning
+    // to the scan: 0 off, 1 on arrival, 2 aligned.
+    frontBufferRequested_ = config.frontBuffer && pacer_.mode() == PacingMode::MinLatency;
     if (__system_property_get("debug.moonlight.front_buffer", value) > 0) {
         frontBufferRequested_ = atoi(value) != 0;
         frontBufferAligned_ = atoi(value) == 2;
@@ -393,10 +398,11 @@ bool VulkanRenderer::init(ANativeWindow* output) {
 
     // An aligned front buffer draws frames presented ahead at their scan, which needs no
     // display timing
-    presentAhead_ = (hasDisplayTimingExt_ || (frontBufferAligned_ && hasSharedPresentExt_)) &&
-            pacer_.mode() == PacingMode::HostTimed;
+    const bool initialPresentAhead = PresentScheduler::shouldPresentAhead(
+            hasDisplayTimingExt_, frontBufferAligned_, hasSharedPresentExt_, pacer_.mode() == PacingMode::HostTimed);
+    presentAhead_.store(initialPresentAhead, std::memory_order_relaxed);
     instant_ = pacer_.mode() == PacingMode::HostTimed && pacer_.timeline().jitterBuffer() == JitterBuffer::Instant;
-    pacer_.setPresentAhead(presentAhead_);
+    pacer_.setPresentAhead(initialPresentAhead);
     pacer_.setPresentGuardNs(presentScheduler_.guardNs());
 
     char configuration[512];
@@ -573,6 +579,17 @@ bool VulkanRenderer::createDevice() {
     else if (highPriorityQueue_) {
         ALOGI("High priority GPU queue (%s)", globalPriorityExt_);
     }
+    if (result != VK_SUCCESS && hasSharedPresentExt_) {
+        ALOGW("Device refused shared presentation (%d), retrying without it", result);
+        hasSharedPresentExt_ = false;
+        auto& extensions = deviceSetup_.extensions;
+        extensions.erase(std::remove_if(extensions.begin(), extensions.end(), [](const char* name) {
+            return strcmp(name, VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME) == 0;
+        }), extensions.end());
+        deviceSetup_.info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+        deviceSetup_.info.ppEnabledExtensionNames = extensions.data();
+        result = vk_.vkCreateDevice(physicalDevice_, &deviceSetup_.info, nullptr, &device);
+    }
     if (result != VK_SUCCESS) {
         ALOGE("vkCreateDevice failed: %d", result);
         return false;
@@ -586,6 +603,10 @@ bool VulkanRenderer::createDevice() {
         return false;
     }
     device_ = device;
+    if (hasSharedPresentExt_ && !vk_.vkGetSwapchainStatusKHR) {
+        ALOGW("Cannot check shared swapchain status, using normal presentation");
+        hasSharedPresentExt_ = false;
+    }
     if (!vk_.vkSetHdrMetadataEXT) {
         hasHdrMetadataExt_ = false;
     }

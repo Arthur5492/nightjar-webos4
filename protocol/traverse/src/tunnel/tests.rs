@@ -566,6 +566,11 @@ fn atomic_addr_concurrent_v6_v4_transitions_never_return_phantom_none() {
                     matches!(got, Some(a) if a == v4_a || a == v4_b || a == v6_a || a == v6_b),
                     "concurrent v6<->v4 transitions produced invalid/phantom address: {got:?}"
                 );
+                let family = addr.family();
+                assert!(
+                    family == 4 || family == 6,
+                    "concurrent transitions produced unknown outer family {family}"
+                );
                 loads += 1;
             }
             loads
@@ -700,4 +705,149 @@ fn opened_enforces_connection_cap_and_rejects_duplicate_stream_ids() {
 
     tunnel.close("test done");
     node.stop();
+}
+
+#[test]
+fn media_receive_error_backoff_distinguishes_timeouts_and_fatal_errors() {
+    let mut consecutive = 0;
+    assert_eq!(
+        node::recv_error_backoff(
+            &io::Error::from(io::ErrorKind::WouldBlock),
+            &mut consecutive
+        ),
+        None
+    );
+    assert_eq!(consecutive, 0);
+
+    // Persistent errors (e.g. EBADF/ENETDOWN) back off immediately instead of hot-spinning.
+    let fatal = io::Error::from(io::ErrorKind::InvalidInput);
+    assert!(node::recv_error_backoff(&fatal, &mut consecutive).is_some());
+    assert_eq!(consecutive, 1);
+}
+
+/// A burst of independently sealed mixed-size media datagrams crosses both tunnel forwards
+/// (sealed in place, sendmmsg-batched where available), the nonblocking node receive batch,
+/// and the bounded media drain: every datagram arrives and opens to its original payload.
+#[test]
+fn burst_of_mixed_size_media_datagrams_through_tunnel_all_arrive_intact() {
+    let service = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // 96 mixed-size datagrams up to 9 KiB (~236 KiB total) exceed Windows' default 64 KiB
+    // loopback UDP receive buffer when the burst runs under heavy parallel test load.
+    let _ = socket2::SockRef::from(&service).set_recv_buffer_size(2 << 20);
+    service
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let ports = Ports {
+        video: service.local_addr().unwrap().port(),
+        ..Ports::default()
+    };
+    let local = bindable_loopback("127.0.0.5".parse().unwrap());
+    if local == IpAddr::from([127, 0, 0, 1]) {
+        return; // A system without 127/8 (macOS): nothing to test here.
+    }
+    let keys = Keys::new([0x61; 32]).path(&[1; 16], &[2; 16]);
+    let host_node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+    let device_node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+    let host = Tunnel::start(
+        host_node.clone(),
+        Role::Host,
+        keys,
+        [2; 16],
+        vec![device_node.local_addr().unwrap()],
+        Bridge::Host {
+            service: "127.0.0.1".parse().unwrap(),
+            source: "127.0.0.1".parse().unwrap(),
+            ports,
+            device: "burst device".into(),
+        },
+    )
+    .unwrap();
+    let device = Tunnel::start(
+        device_node.clone(),
+        Role::Client,
+        keys,
+        [2; 16],
+        vec![host_node.local_addr().unwrap()],
+        Bridge::Device { local, ports },
+    )
+    .unwrap();
+    let (h, d) = (host.clone(), device.clone());
+    host_node.set_handler(Box::new(move |datagram, from| h.receive(datagram, from)));
+    device_node.set_handler(Box::new(move |datagram, from| d.receive(datagram, from)));
+    for _ in 0..100 {
+        if matches!(device.state(), State::Connected(_))
+            && matches!(host.state(), State::Connected(_))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        matches!(device.state(), State::Connected(_)),
+        "device state: {:?}",
+        device.state()
+    );
+    assert!(
+        matches!(host.state(), State::Connected(_)),
+        "host state: {:?}",
+        host.state()
+    );
+
+    let sizes = [16usize, 64, 300, 1200, 4200, 9000];
+    let payloads: Vec<Vec<u8>> = (0..96)
+        .map(|index| {
+            let size = sizes[index % sizes.len()];
+            let mut payload = vec![0u8; size];
+            payload[..4].copy_from_slice(&(index as u32).to_be_bytes());
+            for (offset, byte) in payload[4..].iter_mut().enumerate() {
+                *byte = (index * 31 + offset * 17) as u8;
+            }
+            payload
+        })
+        .collect();
+    let expected = payloads.clone();
+    let receiver = thread::spawn(move || {
+        let mut seen = vec![false; expected.len()];
+        let mut malformed = 0usize;
+        let mut timed_out = false;
+        let mut buffer = vec![0u8; 65_536];
+        for _ in 0..expected.len() {
+            let Ok((length, _)) = service.recv_from(&mut buffer) else {
+                timed_out = true;
+                break;
+            };
+            if length < 4 {
+                malformed += 1;
+                continue;
+            }
+            let index = u32::from_be_bytes(buffer[..4].try_into().unwrap()) as usize;
+            if index >= expected.len()
+                || seen[index]
+                || expected[index].as_slice() != &buffer[..length]
+            {
+                malformed += 1;
+                continue;
+            }
+            seen[index] = true;
+        }
+        (seen.iter().filter(|seen| **seen).count(), malformed, timed_out)
+    });
+
+    let client = UdpSocket::bind((local, 0)).unwrap();
+    let _ = socket2::SockRef::from(&client).set_send_buffer_size(2 << 20);
+    for payload in &payloads {
+        client.send_to(payload, (local, ports.video)).unwrap();
+    }
+    let (received, malformed, timed_out) = receiver.join().unwrap();
+    assert_eq!(malformed, 0, "malformed or duplicate media datagrams");
+    assert!(
+        !timed_out && received == payloads.len(),
+        "missing media datagrams in burst (received {received}/{}, timed_out={timed_out})",
+        payloads.len()
+    );
+
+    device.close("burst test over");
+    host.close("burst test over");
+    host_node.stop();
+    device_node.stop();
 }

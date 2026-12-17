@@ -100,11 +100,11 @@ fn sample_battery_percent() -> Option<u8> {
     {
         read_linux_battery_sysfs(std::path::Path::new("/sys/class/power_supply"))
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         crate::ios_bridge::battery_percent()
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "ios")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "ios", target_os = "tvos")))]
     {
         None
     }
@@ -208,8 +208,21 @@ pub fn statistics(stream: &str, m: &Measures) -> Vec<(String, String)> {
         ("Video".into(), format!("{} Mbps payload · {}% loss", value(m.video_mbps, 1), value(m.loss_percent, 2))),
     ];
     lines.extend(wire(m));
-    lines.push(("Network".into(), format!("{} ms RTT (±{} ms)", value(m.network_ms, 0), value(m.variance_ms, 0))));
-    lines.push(("Host processing".into(), format!("{} ms", value(m.host_ms, 1))));
+    lines.push((
+        "Network".into(),
+        format!(
+            "{} ms RTT (±{} ms)",
+            value(m.network_ms, 0),
+            value(m.variance_ms, 0)
+        ),
+    ));
+    // Only a PC that times its frames says it (Sunshine does; Wolf does not): no line of a dash.
+    if m.host_ms.is_some() {
+        lines.push((
+            "Host processing".into(),
+            format!("{} ms", value(m.host_ms, 1)),
+        ));
+    }
     if m.host_to_network_ms.is_some() {
         lines.push(("Host incl. send".into(), format!("{} ms", value(m.host_to_network_ms, 1))));
     }
@@ -252,7 +265,8 @@ pub fn hardware(metrics: &HardwareMetrics, debug: bool) -> Vec<(String, String)>
     if debug {
         lines.push(("PC sample".into(), format!("{} ms since Unix epoch · Interval: {} ms", metrics.sampled_at_unix_ms, metrics.interval_ms)));
     }
-    for gpu in &metrics.gpus {
+    let labels = (!debug).then(|| nightjar_policy::overlay::gpu_labels(metrics.gpus.iter().map(|g| g.name.as_str())));
+    for (index, gpu) in metrics.gpus.iter().enumerate() {
         let r = &gpu.metrics;
         // The encoder load is left out where the host sends none, as older hosts do.
         let encoder = r.get("gpu_encoder_percent").map(|_| reading(r, "gpu_encoder_percent", 1));
@@ -262,7 +276,9 @@ pub fn hardware(metrics: &HardwareMetrics, debug: bool) -> Vec<(String, String)>
             if let Some(encoder) = &encoder {
                 line.push_str(&format!(" · Encoder {encoder}%"));
             }
-            lines.push((format!("PC GPU {}", gpu.id), line));
+            let label = labels.as_ref().and_then(|names| names.get(index)).filter(|s| !s.is_empty())
+                .cloned().unwrap_or_else(|| format!("PC GPU {}", index + 1));
+            lines.push((label, line));
             continue;
         }
         lines.push((format!("GPU {}", gpu.id), if gpu.name.is_empty() { "Unnamed GPU".into() } else { gpu.name.clone() }));
@@ -421,7 +437,9 @@ mod tests {
         let empty = statistics("s", &Measures::default());
         assert_eq!(empty[0].1, "s", "no frame rate before one was received");
         assert_eq!(empty[3].1, "— ms RTT (±— ms)");
-        assert_eq!(empty.len(), 6);
+        // A PC that sends no frame timing (Wolf) gets no Host processing line of a dash.
+        assert!(empty.iter().all(|(label, _)| label != "Host processing"));
+        assert_eq!(empty.len(), 5);
     }
 
     #[test]
@@ -446,8 +464,13 @@ mod tests {
             "gpus":[{"id":0,"name":"","metrics":{"gpu_usage_percent":0,"gpu_temperature_c":61.5,"gpu_clock_mhz":2400}}]}"#).unwrap();
         assert_eq!(hardware(&sample, false), [
             ("PC CPU".to_owned(), "41.6%".to_owned()),
-            ("PC GPU 0".to_owned(), "0.0% · 61.5 °C · — W".to_owned()),
+            ("PC GPU 1".to_owned(), "0.0% · 61.5 °C · — W".to_owned()),
         ]);
+        let mut named = sample.clone();
+        named.gpus[0].name = "AMD Radeon(TM) 780M Graphics".into();
+        named.gpus[0].id = -2147388038;
+        assert_eq!(hardware(&named, false)[1].0, "Radeon 780M");
+        assert_eq!(hardware(&named, true)[2].0, "GPU -2147388038");
         let debug = hardware(&sample, true);
         assert_eq!(debug[1].1, "1791712800000 ms since Unix epoch · Interval: 1000 ms");
         assert_eq!(debug[2], ("GPU 0".to_owned(), "Unnamed GPU".to_owned()));

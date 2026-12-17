@@ -9,6 +9,7 @@ mod device_approval;
 mod files_types;
 mod folders_types;
 mod launch_types;
+mod library_json;
 mod luminance;
 mod native_types;
 mod network_path_types;

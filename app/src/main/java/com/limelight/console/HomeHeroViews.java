@@ -156,7 +156,9 @@ abstract class HomeHeroViews {
             // Reserve the banner once per row so changing the selection never moves the
             // cards under a finger. Most classic libraries supply only portrait covers.
             if (hero != next) {
-                boolean reserve = !AppTheme.isHighContrast(context) && hasWideArtSource(next);
+                boolean reserve = !AppTheme.isHighContrast(context)
+                        && AppTheme.isHomeArtworkEnabled(context)
+                        && hasWideArtSource(next);
                 artSpacer.setVisibility(reserve ? View.VISIBLE : View.GONE);
             }
             hero = next;

@@ -74,7 +74,7 @@ impl App {
             SDL_PROP_RENDERER_D3D11_DEVICE_POINTER,
         ));
         // SAFETY: the renderer run() made, its gui textures freed, with no stream or launch using it.
-        unsafe { crate::sdl::destroy_renderer(old) };
+        let _ = unsafe { crate::sdl::destroy_renderer(old) };
         let mut devices: Vec<_> = self.launch_devices().cloned().collect();
         devices.push(held);
         Self::flush_released(devices, Self::FLUSH_WAIT);

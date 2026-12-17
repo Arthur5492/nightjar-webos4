@@ -13,9 +13,10 @@
 //! Nothing here waits for the GPU: the layout changes, copies and draws are ordered by the
 //! renderer's own queue.
 
+use std::collections::VecDeque;
 use std::ptr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sdl3_sys::everything::*;
 
@@ -80,6 +81,10 @@ pub struct PlanesPass {
     sampled_states: std::collections::HashMap<usize, (*mut SDL_GPURenderState, [*mut SDL_GPUTexture; 3])>,
     /// The state of the picture sampled last, which the next draw uses; null: the planes' copies.
     sampled_active: *mut SDL_GPURenderState,
+    /// Last fragment uniforms uploaded per live `SDL_GPURenderState` (keyed by pointer, bitwise
+    /// equality) so unchanged frames skip SDL's per-call uniform allocation/copy. Cleared whenever
+    /// any render state is destroyed or recreated.
+    last_uniforms: std::collections::HashMap<usize, direct::UniformsBits>,
     /// Frame Warp's HUD mask (`hudMask`, the fourth sampler slot), `MASK_ROW_BYTES` by
     /// `MASK_ROWS` R8 texels, made with the first mask a draw shifts with (`upload_mask`);
     /// null until then, the luma plane standing in.
@@ -88,6 +93,51 @@ pub struct PlanesPass {
     mask_made: Option<Arc<super::frame_warp::Hud>>,
     /// A mask could not be made or uploaded (said once): the HUD moves with the picture.
     mask_failed: bool,
+    /// Non-blocking lagging-semaphore liveness tracker for PyroWave decode timelines.
+    decode_watchdog: DecodeWatchdog,
+}
+
+#[derive(Default)]
+struct DecodeWatchdog {
+    pending: VecDeque<(u64, Instant)>,
+}
+
+impl DecodeWatchdog {
+    fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    fn check_and_track(
+        &mut self,
+        completed: u64,
+        value: u64,
+        deadline: Duration,
+        now: Instant,
+    ) -> Option<(u64, Duration)> {
+        while self
+            .pending
+            .front()
+            .is_some_and(|&(pending_value, _)| pending_value <= completed)
+        {
+            self.pending.pop_front();
+        }
+        if let Some(&(oldest_value, oldest_at)) = self.pending.front() {
+            let elapsed = now.saturating_duration_since(oldest_at);
+            if elapsed > deadline {
+                return Some((oldest_value, elapsed));
+            }
+        }
+        if value > completed
+            && self.pending.len() < 1024
+            && self
+                .pending
+                .back()
+                .is_none_or(|&(last_value, _)| value > last_value)
+        {
+            self.pending.push_back((value, now));
+        }
+        None
+    }
 }
 
 /// The decoder's plane images as SDL textures of the pass's device.
@@ -223,6 +273,7 @@ impl PlanesPass {
     /// # Safety
     /// `renderer` must be the live SDL GPU renderer of the calling thread, and `textures` live
     /// textures of its device that outlive the pass.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub unsafe fn for_vulkan(renderer: *mut SDL_Renderer, textures: [*mut SDL_GPUTexture; 2]) -> Result<Self, String> {
         // SAFETY: Caller guarantees `renderer` and `textures` are live and `textures` outlive the pass.
         unsafe {
@@ -230,6 +281,18 @@ impl PlanesPass {
             pass.bind(renderer, [textures[0], textures[1], textures[1]])?;
             Ok(pass)
         }
+    }
+
+    /// The pass for native Vulkan video pictures sampled directly in place (`draw_sampled_textures`):
+    /// allocates only the shared shader/sampler without binding copy-plane textures or a copy render
+    /// state, saving the unused 4K copy-plane allocation.
+    ///
+    /// # Safety
+    /// `renderer` must be the live SDL GPU renderer of the calling thread.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub unsafe fn for_vulkan_sampled(renderer: *mut SDL_Renderer) -> Result<Self, String> {
+        // SAFETY: Caller guarantees `renderer` is live on the calling thread.
+        unsafe { Self::shader_only(renderer, [(0, 0); 3], 1) }
     }
 
     /// Draws the textures a `for_vulkan` pass was made with, converted, over all of `target`
@@ -243,11 +306,13 @@ impl PlanesPass {
     }
 
     /// The next draws read the planes `vulkan_video::Planes::copy` copied into (what `for_vulkan` bound).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn use_copy(&mut self) {
         self.sampled_active = ptr::null_mut();
     }
 
     /// Whether the pass is currently bound to draw a VA-API picture sampled in place.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn is_sampling(&self) -> bool {
         !self.sampled_active.is_null()
     }
@@ -257,9 +322,11 @@ impl PlanesPass {
     ///
     /// # Safety
     /// No in-flight GPU work may still reference the render states' textures.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub unsafe fn clear_sampled_states(&mut self) {
         self.sampled_active = ptr::null_mut();
         for (_, (state, _)) in self.sampled_states.drain() {
+            self.last_uniforms.remove(&(state as usize));
             // SAFETY: Caller guarantees GPU is idle and `state` was created on `self.renderer`.
             unsafe { SDL_DestroyGPURenderState(state) };
         }
@@ -271,6 +338,7 @@ impl PlanesPass {
     ///
     /// # Safety
     /// As `draw_bound`, and `textures` live textures of the renderer's device that outlive the pass.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub unsafe fn draw_sampled_textures(&mut self, renderer: *mut SDL_Renderer, target: *mut SDL_Texture, textures: [*mut SDL_GPUTexture; 2], parameters: &[u32; 8]) -> Result<(), String> {
         let key = textures[0] as usize;
         // SAFETY: Caller guarantees `renderer`, `target`, and `textures` are live and outlive the pass.
@@ -324,7 +392,8 @@ impl PlanesPass {
             renderer, device, shader: ptr::null_mut(), sampler: ptr::null_mut(), textures: [ptr::null_mut(); 3],
             transfer: ptr::null_mut(), state: ptr::null_mut(), bound: [ptr::null_mut(); 3], sizes, sample_bytes, semi_planar: false,
             wrapped: None, handover: Handover::default(), sampled_states: Default::default(), sampled_active: ptr::null_mut(),
-            mask: ptr::null_mut(), mask_made: None, mask_failed: false,
+            last_uniforms: Default::default(),
+            mask: ptr::null_mut(), mask_made: None, mask_failed: false, decode_watchdog: DecodeWatchdog::default(),
         };
         // SAFETY: `device` is the live GPU device of `renderer` on the calling thread.
         unsafe {
@@ -347,8 +416,13 @@ impl PlanesPass {
 
     /// The render state drawing `textures` in the shader's three plane slots.
     unsafe fn bind(&mut self, renderer: *mut SDL_Renderer, textures: [*mut SDL_GPUTexture; 3]) -> Result<(), String> {
+        let old = self.state;
         // SAFETY: Caller guarantees `renderer` and `textures` are live on the calling thread.
         self.state = unsafe { self.make_state(renderer, textures) }?;
+        if !old.is_null() {
+            self.last_uniforms.remove(&(old as usize));
+        }
+        self.last_uniforms.remove(&(self.state as usize));
         self.bound = textures;
         Ok(())
     }
@@ -358,6 +432,10 @@ impl PlanesPass {
     /// it lets the state go.
     unsafe fn rebind_mask(&mut self) -> Result<(), String> {
         let renderer = self.renderer;
+        // Clear the uniform cache BEFORE destroying/replacing any render state so a partial
+        // failure (after earlier states were destroyed and recycled by SDL) can never inherit a
+        // stale cache hit on a replacement state.
+        self.last_uniforms.clear();
         // SAFETY: `renderer` and its render states are live on the calling thread.
         unsafe {
             if !self.state.is_null() {
@@ -463,13 +541,26 @@ impl PlanesPass {
         let step = Instant::now();
         // SAFETY: Caller guarantees `renderer` and `target` are live on the calling thread.
         unsafe {
-            if decode_value > 0 {
-                images.wait_decode(decode_value, std::time::Duration::from_secs(2))?;
-            }
             if !SDL_FlushRenderer(renderer) {
                 return Err(format!("the renderer cannot flush: {}", crate::sdl::error()));
             }
             let sources = self.wrap(lease.planes(), images)?.sets[lease.set()];
+            if decode_value > 0 {
+                let completed = images.decode_completed()?;
+                if let Some((stalled, elapsed)) = self.decode_watchdog.check_and_track(
+                    completed,
+                    decode_value,
+                    Duration::from_secs(2),
+                    Instant::now(),
+                ) {
+                    return Err(format!(
+                        "the PyroWave decode (semaphore value {stalled}) did not finish within {elapsed:?}: the Vulkan device may be hung or lost"
+                    ));
+                }
+                if completed < decode_value {
+                    images.wait_decode_gpu(decode_value)?;
+                }
+            }
             let commands = SDL_AcquireGPUCommandBuffer(self.device);
             if commands.is_null() {
                 return Err(format!("no GPU command buffer for the plane copy: {}", crate::sdl::error()));
@@ -501,6 +592,19 @@ impl PlanesPass {
         // SAFETY: Caller guarantees `renderer` and `target` are live on the calling thread.
         unsafe {
             self.wrap(lease.planes(), images)?;
+            if decode_value > 0 {
+                let completed = images.decode_completed()?;
+                if let Some((stalled, elapsed)) = self.decode_watchdog.check_and_track(
+                    completed,
+                    decode_value,
+                    Duration::from_secs(2),
+                    Instant::now(),
+                ) {
+                    return Err(format!(
+                        "the PyroWave decode (semaphore value {stalled}) did not finish within {elapsed:?}: the Vulkan device may be hung or lost"
+                    ));
+                }
+            }
             let next = lease.hand_over().ok_or("the picture's plane set was given back already")?;
             self.handover.show(&mut Sets { renderer, images: images.as_ref(), decode_value }, next)?;
             stages.add(super::pyrowave_gpu::UPLOAD, step);
@@ -574,14 +678,16 @@ impl PlanesPass {
         // SAFETY: `self.renderer` and `self.device` outlive the wrapped resources on this thread.
         unsafe {
             self.give_back_held();
+            self.decode_watchdog.clear();
             let Some(Wrapped { planes, sets, states }) = self.wrapped.take() else { return };
+            for state in states.into_iter().filter(|state| !state.is_null()) {
+                self.last_uniforms.remove(&(state as usize));
+                SDL_DestroyGPURenderState(state);
+            }
             for texture in sets.into_iter().flatten().filter(|texture| !texture.is_null()) {
                 SDL_ReleaseGPUTexture(self.device, texture);
             }
             let idle = SDL_WaitForGPUIdle(self.device);
-            for state in states.into_iter().filter(|state| !state.is_null()) {
-                SDL_DestroyGPURenderState(state);
-            }
             if !idle {
                 // The views may still be in use: keep the images rather than free them under the GPU.
                 eprintln!("nightjar: the GPU did not go idle after the PyroWave planes ({}), so their images stay allocated", crate::sdl::error());
@@ -717,3 +823,43 @@ impl Drop for PlanesPass {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::DecodeWatchdog;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn decode_watchdog_allows_pipelining_and_trips_only_on_lagging_value() {
+        let mut wd = DecodeWatchdog::default();
+        let t0 = Instant::now();
+        let deadline = Duration::from_secs(2);
+
+        // Frames 1..=3 queued while GPU still at 0: no stall within deadline.
+        assert_eq!(wd.check_and_track(0, 1, deadline, t0), None);
+        assert_eq!(
+            wd.check_and_track(0, 2, deadline, t0 + Duration::from_millis(16)),
+            None
+        );
+        assert_eq!(
+            wd.check_and_track(1, 3, deadline, t0 + Duration::from_millis(32)),
+            None
+        );
+
+        // Value 1 retired when completed == 1; value 2 started at t0 + 16ms.
+        // At t0 + 2015ms, value 2 elapsed 1999ms <= 2000ms -> still healthy.
+        assert_eq!(
+            wd.check_and_track(1, 4, deadline, t0 + Duration::from_millis(2015)),
+            None
+        );
+        // At t0 + 2017ms, value 2 elapsed 2001ms > 2000ms -> trips on value 2!
+        let tripped = wd.check_and_track(1, 5, deadline, t0 + Duration::from_millis(2017));
+        assert!(matches!(tripped, Some((2, _))));
+
+        // Once completed catches up past value 5, pending queue drains cleanly.
+        assert_eq!(
+            wd.check_and_track(5, 5, deadline, t0 + Duration::from_millis(2050)),
+            None
+        );
+    }
+}

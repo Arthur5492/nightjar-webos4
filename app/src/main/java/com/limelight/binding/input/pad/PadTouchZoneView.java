@@ -134,17 +134,19 @@ final class PadTouchZoneView extends View {
                 if (activePointerId == MotionEvent.INVALID_POINTER_ID) return false;
                 int index = event.findPointerIndex(activePointerId);
                 if (index < 0) return true;
-                int history = event.getHistorySize();
-                for (int h = 0; h < history; h++) {
-                    float hx = event.getHistoricalX(index, h);
-                    float hy = event.getHistoricalY(index, h);
-                    handler.move(activePointerId, hx, hy, getLeft() + hx, getTop() + hy,
-                            PadControlView.eventTimeNs(event, h), density);
+                if (zone.kind.isLook()) {
+                    int history = event.getHistorySize();
+                    for (int h = 0; h < history; h++) {
+                        float hx = event.getHistoricalX(index, h);
+                        float hy = event.getHistoricalY(index, h);
+                        handler.move(activePointerId, hx, hy, getLeft() + hx, getTop() + hy,
+                                PadControlView.eventTimeNs(event, h), density, true);
+                    }
                 }
                 float lx = event.getX(index);
                 float ly = event.getY(index);
                 handler.move(activePointerId, lx, ly, getLeft() + lx, getTop() + ly,
-                        PadControlView.eventTimeNs(event, -1), density);
+                        PadControlView.eventTimeNs(event, -1), density, false);
                 redraw();
                 return true;
             }

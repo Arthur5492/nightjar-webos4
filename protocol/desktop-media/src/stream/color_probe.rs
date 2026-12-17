@@ -170,8 +170,8 @@ pub fn probe_base(hardware: media::Hardware, wanted: u32, budget: &mut ProbeBudg
         let result = decode(probe.hardware, pictures, codec, data, &mut format_budget);
         budget.reclaim(format_budget);
         match result {
-            Ok((_, backend)) => {
-                eprintln!("nightjar: decoder probe: {name} {} ok", backend.label());
+            Ok((_, backend, map_state)) => {
+                eprintln!("nightjar: decoder probe: {name} {} ok{}", backend.label(), map_state.note());
                 base.decodable |= format;
                 let reported = if matches!(backend, media::Hardware::D3d11(_)) { hardware } else { backend };
                 base.backends.push((format, reported));
@@ -222,14 +222,14 @@ pub fn probe(
         let result = decode(probe.hardware, pictures, codec, data, &mut format_budget);
         budget.reclaim(format_budget);
         match result
-            .and_then(|(info, backend)| {
+            .and_then(|(info, backend, map_state)| {
                 drawable(&info, yuv444, &planes)?;
                 keeps_depth(&info, pictures.ten_bit)?;
-                Ok(backend)
+                Ok((backend, map_state))
             })
         {
-            Ok(backend) => {
-                eprintln!("nightjar: decoder probe: {name} {} ok", backend.label());
+            Ok((backend, map_state)) => {
+                eprintln!("nightjar: decoder probe: {name} {} ok{}", backend.label(), map_state.note());
                 decodable |= format;
             }
             Err(reason) => {
@@ -271,16 +271,34 @@ fn other_gpu_hint(hardware: media::Hardware, failed: u32) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VulkanMapProbe {
+    NotUsed,
+    Mapped,
+    CpuFallback,
+}
+
+impl VulkanMapProbe {
+    fn note(self) -> &'static str {
+        match self {
+            Self::NotUsed => "",
+            Self::Mapped => " (VA-API -> Vulkan mapped)",
+            Self::CpuFallback => " (VA-API -> Vulkan mapping failed; CPU upload fallback)",
+        }
+    }
+}
+
 fn decode(
     hardware: media::Hardware,
     pictures: media::Pictures,
     codec: media::Codec,
     data: &[u8],
     budget: &mut ProbeBudget,
-) -> Result<(media::FrameInfo, media::Hardware), String> {
+) -> Result<(media::FrameInfo, media::Hardware, VulkanMapProbe), String> {
     if hardware == media::Hardware::None {
         let mut decoder = media::VideoDecoder::open(codec, hardware, 1, false)?;
-        return decode_with(&mut decoder, data, budget).map(|info| (info, hardware));
+        return decode_with(&mut decoder, data, budget)
+            .map(|info| (info, hardware, VulkanMapProbe::NotUsed));
     }
     let order = hardware.order();
     let mut attempt_order = order.clone();
@@ -289,12 +307,24 @@ fn decode(
         // The stream's decoder order, as the stream goes on after a backend that fails mid-stream.
         let tried = first_that_decodes(attempt_order.clone(), |order| {
             let mut decoder = media::VideoDecoder::open_any(codec, pictures, order, true, |_, _| {})?;
-            // VAAPI's 4:4:4 picture is one interleaved surface the presenter draws only mapped
-            // into the GPU renderer's Vulkan images, as the stream maps it.
-            if pictures.chroma444 && decoder.hardware == media::Hardware::Vaapi {
+            // When running on the Vulkan GPU renderer, verify VAAPI -> Vulkan image mapping
+            // for ordinary NV12/P010 as well as 4:4:4 surfaces so the probe exercises the same
+            // hand-off path the stream uses (on OpenGL `map_to_vulkan` is a no-op).
+            if decoder.hardware == media::Hardware::Vaapi {
                 super::pipeline::map_to_vulkan(hardware, &mut decoder);
             }
-            Ok((decoder.hardware, decode_with(&mut decoder, data, budget)))
+            let had_map = decoder.has_vulkan_map();
+            let decoded = decode_with(&mut decoder, data, budget).map(|info| {
+                let map_state = if !had_map {
+                    VulkanMapProbe::NotUsed
+                } else if decoder.has_vulkan_map() {
+                    VulkanMapProbe::Mapped
+                } else {
+                    VulkanMapProbe::CpuFallback
+                };
+                (info, map_state)
+            });
+            Ok((decoder.hardware, decoded))
         });
         match tried {
             // A V4L2 M2M decoder that made no picture gets one more go on a decoder opened anew:
@@ -317,7 +347,8 @@ fn decode(
                 std::thread::sleep(V4L2_PROBE_SETTLE);
                 attempt_order = order.iter().copied().skip_while(|&backend| backend != media::Hardware::V4l2m2m).collect();
             }
-            other => return other,
+            Ok(((info, map_state), backend)) => return Ok((info, backend, map_state)),
+            Err(reason) => return Err(reason),
         }
     }
 }
@@ -619,8 +650,10 @@ fn keeps_depth(info: &media::FrameInfo, ten_bit: bool) -> Result<(), String> {
 pub fn planes_drawable(renderer: *mut SDL_Renderer, ten_bit: bool) -> Result<(), String> {
     #[cfg(windows)]
     let device = crate::render_device::live_renderer_pointer(renderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER);
+    // Linux (Vulkan) and macOS/iOS (Metal) share SDL's GPU device for the planar shader pass.
     #[cfg(unix)]
     let device = crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER);
+    // Platforms other than Windows and Unix have no plane shader device.
     #[cfg(not(any(windows, unix)))]
     let device = std::ptr::null_mut();
     planes_drawable_device(device, ten_bit)
@@ -643,11 +676,13 @@ pub fn planes_drawable_device(device: *mut std::ffi::c_void, ten_bit: bool) -> R
         let _ = ten_bit;
         super::d3d11::PlanesPass::compiles()
     }
+    // Linux (Vulkan) and macOS/iOS (Metal) compile the SDL_GPU planar fragment shader.
     #[cfg(unix)]
     {
         // SAFETY: The renderer's live GPU device, held by the probe's caller for the whole check.
         unsafe { super::planes_gpu::PlanesPass::compiles(device.cast(), ten_bit) }
     }
+    // Platforms other than Windows and Unix have no plane shader pass.
     #[cfg(not(any(windows, unix)))]
     {
         let _ = (device, ten_bit);

@@ -383,3 +383,42 @@ fn a_connect_attempt_hands_its_teardown_to_the_app() {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+
+/// An abandoned video teardown (`stop_checked() == false`) or failed teardown thread spawn
+/// (`Teardown::abandoned()`) must never look finished, must never be pruned away, and must block
+/// renderer destruction and overlapping launches.
+#[test]
+fn abandoned_teardown_never_reports_finished_or_joins_cleanly() {
+    let mut abandoned_worker = spawn_background_checked(|| false);
+    assert!(
+        !abandoned_worker.join_until(Instant::now() + Duration::from_secs(5)),
+        "a teardown that abandoned a video thread must return false even after the worker exits"
+    );
+    assert!(!abandoned_worker.finished());
+    assert!(abandoned_worker.is_abandoned());
+    let mut list = vec![abandoned_worker, Teardown::abandoned()];
+    assert!(prune_teardowns(&mut list), "abandoned teardowns must stay busy");
+    assert_eq!(list.len(), 2, "abandoned teardowns must never be pruned");
+
+    let shared = pipeline::Shared::new(std::sync::Arc::new(|| {}), 2);
+    let began = Instant::now();
+    assert!(
+        super::super::connect::wait_for_previous(list, &shared, &Interrupt::default()).is_err(),
+        "an abandoned teardown must refuse overlapping launches"
+    );
+    assert!(
+        began.elapsed() < LEAVE_WAIT,
+        "already-abandoned teardowns refuse immediately without burning LEAVE_WAIT"
+    );
+    assert_eq!(lock(&shared.teardowns).len(), 2);
+
+    // A panicked teardown never positively publishes TEARDOWN_CLEAN, so `finished()` stays false
+    // until `join_until` actually joins and logs it.
+    let mut panicked = spawn_background(|| panic!("simulated teardown panic"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert!(
+        panicked.join_until(deadline),
+        "panicked teardown without abandoned video thread joins and logs cleanly"
+    );
+    assert!(panicked.finished());
+}

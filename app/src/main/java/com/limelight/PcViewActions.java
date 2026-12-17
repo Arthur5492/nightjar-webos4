@@ -63,13 +63,13 @@ final class PcViewActions {
     }
 
     void showPairingGuide() {
-        new NavigationDialogBuilder(view)
+        UiHelper.showDialog(view, new NavigationDialogBuilder(view)
                 .setTitle(R.string.guide_title)
                 .setMessage(R.string.guide_text)
                 .setPositiveButton(R.string.guide_done, null)
                 .setNeutralButton(R.string.guide_troubleshooting,
                         (dialog, which) -> HelpLauncher.showHelp(view))
-                .show();
+                .create());
     }
 
     void doAppList(ComputerDetails computer, boolean newlyPaired, boolean showHiddenGames) {
@@ -121,6 +121,10 @@ final class PcViewActions {
 
             case HostMenu.SLEEP:
                 view.hostActions.sleep(computer.details);
+                return true;
+
+            case HostMenu.HIBERNATE:
+                view.hostActions.pcPower(computer.details, NativePcPower.Action.HIBERNATE);
                 return true;
 
             case HostMenu.RESTART:

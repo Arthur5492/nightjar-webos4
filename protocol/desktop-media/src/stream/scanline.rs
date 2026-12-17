@@ -509,11 +509,17 @@ impl Verdict {
     }
 }
 
-/// Decides from the evidence. Order of the reasons is the order of the design's table: tearing,
-/// scanline, then the window, then what the restart check says (no restart or not variable).
+/// Decides from the evidence. Order of the reasons is: tearing, fullscreen window, scanline,
+/// then what the restart check says (no restart or not variable). Checking `!e.fullscreen` before
+/// `!e.scanline` ensures windowed streams on platforms without a scanline API (such as Linux X11
+/// and Wayland) still yield `Reason::Windowed` and fall back to V-Sync + Display phase lock.
 pub fn decide(e: &Evidence) -> Verdict {
     let mut capability = RaceCapability { tearing: e.tearing, vrr: false, flip_inferred: false, scanline: e.scanline };
     if !e.tearing { return Verdict::Off(Reason::NoTearing, capability); }
+    if !e.fullscreen {
+        // A window that does not cover its display is not raced; the scan is not checked for it.
+        return Verdict::Off(Reason::Windowed, capability);
+    }
     if !e.scanline { return Verdict::Off(Reason::NoScanline, capability); }
     let beam = match e.beam {
         None => return Verdict::Checking,
@@ -521,10 +527,6 @@ pub fn decide(e: &Evidence) -> Verdict {
         Some(Err(_)) => return Verdict::Off(Reason::NoScan, capability),
         Some(Ok(beam)) => beam,
     };
-    if !e.fullscreen {
-        // A window that does not cover its display is not raced; the scan is not checked for it.
-        return Verdict::Off(Reason::Windowed, capability);
-    }
     // A fixed refresh scans all the time whatever is presented: the blanking is a small share of
     // the readings although the stream runs well below the display's top rate (1% on a 120 Hz
     // laptop panel at 60 fps, 65-76% on a 240 Hz VRR panel). One calibration in eight on the VRR

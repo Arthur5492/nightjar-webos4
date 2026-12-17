@@ -249,13 +249,22 @@ fn dark_covers_and_large_libraries_resolve_by_texture_id_without_collision_or_ev
 }
 
 #[test]
+fn smaller_blur_grids_keep_block_averages_and_interpolate_at_pixel_centres() {
+    let source = [0., 2., 4., 6., 2., 4., 6., 8.].map(|v| [v; 3]);
+    let small = downsample(&source, [4, 2], 2);
+    assert_eq!(small, [[2.; 3], [6.; 3]]);
+    let output = upscale(&small, [2, 1], [4, 2]);
+    assert_eq!(output, [2., 3., 5., 6., 2., 3., 5., 6.].map(|v| [v; 3]));
+}
+
+#[test]
 fn prepared_cover_and_rebind_art_match_direct_bake_hero_for_night_and_day() {
     let mut cover = ColorImage::filled([120, 180], Color32::from_rgb(200, 40, 30));
     for p in &mut cover.pixels[120 * 90..] {
         *p = Color32::from_rgb(20, 60, 210);
     }
     let prepared = PreparedCover::from_cover(&cover);
-    assert!(prepared.hero_blur.is_some());
+    assert_eq!(prepared.hero_blur.as_ref().unwrap().len(), HERO_SIZE[0] * HERO_SIZE[1] / 16);
 
     let ctx = Context::default();
     let art_id = TextureId::Managed(10);

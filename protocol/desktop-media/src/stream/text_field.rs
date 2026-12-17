@@ -8,6 +8,7 @@
 //! window keeps SDL's default place.
 
 use std::ffi::CStr;
+use std::time::{Duration, Instant};
 
 use rubylight_protocol::keyboard_layout::{KeyboardLayout, LayoutSource, MAX_TAG_BYTES};
 use rubylight_protocol::text_input::{InputType, NoticeKind, TextInputNotice, TextInputRequest};
@@ -68,14 +69,88 @@ pub struct TextField {
     started: Option<Props>,
     /// A key that types went to the host since the last text event, so that text is its echo.
     key_typed: bool,
+    /// [`Self::put_away`] closed the keyboard: the field the host still has does not bring it back.
+    away: bool,
+    /// iPhone Duo: when the host lowered the field the keyboard is still up for.
+    lowered: Option<(Props, Instant)>,
+    /// iPhone Duo: the field that took the focus on the PC without a tap of the player's.
+    unasked: Option<Props>,
+    /// iPhone Duo: the finger that is down, where and since when.
+    finger: Option<(u64, f32, f32, Instant)>,
+    /// iPhone Duo: the player's last tap.
+    tapped: Option<Instant>,
+    /// iPhone Duo: the keyboard is closing to open again for a password, or after one.
+    closing: Option<Closing>,
+    /// iPhone Duo: when the keyboard was asked to open, until [`Self::look`] has seen it, and how
+    /// often it was asked again.
+    opened: Option<(Instant, u8)>,
 }
+
+/// iPhone Duo's keyboard on its way out. iOS shows its own keyboard for a password in place of one
+/// the player installed (WeChat's, for one), and asked to close and open at once it can stay closed.
+#[derive(Clone, Copy)]
+struct Closing {
+    since: Instant,
+    /// When iOS last said it covers a part of the window.
+    covered: Instant,
+}
+
+impl Closing {
+    /// How long after iOS says the keyboard goes it has slid out.
+    const SLIDES: Duration = Duration::from_millis(350);
+    /// Opens the next one at the latest then, whatever iOS says.
+    const LATEST: Duration = Duration::from_millis(1500);
+
+    fn new(now: Instant) -> Self {
+        Self { since: now, covered: now }
+    }
+
+    /// Whether the keyboard is gone, with the height iOS gives it `now`.
+    fn over(&mut self, height: f32, now: Instant) -> bool {
+        if height > 0.0 {
+            self.covered = now;
+        }
+        now.duration_since(self.covered) >= Self::SLIDES || now.duration_since(self.since) >= Self::LATEST
+    }
+}
+
+/// How long after it was asked to open iPhone Duo's keyboard should be up, and how often to ask again.
+const UP: (Duration, u8) = (Duration::from_millis(900), 2);
+
+/// Whether the keyboard for `props` is the one iOS keeps for passwords.
+fn secure(props: Props) -> bool {
+    props.kind == SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN
+}
+
+/// How long iPhone Duo's keyboard outlives its field. Windows takes the focus from Start's search
+/// at each touch and gives it back 0.5 to 0.8 s later, and the keyboard dropped and rose with it.
+const REFOCUS: Duration = Duration::from_millis(1200);
+
+/// iPhone Duo: how soon after a tap a field has the focus because of that tap. A program that
+/// starts takes longer until its own field has it, as a browser's address bar.
+const ASKED: Duration = Duration::from_millis(500);
+
+/// iPhone Duo: how long a field that had the focus before a tap must keep it after the tap to have
+/// been its target. The PC says nothing new about such a field, and a tap elsewhere lowers it.
+const SETTLED: Duration = Duration::from_millis(350);
+
+/// A tap's longest time, and the farthest its finger moves, in parts of the window.
+const TAP: (Duration, f32) = (Duration::from_millis(400), 0.02);
 
 impl TextField {
     pub fn notice(&mut self, notice: &TextInputNotice) {
+        if self.away && notice.kind == NoticeKind::Update {
+            return;
+        }
+        self.away = false;
+        self.unasked = None;
         match notice.kind {
             NoticeKind::Lower => {
                 eprintln!("nightjar: text field: lower");
-                self.focused = None;
+                let field = self.focused.take();
+                if crate::ios_bridge::known_foldable() {
+                    self.lowered = field.map(|props| (props, Instant::now())).or(self.lowered);
+                }
             }
             NoticeKind::Raise | NoticeKind::Update => {
                 eprintln!(
@@ -85,7 +160,55 @@ impl TextField {
                     if notice.sensitive { " (sensitive)" } else { "" }
                 );
                 self.focused = Some(props(notice));
+                self.lowered = None;
             }
+        }
+    }
+
+    /// iPhone Duo: [`Self::notice`], but a field that takes the focus without a tap, as a
+    /// browser's address bar when it starts, waits for one.
+    pub fn notice_on_duo(&mut self, notice: &TextInputNotice) {
+        if notice.kind == NoticeKind::Lower || self.asked() || (self.away && notice.kind == NoticeKind::Update) {
+            self.notice(notice);
+            return;
+        }
+        eprintln!("nightjar: text field: {:?} without a tap, the keyboard stays closed", notice.input_type);
+        self.away = false;
+        self.unasked = Some(props(notice));
+        self.tapped = None;
+    }
+
+    /// iPhone Duo: whether the player wants the keyboard for a field the host raises now: it is up
+    /// already, or a finger is down or has just tapped.
+    fn asked(&self) -> bool {
+        self.focused.is_some()
+            || self.started.is_some()
+            || self.finger.is_some_and(|(.., since)| since.elapsed() < ASKED)
+            || self.tapped.is_some_and(|at| at.elapsed() < ASKED)
+    }
+
+    /// iPhone Duo: a finger on the stream, to tell a tap into a field from a field that took the
+    /// focus by itself.
+    pub fn finger(&mut self, kind: SDL_EventType, id: u64, x: f32, y: f32) {
+        match kind {
+            SDL_EVENT_FINGER_DOWN => self.finger = Some((id, x, y, Instant::now())),
+            SDL_EVENT_FINGER_UP => {
+                if let Some((_, from_x, from_y, since)) = self.finger.take_if(|finger| finger.0 == id)
+                    && since.elapsed() < TAP.0
+                    && (x - from_x).abs().max((y - from_y).abs()) < TAP.1
+                {
+                    self.tapped = Some(Instant::now());
+                }
+            }
+            SDL_EVENT_FINGER_CANCELED => self.finger = None,
+            _ => {}
+        }
+    }
+
+    /// iPhone Duo: the player tapped the field that had taken the focus by itself.
+    fn settle(&mut self) {
+        if self.unasked.is_some() && self.tapped.is_some_and(|at| at.elapsed() >= SETTLED) {
+            self.focused = self.unasked.take();
         }
     }
 
@@ -95,15 +218,56 @@ impl TextField {
         self.focused.filter(|_| !menu_visible && screen_keyboard)
     }
 
+    /// The keyboard that is up for a field the host only just lowered, while [`REFOCUS`] lasts.
+    fn held(&self, menu_visible: bool) -> Option<Props> {
+        let (props, at) = self.lowered.filter(|_| !menu_visible)?;
+        (at.elapsed() < REFOCUS && self.started == Some(props)).then_some(props)
+    }
+
+    /// iPhone Duo: once the keyboard should be up, closes it to open again when iOS left it closed.
+    /// iOS is asked, as SDL counts a keyboard as shown from the moment it was asked for.
+    fn look(&mut self, window: *mut SDL_Window) {
+        let Some((_, tries)) = self.opened.take_if(|opened| opened.0.elapsed() >= UP.0) else {
+            return;
+        };
+        if self.started.is_none() {
+            return;
+        }
+        let up = crate::ios_bridge::keyboard_height() > 0.0;
+        eprintln!("nightjar: text field: the keyboard is {}", if up { "up" } else { "not up" });
+        if !up && tries < UP.1 {
+            self.started = None;
+            // SAFETY: an SDL keyboard call on the main thread with a live window.
+            unsafe { SDL_StopTextInput(window) };
+            self.closing = Some(Closing::new(Instant::now()));
+            self.opened = Some((Instant::now(), tries + 1));
+        }
+    }
+
     /// Starts, restarts or stops SDL text input to match; on the main thread.
     pub fn apply(&mut self, window: *mut SDL_Window, menu_visible: bool) {
+        self.settle();
+        self.look(window);
         if self.focused.is_none() && self.started.is_none() {
             return;
         }
         // SAFETY: SDL keyboard calls on the main thread with a live window.
         unsafe {
-            let wanted = self.wanted(menu_visible, SDL_HasScreenKeyboardSupport());
+            let wanted = self.wanted(menu_visible, SDL_HasScreenKeyboardSupport()).or_else(|| self.held(menu_visible));
             if wanted == self.started {
+                return;
+            }
+            if self.closing.as_mut().is_some_and(|closing| !closing.over(crate::ios_bridge::keyboard_height(), Instant::now())) {
+                return;
+            }
+            self.closing = None;
+            if crate::ios_bridge::known_foldable()
+                && let (Some(before), Some(after)) = (self.started, wanted)
+                && secure(before) != secure(after)
+            {
+                self.started = None;
+                SDL_StopTextInput(window);
+                self.closing = Some(Closing::new(Instant::now()));
                 return;
             }
             if self.started.take().is_some() && !SDL_StopTextInput(window) {
@@ -126,6 +290,10 @@ impl TextField {
             if started {
                 self.started = Some(props);
                 self.key_typed = false;
+                if crate::ios_bridge::known_foldable() {
+                    let tries = self.opened.map_or(0, |(_, tries)| tries);
+                    self.opened = Some((Instant::now(), tries));
+                }
             } else {
                 eprintln!("nightjar: text field: could not start text input: {}", sdl_error());
             }
@@ -157,9 +325,23 @@ impl TextField {
         }
     }
 
+    /// The player is done with the keyboard: the next [`Self::apply`] closes it, and it stays
+    /// closed until the host raises a field again, though the host's field keeps its focus.
+    pub fn put_away(&mut self) {
+        self.focused = None;
+        self.unasked = None;
+        self.lowered = None;
+        self.finger = None;
+        self.tapped = None;
+        self.opened = None;
+        self.away = true;
+    }
+
     /// Stops the text input this started, at the end of the stream.
     pub fn stop(&mut self, window: *mut SDL_Window) {
         self.focused = None;
+        self.unasked = None;
+        self.lowered = None;
         self.apply(window, true);
     }
 
@@ -192,6 +374,70 @@ pub fn types(key: SDL_Keycode, held: SDL_Keymod) -> bool {
         && key != SDLK_DELETE
         && !has(SDL_KMOD_GUI)
         && (!has(SDL_KMOD_CTRL) || has(SDL_KMOD_ALT))
+}
+
+/// Tracks reported keyboard layouts and coalesces concurrent off-thread layout probes so
+/// rapid keymap updates never launch overlapping `gsettings` processes.
+#[derive(Default)]
+pub struct KeyboardLayoutState {
+    last: Option<KeyboardLayout>,
+    #[cfg(any(target_os = "linux", test))]
+    probing: bool,
+    #[cfg(any(target_os = "linux", test))]
+    reprobe: bool,
+    unknown_logged: bool,
+}
+
+impl KeyboardLayoutState {
+    /// Starts an asynchronous layout probe; returns `false` if one is already running (marking
+    /// a pending re-probe to run when the current one completes).
+    #[cfg(any(target_os = "linux", test))]
+    pub fn begin_probe(&mut self) -> bool {
+        if self.probing {
+            self.reprobe = true;
+            return false;
+        }
+        self.probing = true;
+        self.reprobe = false;
+        true
+    }
+
+    /// Completes an asynchronous layout probe, returning a layout to send if it changed from the
+    /// last reported layout and whether another probe was queued while this one ran.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn finish_probe(
+        &mut self,
+        layout: Option<KeyboardLayout>,
+    ) -> (Option<KeyboardLayout>, bool) {
+        self.probing = false;
+        let reprobe = std::mem::take(&mut self.reprobe);
+        let candidate = self.candidate(layout);
+        (candidate, reprobe)
+    }
+
+    /// Filters a synchronously read layout to only `Some` when it differs from the last sent one.
+    pub fn candidate(&mut self, layout: Option<KeyboardLayout>) -> Option<KeyboardLayout> {
+        let layout = layout?;
+        if self.last.as_ref() == Some(&layout) {
+            return None;
+        }
+        Some(layout)
+    }
+
+    /// Records a successfully sent layout so duplicate reports are suppressed.
+    pub fn mark_sent(&mut self, layout: KeyboardLayout) {
+        self.last = Some(layout);
+        self.unknown_logged = false;
+    }
+
+    /// Returns `true` the first time an unknown layout is observed without a reported layout.
+    pub fn note_unknown_once(&mut self) -> bool {
+        if self.last.is_some() || self.unknown_logged {
+            return false;
+        }
+        self.unknown_logged = true;
+        true
+    }
 }
 
 /// The keyboard layout this client types with, for hosts that take a report.
@@ -361,6 +607,93 @@ mod tests {
     }
 
     #[test]
+    fn a_keyboard_put_away_stays_away_until_the_host_raises_a_field() {
+        let mut field = TextField::default();
+        field.notice(&notice(NoticeKind::Raise, InputType::Search));
+        assert!(field.wanted(false, true).is_some());
+        field.put_away();
+        assert!(field.wanted(false, true).is_none());
+        field.notice(&notice(NoticeKind::Update, InputType::Search));
+        assert!(field.wanted(false, true).is_none(), "the same field does not bring it back");
+        field.notice(&notice(NoticeKind::Raise, InputType::Search));
+        assert!(field.wanted(false, true).is_some(), "another tap into a field does");
+        field.notice(&notice(NoticeKind::Update, InputType::Number));
+        assert_eq!(field.focused.map(|p| p.kind.0), Some(SDL_TEXTINPUT_TYPE_NUMBER.0));
+    }
+
+    #[test]
+    fn only_a_tap_asks_for_the_keyboard() {
+        let search = props(&notice(NoticeKind::Raise, InputType::Search));
+        let tap = |field: &mut TextField, to: f32| {
+            field.finger(SDL_EVENT_FINGER_DOWN, 7, 0.5, 0.5);
+            field.finger(SDL_EVENT_FINGER_UP, 7, to, 0.5);
+        };
+        let mut field = TextField::default();
+        field.notice_on_duo(&notice(NoticeKind::Raise, InputType::Search));
+        assert!(field.focused.is_none() && field.unasked == Some(search), "a program's own focus");
+        field.notice_on_duo(&notice(NoticeKind::Lower, InputType::Search));
+        assert!(field.unasked.is_none());
+        tap(&mut field, 0.7);
+        assert!(!field.asked(), "a swipe");
+        field.finger(SDL_EVENT_FINGER_DOWN, 7, 0.5, 0.5);
+        assert!(field.asked(), "the PC may answer before the finger lifts");
+        field.finger(SDL_EVENT_FINGER_UP, 7, 0.5, 0.5);
+        assert!(field.asked(), "a tap");
+        field.put_away();
+        assert!(!field.asked(), "a tap before closing cannot reopen the keyboard");
+        tap(&mut field, 0.5);
+        field.tapped = Instant::now().checked_sub(ASKED);
+        assert!(!field.asked(), "a tap long ago, as the one that started the program");
+
+        // The field has the focus already: the PC says nothing when it is tapped.
+        field = TextField { unasked: Some(search), ..Default::default() };
+        field.settle();
+        assert!(field.focused.is_none());
+        tap(&mut field, 0.5);
+        field.settle();
+        assert!(field.focused.is_none(), "a tap elsewhere would lower it in a moment");
+        field.tapped = Instant::now().checked_sub(SETTLED);
+        field.settle();
+        assert_eq!(field.focused, Some(search));
+    }
+
+    #[test]
+    fn the_next_keyboard_waits_for_the_last_to_leave() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut closing = Closing::new(start);
+        assert!(!closing.over(300.0, at(200)));
+        assert!(!closing.over(0.0, at(500)), "still sliding out");
+        assert!(closing.over(0.0, at(551)));
+        let mut stuck = Closing::new(start);
+        assert!(!stuck.over(300.0, at(1400)));
+        assert!(stuck.over(300.0, at(1500)), "never waits for good");
+    }
+
+    #[test]
+    fn only_a_password_takes_another_keyboard() {
+        let of = |kind| secure(props(&notice(NoticeKind::Raise, kind)));
+        assert!(of(InputType::Password));
+        assert!(!of(InputType::Text) && !of(InputType::Url) && !of(InputType::Number));
+    }
+
+    #[test]
+    fn a_keyboard_outlives_its_field_only_for_a_moment() {
+        let search = props(&notice(NoticeKind::Raise, InputType::Search));
+        let mut field = TextField { lowered: Some((search, Instant::now())), started: Some(search), ..Default::default() };
+        assert_eq!(field.held(false), Some(search), "the field may come straight back");
+        assert!(field.held(true).is_none(), "the menu still closes it");
+        field.lowered = Instant::now().checked_sub(REFOCUS).map(|at| (search, at));
+        assert!(field.held(false).is_none());
+        field.lowered = Some((search, Instant::now()));
+        field.started = None;
+        assert!(field.held(false).is_none(), "a closed keyboard is not opened for it");
+        field.started = Some(search);
+        field.put_away();
+        assert!(field.held(false).is_none(), "the player's close is at once");
+    }
+
+    #[test]
     fn fields_set_up_the_keyboard() {
         let text = props(&notice(NoticeKind::Raise, InputType::Text));
         assert_eq!(text, Props { kind: SDL_TEXTINPUT_TYPE_TEXT, capitalization: SDL_CAPITALIZE_SENTENCES, autocorrect: true, multiline: false });
@@ -466,5 +799,30 @@ mod tests {
         assert_eq!(xkb_layout("KEYMAP=us\n"), None);
         assert_eq!(xkb_layout("XKBLAYOUT=\"\"\n"), None);
         assert_eq!(xkb_layout("XKBLAYOUT=\"de fr\"\n"), None, "not a tag the wire carries");
+    }
+
+    #[test]
+    fn keyboard_layout_state_coalesces_probes_and_dedups_sent_layouts() {
+        let de = KeyboardLayout { source: LayoutSource::Xkb, klid: 0, tag: "de".into() };
+        let us = KeyboardLayout { source: LayoutSource::Xkb, klid: 0, tag: "us".into() };
+        let mut state = KeyboardLayoutState::default();
+        assert!(state.note_unknown_once());
+        assert!(!state.note_unknown_once(), "unknown layout log emits only once");
+
+        assert!(state.begin_probe());
+        assert!(!state.begin_probe(), "overlapping probe coalesces into reprobe");
+        let (candidate, reprobe) = state.finish_probe(Some(de.clone()));
+        assert_eq!(candidate.as_ref(), Some(&de));
+        assert!(reprobe);
+        state.mark_sent(de.clone());
+
+        assert!(state.begin_probe());
+        let (dup, reprobe) = state.finish_probe(Some(de));
+        assert_eq!(dup, None, "unchanged layout is suppressed");
+        assert!(!reprobe);
+
+        assert!(state.begin_probe());
+        let (changed, _) = state.finish_probe(Some(us.clone()));
+        assert_eq!(changed, Some(us));
     }
 }

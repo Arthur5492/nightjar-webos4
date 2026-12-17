@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nightjar_core::usb::{serve as serve_usbip, UsbDevice};
+use rusb::UsbContext;
 
 use super::{ids_text, peer_uid, receive_line, Answer, Layout, Request, UnixTunnel, EXIT_BROKE, EXIT_REFUSED, EXIT_USAGE, SAYS, UNPLUGGED, VERSION};
 
@@ -25,6 +26,9 @@ const REQUEST_WAIT: Duration = Duration::from_secs(3);
 /// row must miss it: one alone may come while the device is only being reset.
 const WATCH: Duration = Duration::from_millis(200);
 pub const WATCH_MISSES: u32 = 2;
+/// Bounded wait per libusb hotplug event-loop iteration so `HotplugWatcher::drop`
+/// never stalls teardown if `interrupt_handle_events` races with loop entry.
+const HOTPLUG_EVENT_POLL: Duration = Duration::from_millis(200);
 
 /// Where what the helper says goes: the connection Nightjar sent with its request, which
 /// Nightjar writes to its log line by line. Nowhere when none came.
@@ -223,17 +227,148 @@ pub fn serve_on<P: Fn() -> bool + Send + 'static>(
     })
 }
 
+/// Hotplug state updated by libusb's Darwin/USB event thread so unplug detection does not poll
+/// `context.devices()` every 200 ms.
+#[derive(Default)]
+struct HotplugState {
+    left: AtomicBool,
+}
+
+struct DeviceWatchHandler {
+    busid: String,
+    bus: u8,
+    address: u8,
+    vid: u16,
+    pid: u16,
+    state: Arc<HotplugState>,
+}
+
+impl rusb::Hotplug<rusb::Context> for DeviceWatchHandler {
+    fn device_arrived(&mut self, device: rusb::Device<rusb::Context>) {
+        let Ok(desc) = device.device_descriptor() else { return };
+        if (desc.vendor_id(), desc.product_id()) != (self.vid, self.pid) {
+            return;
+        }
+        let Ok(ports) = device.port_numbers() else { return };
+        if crate::busid(device.bus_number(), &ports) == self.busid {
+            self.state.left.store(false, Ordering::Release);
+        }
+    }
+
+    fn device_left(&mut self, device: rusb::Device<rusb::Context>) {
+        let matches_addr = (device.bus_number(), device.address()) == (self.bus, self.address);
+        let matches_ports = device.device_descriptor().is_ok_and(|desc| {
+            (desc.vendor_id(), desc.product_id()) == (self.vid, self.pid)
+        }) && device
+            .port_numbers()
+            .is_ok_and(|ports| crate::busid(device.bus_number(), &ports) == self.busid);
+        if matches_addr || matches_ports {
+            self.state.left.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct HotplugWatcher {
+    context: rusb::Context,
+    stop: Arc<AtomicBool>,
+    state: Arc<HotplugState>,
+    _registration: rusb::Registration<rusb::Context>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    busid: String,
+    vid: u16,
+    pid: u16,
+}
+
+impl HotplugWatcher {
+    fn is_plugged(&self) -> bool {
+        if !self.state.left.load(Ordering::Acquire) {
+            return true;
+        }
+        // Confirm once after a left event in case the device only re-enumerated across a reset.
+        let still_there = self.context.devices().map_or(true, |devices| {
+            crate::plugged_in(&devices, &self.busid, self.vid, self.pid).is_some()
+        });
+        if still_there {
+            self.state.left.store(false, Ordering::Release);
+        }
+        still_there
+    }
+}
+
+impl Drop for HotplugWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.context.interrupt_handle_events();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The opened USB device and a predicate reporting whether it is still plugged in.
+type OpenedLibusbDevice = (Arc<dyn UsbDevice>, Box<dyn Fn() -> bool + Send>);
+
 /// The device at `request`'s busid through libusb, which as root takes it from macOS's driver,
-/// and whether it is still plugged in, by the list it was found in.
-fn open_through_libusb(request: &Request) -> rusb::Result<(Arc<dyn UsbDevice>, impl Fn() -> bool + Send + use<>)> {
-    use rusb::UsbContext;
+/// and whether it is still plugged in, backed by libusb hotplug callbacks when available.
+fn open_through_libusb(request: &Request) -> rusb::Result<OpenedLibusbDevice> {
     let (busid, (vid, pid)) = (request.busid.clone(), request.ids);
     let context = rusb::Context::new()?;
     let device = crate::plugged_in(&context.devices()?, &busid, vid, pid).ok_or(rusb::Error::NoDevice)?;
     if device.device_descriptor()?.class_code() == CLASS_HUB { return Err(rusb::Error::NotSupported); }
+    let (bus, address) = (device.bus_number(), device.address());
     let opened = crate::libusb::open_device(&device, &busid, vid, pid)?;
-    // A list that can't be read says nothing of the device.
-    Ok((opened, move || context.devices().map_or(true, |devices| crate::plugged_in(&devices, &busid, vid, pid).is_some())))
+
+    // Dedicated libusb context for hotplug events so `usb-helper-hotplug` never shares
+    // `handle_events` with `usb-libusb-events` (`libusb.rs` single-event-thread invariant).
+    if rusb::has_hotplug()
+        && let Ok(hotplug_ctx) = rusb::Context::new()
+    {
+        let state = Arc::new(HotplugState::default());
+        let handler = DeviceWatchHandler {
+            busid: busid.clone(),
+            bus,
+            address,
+            vid,
+            pid,
+            state: Arc::clone(&state),
+        };
+        if let Ok(registration) = rusb::HotplugBuilder::new()
+            .vendor_id(vid)
+            .product_id(pid)
+            .register(&hotplug_ctx, Box::new(handler))
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            let event_ctx = hotplug_ctx.clone();
+            let event_stop = Arc::clone(&stop);
+            if let Ok(thread) = std::thread::Builder::new()
+                .name("usb-helper-hotplug".into())
+                .spawn(move || {
+                    while !event_stop.load(Ordering::Acquire) {
+                        if event_ctx.handle_events(Some(HOTPLUG_EVENT_POLL)).is_err()
+                            && !event_stop.load(Ordering::Acquire)
+                        {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                })
+            {
+                let watcher = HotplugWatcher {
+                    context: hotplug_ctx,
+                    stop,
+                    state,
+                    _registration: registration,
+                    thread: Some(thread),
+                    busid,
+                    vid,
+                    pid,
+                };
+                return Ok((opened, Box::new(move || watcher.is_plugged())));
+            }
+        }
+    }
+
+    // Fallback when libusb lacks hotplug support: a list that can't be read says nothing.
+    Ok((opened, Box::new(move || context.devices().map_or(true, |devices| crate::plugged_in(&devices, &busid, vid, pid).is_some()))))
 }
 
 /// The connection launchd accepted, which it made this process's stdin, stdout and stderr, as

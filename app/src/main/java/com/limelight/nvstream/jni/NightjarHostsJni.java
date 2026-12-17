@@ -149,10 +149,10 @@ public final class NightjarHostsJni {
             long wallStartMs,
             long monoNowMs,
             long wallNowMs);
-    public static native String hostFlowPcPowerOffer(FlowTransport transport, boolean isRestart);
+    public static native String hostFlowPcPowerOffer(FlowTransport transport, int actionCode);
     public static native void hostFlowPcPowerSpend(
             FlowTransport transport,
-            boolean isRestart,
+            int actionCode,
             String token,
             long monoStartMs,
             long wallStartMs,

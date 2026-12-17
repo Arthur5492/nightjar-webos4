@@ -478,9 +478,9 @@ final class GameHostActions {
     // A microphone that failed and was muted is said every time, since each unmute tries again.
     void showMicrophoneNotice() {
         if (game.conn == null || game.isFinishing() || game.isDestroyed()) return;
+        if (game.micButton != null) game.micButton.refresh();
         if (game.conn.takeMicrophoneFailure()) {
             game.messages.alert(game.getString(R.string.mic_failed), Toast.LENGTH_LONG);
-            if (game.micButton != null) game.micButton.refresh();
         }
         String text = microphoneNotice.next(com.limelight.binding.audio.MicNotice.text(game, game.conn.takeMicrophoneNotice()));
         if (text != null) game.messages.alert(text, Toast.LENGTH_LONG);
@@ -569,15 +569,21 @@ final class GameHostActions {
     void showUsbDevices() {
         if (!game.connected) return;
         com.limelight.binding.usb.UsbForwarding forwarding = usbForwarding();
+        java.util.List<android.hardware.usb.UsbDevice> allDevices = forwarding.allCandidates();
         java.util.List<android.hardware.usb.UsbDevice> devices = forwarding.candidates();
         com.google.android.material.dialog.MaterialAlertDialogBuilder builder = new NavigationDialogBuilder(game)
                 .setTitle(R.string.usb_forwarding_pick_title);
-        if (devices.isEmpty()) {
+        if (allDevices.isEmpty()) {
             builder.setMessage(R.string.usb_forwarding_none).setPositiveButton(android.R.string.ok, null);
+        } else if (devices.isEmpty()) {
+            builder.setMessage(R.string.usb_forwarding_all_hidden)
+                    .setPositiveButton(R.string.usb_forwarding_hidden_button, (dialog, which) -> showUsbIgnored(allDevices))
+                    .setNegativeButton(android.R.string.cancel, null);
         } else {
             CharSequence[] labels = new CharSequence[devices.size()];
             for (int i = 0; i < labels.length; i++) labels[i] = forwarding.label(devices.get(i));
             builder.setItems(labels, (dialog, which) -> forwarding.choose(devices.get(which)))
+                    .setPositiveButton(R.string.usb_forwarding_hidden_button, (dialog, which) -> showUsbIgnored(allDevices))
                     .setNeutralButton(R.string.usb_forwarding_auto_button, (dialog, which) -> showUsbAuto(devices))
                     .setNegativeButton(android.R.string.cancel, null);
         }
@@ -598,6 +604,29 @@ final class GameHostActions {
                 .setTitle(R.string.usb_forwarding_auto_title)
                 .setMultiChoiceItems(labels, ticked, (dialog, which, on) -> ticked[which] = on)
                 .setPositiveButton(android.R.string.ok, (dialog, which) -> forwarding.setAuto(devices, ticked))
+                .setNegativeButton(android.R.string.cancel, null)
+                .create());
+    }
+
+    // Ticks built-in or unwanted USB devices to hide from forwarding (deduplicated per vendor:product model).
+    private void showUsbIgnored(java.util.List<android.hardware.usb.UsbDevice> devices) {
+        if (!game.connected) return;
+        com.limelight.binding.usb.UsbForwarding forwarding = usbForwarding();
+        java.util.LinkedHashMap<String, android.hardware.usb.UsbDevice> uniqueByModel = new java.util.LinkedHashMap<>();
+        for (android.hardware.usb.UsbDevice device : devices) {
+            uniqueByModel.putIfAbsent(com.limelight.binding.usb.UsbForwarding.modelKey(device), device);
+        }
+        java.util.List<android.hardware.usb.UsbDevice> models = new java.util.ArrayList<>(uniqueByModel.values());
+        CharSequence[] labels = new CharSequence[models.size()];
+        boolean[] ticked = new boolean[models.size()];
+        for (int i = 0; i < labels.length; i++) {
+            labels[i] = com.limelight.binding.usb.UsbForwarding.name(models.get(i));
+            ticked[i] = forwarding.isIgnored(models.get(i));
+        }
+        menu.showStreamDialog(new NavigationDialogBuilder(game)
+                .setTitle(R.string.usb_forwarding_hidden_title)
+                .setMultiChoiceItems(labels, ticked, (dialog, which, on) -> ticked[which] = on)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> forwarding.setIgnored(models, ticked))
                 .setNegativeButton(android.R.string.cancel, null)
                 .create());
     }

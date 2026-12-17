@@ -527,6 +527,53 @@ public class GameTouchInputTest {
                 pointer.isMouseLocalCursor());
     }
 
+    @org.robolectric.annotation.Implements(android.view.InputDevice.class)
+    public static class CountingInputDeviceShadow {
+        static int getDeviceIdsCalls;
+
+        @org.robolectric.annotation.Implementation
+        protected static int[] getDeviceIds() {
+            getDeviceIdsCalls++;
+            return new int[0];
+        }
+    }
+
+    @Test
+    @Config(shadows = CountingInputDeviceShadow.class)
+    public void notePhysicalMouseUsedEnumeratesInputDevicesOnlyOnceWhileActiveAndHotplugStillResets() {
+        CountingInputDeviceShadow.getDeviceIdsCalls = 0;
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        PreferenceConfiguration config = touchConfig(game, TouchMode.TRACKPAD);
+        config.mouseMode = com.limelight.preferences.MouseModeChoice.AUTOMATIC;
+        config.localMouseCursor = true;
+        layout(game, 0, 0);
+        ReflectionHelpers.callInstanceMethod(game.touchInput, "initializeTouchContexts");
+
+        // First physical mouse event checks whether an external mouse is attached.
+        game.touchInput.notePhysicalMouseUsed();
+        assertTrue(game.touchInput.physicalMouseActive());
+        assertEquals(1, CountingInputDeviceShadow.getDeviceIdsCalls);
+
+        // High-rate mouse move/hover packets must return early without re-enumerating InputDevices.
+        for (int i = 0; i < 500; i++) {
+            game.touchInput.notePhysicalMouseUsed();
+        }
+        assertEquals("repeated notePhysicalMouseUsed() calls must not invoke InputDevice.getDeviceIds()",
+                1, CountingInputDeviceShadow.getDeviceIdsCalls);
+
+        // Hotplug removal still re-enumerates InputDevices and clears physicalMouseSeen.
+        ReflectionHelpers.setField(game.touchInput, "hadExternalMouse", true);
+        game.touchInput.onInputDevicesChanged();
+        assertEquals(2, CountingInputDeviceShadow.getDeviceIdsCalls);
+        assertFalse(game.touchInput.physicalMouseActive());
+
+        // Subsequent mouse input enumerates once again to re-engage physical mouse mode.
+        game.touchInput.notePhysicalMouseUsed();
+        assertEquals(3, CountingInputDeviceShadow.getDeviceIdsCalls);
+        assertTrue(game.touchInput.physicalMouseActive());
+    }
+
     static com.limelight.ui.DesktopGestures enableZoom(Game game) {
         StreamView stream = ReflectionHelpers.getField(game, "streamView");
         com.limelight.ui.DesktopGestures desktop = new com.limelight.ui.DesktopGestures(game, stream,
@@ -726,6 +773,14 @@ public class GameTouchInputTest {
             else if (event == MoonBridge.LI_TOUCH_EVENT_UP || event == MoonBridge.LI_TOUCH_EVENT_CANCEL) {
                 heldTouches.remove(pointer);
             } else if (event == MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL) heldTouches.clear();
+            return 0;
+        }
+
+        @Override public int sendTouchEvents(byte[] events, int[] ids, float[] xs, float[] ys, float[] pressures,
+                                             float[] majors, float[] minors, short[] rotations, int count) {
+            for (int i = 0; i < count; i++) {
+                sendTouchEvent(events[i], ids[i], xs[i], ys[i], pressures[i], majors[i], minors[i], rotations[i]);
+            }
             return 0;
         }
     }

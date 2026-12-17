@@ -18,7 +18,9 @@ use jni::sys::{JNI_FALSE, jboolean, jint, jstring};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
+use nightjar_core::hosts::client_pool::{HostClientPool, PooledHostClient};
 use nightjar_core::http::native_api::audio::{Audio, AudioWrite};
 use nightjar_core::http::native_api::radeon::{Radeon, SettingsWrite};
 use nightjar_core::http::native_api::session::{ActionId, CouchMenu, CouchMenuRequest, Session};
@@ -27,7 +29,7 @@ use nightjar_core::http::{
     AddedGame, ClientIdentity, Coop, CoopJoined, Error, GuestAction, HostClient, HostUpdate,
     InviteCreate, InviteCreated, NativeCapabilities, NativeLibrary, PairingApprove,
     PairingApproved, PairingRequests, PcPower, PcPowerOffer, PowerError, PowerReply, Refusal,
-    SessionGuests, StreamMove, update_arrived, valid_pairing_pin,
+    SessionGuests, StreamMove, pem_decode_certificate, update_arrived, valid_pairing_pin,
 };
 use nightjar_core::http::{Neural, NeuralWrite};
 
@@ -178,19 +180,116 @@ impl Host for HostClient {
 /// builds marks its requests as that stream's.
 pub(crate) static SECOND_SCREEN: AtomicBool = AtomicBool::new(false);
 
-pub fn client(endpoint: &Endpoint) -> Result<HostClient, Error> {
-    let identity = ClientIdentity::from_der(
+const MAX_CACHED_IDENTITIES: usize = 8;
+const MAX_CACHED_SERVER_CERTS: usize = 16;
+
+struct CachedIdentity {
+    unique_id: String,
+    cert_der: Vec<u8>,
+    key_pkcs8: Vec<u8>,
+    identity: Arc<ClientIdentity>,
+    pool: Arc<HostClientPool>,
+}
+
+impl CachedIdentity {
+    fn matches(&self, endpoint: &Endpoint) -> bool {
+        self.unique_id == endpoint.unique_id
+            && self.cert_der == endpoint.client_certificate_der
+            && self.key_pkcs8 == endpoint.client_private_key_pkcs8
+    }
+}
+
+type CachedServerCert = (String, Arc<[u8]>);
+
+static IDENTITY_CACHE: LazyLock<Mutex<Vec<CachedIdentity>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+static SERVER_CERT_CACHE: LazyLock<Mutex<Vec<CachedServerCert>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn cached_identity_and_pool(
+    endpoint: &Endpoint,
+) -> Result<(Arc<ClientIdentity>, Arc<HostClientPool>), Error> {
+    {
+        let mut cache = IDENTITY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|entry| entry.matches(endpoint)) {
+            let last = cache.len() - 1;
+            if pos != last {
+                let entry = cache.remove(pos);
+                cache.push(entry);
+            }
+            let hit = cache.last().expect("non-empty cache");
+            return Ok((Arc::clone(&hit.identity), Arc::clone(&hit.pool)));
+        }
+    }
+
+    let identity = Arc::new(ClientIdentity::from_der(
         endpoint.unique_id.clone(),
         endpoint.client_certificate_der.clone(),
         endpoint.client_private_key_pkcs8.clone(),
-    )?;
-    let client = HostClient::new(
+    )?);
+    let pool = Arc::new(HostClientPool::new(Arc::clone(&identity)));
+
+    let mut cache = IDENTITY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = cache.iter().find(|entry| entry.matches(endpoint)) {
+        return Ok((Arc::clone(&entry.identity), Arc::clone(&entry.pool)));
+    }
+    if cache.len() >= MAX_CACHED_IDENTITIES {
+        cache.remove(0);
+    }
+    cache.push(CachedIdentity {
+        unique_id: endpoint.unique_id.clone(),
+        cert_der: endpoint.client_certificate_der.clone(),
+        key_pkcs8: endpoint.client_private_key_pkcs8.clone(),
+        identity: Arc::clone(&identity),
+        pool: Arc::clone(&pool),
+    });
+    Ok((identity, pool))
+}
+
+fn cached_server_cert_der(pem: &str) -> Result<Arc<[u8]>, Error> {
+    {
+        let mut cache = SERVER_CERT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|(cached_pem, _)| cached_pem == pem) {
+            let last = cache.len() - 1;
+            if pos != last {
+                let entry = cache.remove(pos);
+                cache.push(entry);
+            }
+            return Ok(Arc::clone(&cache.last().expect("non-empty cache").1));
+        }
+    }
+
+    let der: Arc<[u8]> = Arc::from(pem_decode_certificate(pem)?);
+
+    let mut cache = SERVER_CERT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, existing)) = cache.iter().find(|(cached_pem, _)| cached_pem == pem) {
+        return Ok(Arc::clone(existing));
+    }
+    if cache.len() >= MAX_CACHED_SERVER_CERTS {
+        cache.remove(0);
+    }
+    cache.push((pem.to_owned(), Arc::clone(&der)));
+    Ok(der)
+}
+
+pub fn pooled_client(endpoint: &Endpoint) -> Result<PooledHostClient, Error> {
+    let (_, pool) = cached_identity_and_pool(endpoint)?;
+    let server_cert_der = cached_server_cert_der(&endpoint.server_certificate_pem)?;
+    pool.borrow_with_options(
         &endpoint.address,
         endpoint.http_port,
-        std::sync::Arc::new(identity),
-    )?
-    .with_https_port(endpoint.https_port)
-    .with_server_certificate_pem(&endpoint.server_certificate_pem)?;
+        endpoint.https_port,
+        Some(&server_cert_der),
+        SECOND_SCREEN.load(Ordering::Relaxed),
+    )
+}
+
+pub fn client(endpoint: &Endpoint) -> Result<HostClient, Error> {
+    let (identity, _) = cached_identity_and_pool(endpoint)?;
+    let client = HostClient::new(&endpoint.address, endpoint.http_port, identity)?
+        .with_https_port(endpoint.https_port);
+    let server_cert_der = cached_server_cert_der(&endpoint.server_certificate_pem)?;
+    client.pin_server_certificate_der(Some(server_cert_der.to_vec()));
     Ok(if SECOND_SCREEN.load(Ordering::Relaxed) {
         client.with_second_screen()
     } else {
@@ -407,11 +506,11 @@ pub fn execute(host: &dyn Host, op: &str, argument: &str) -> String {
         "power.capabilities" => power(host.power_capabilities()),
         "power.sleep" => power(host.sleep(argument)),
         "pc_power" => ok(host.pc_power()),
-        "pc_power.restart" | "pc_power.shutdown" => {
-            let action = if op == "pc_power.restart" {
-                PcPower::Restart
-            } else {
-                PcPower::ShutDown
+        "pc_power.restart" | "pc_power.shutdown" | "pc_power.hibernate" => {
+            let action = match op {
+                "pc_power.restart" => PcPower::Restart,
+                "pc_power.shutdown" => PcPower::ShutDown,
+                _ => PcPower::Hibernate,
             };
             ok(host.power_pc(action, argument).map(|()| json!({})))
         }
@@ -459,18 +558,18 @@ pub fn execute(host: &dyn Host, op: &str, argument: &str) -> String {
     }
 }
 
-/// Builds the client and runs the operation.
+/// Builds or borrows a pooled client and runs the operation.
 pub fn request(endpoint: &Endpoint, op: &str, argument: &str) -> String {
-    match client(endpoint) {
+    match pooled_client(endpoint) {
         // This device's away wake keys (`crate::wake_relay`); the app keeps them out of logs.
         Ok(client) if op == crate::wake_relay::KEYS_OP => ok(client.wake_relay()),
         // Show PC screen on the launch curtain (`LaunchCurtainController`).
         Ok(client) if op == "session.curtain.dismiss" => ok(client.dismiss_launch_curtain()),
-        Ok(client) => quick_suspend::execute(&client, op)
-            .or_else(|| stream_doctor::execute(&client, op, argument))
-            .or_else(|| party_audio::execute(&client, op, argument))
-            .or_else(|| crate::hub_sync::execute(&client, op, argument))
-            .unwrap_or_else(|| execute(&client, op, argument)),
+        Ok(client) => quick_suspend::execute(client.client(), op)
+            .or_else(|| stream_doctor::execute(client.client(), op, argument))
+            .or_else(|| party_audio::execute(client.client(), op, argument))
+            .or_else(|| crate::hub_sync::execute(client.client(), op, argument))
+            .unwrap_or_else(|| execute(client.client(), op, argument)),
         Err(error) => error_envelope(&error),
     }
 }
@@ -479,14 +578,12 @@ pub(crate) fn string(env: &mut JNIEnv, value: &JString) -> Option<String> {
     if value.is_null() {
         return None;
     }
-    env.get_string(value).ok().map(Into::into)
+    let res = env.get_string(value);
+    crate::bridge::clear_err(env, res).map(Into::into)
 }
 
 pub(crate) fn bytes(env: &mut JNIEnv, value: &JByteArray) -> Option<Vec<u8>> {
-    if value.is_null() {
-        return None;
-    }
-    env.convert_byte_array(value).ok()
+    crate::bridge::byte_array_vec(env, value)
 }
 
 /// The endpoint from the arguments every bridge call carries; `None` when one is missing.

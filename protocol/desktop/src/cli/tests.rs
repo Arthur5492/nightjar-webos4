@@ -49,6 +49,7 @@ fn a_link_cannot_add_arguments_and_errors_do_not_repeat_it() {
     }
 }
 
+// Linux and macOS (POSIX/unix): construct non-UTF-8 OsString bytes via OsStringExt.
 #[cfg(unix)]
 #[test]
 fn a_link_that_is_not_text_is_refused_without_being_repeated() {
@@ -763,4 +764,61 @@ fn disable_ui_gamepad_flag_splits_cleanly_for_gui_and_stream_launches() {
     let (rest, disabled) = split_disable_ui_gamepad(os(&["rubylight://pair?otp=1234", "--disable-ui-gamepad"]));
     assert!(!disabled);
     assert_eq!(rest.len(), 2);
+}
+
+#[test]
+fn second_screen_join_launches_immediately_via_host_seen_without_waiting_for_applist() {
+    use std::sync::Arc;
+    use crate::hosts::{Apps, Hosts, Reach};
+    use nightjar_desktop_config::config::HostRecord;
+
+    for (apps, cli_app) in [
+        (Apps::NotLoaded, Some("GAME-UUID".to_owned())),
+        (Apps::Loaded(Arc::new(vec![app(77, "GAME-UUID", "Game")])), Some("GAME-UUID".to_owned())),
+        (Apps::Loading, None),
+    ] {
+        let mut hosts = Hosts::without_discovery(
+            vec![HostRecord {
+                unique_id: "uid-1".into(),
+                name: "PC".into(),
+                server_certificate: Some("CERT".into()),
+                ..Default::default()
+            }],
+            Arc::new(|| {}),
+        );
+        let id = hosts.list[0].id;
+        let info_xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>PC</hostname><uniqueid>uid-1</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state></root>"#;
+        hosts.list[0].reach = Reach::Online;
+        hosts.list[0].info = Some(
+            nightjar_core::http::ServerInfo::parse(info_xml, 47989)
+                .expect("valid host serverinfo"),
+        );
+        hosts.list[0].apps = apps;
+
+        let mut c = CliLaunch::new(
+            Launch {
+                host: "uid-1".into(),
+                app: cli_app,
+                quit_on_exit: true,
+                join: Some(77),
+                options: StreamOptions::default(),
+            },
+            &hosts,
+        )
+        .expect("paired saved host resolves");
+
+        let host_seen = c.host_seen(&hosts).expect("host is visible");
+        assert!(matches!(host_seen.apps, AppsSeen::NotLoaded));
+        assert_eq!(
+            c.next(&Seen {
+                identity: true,
+                host: Some(host_seen),
+                message: None,
+                busy: false,
+                confirming: false,
+            }),
+            Step::Launch(id, 77, true),
+            "--second-screen-join must launch immediately without stalling on LoadApps"
+        );
+    }
 }

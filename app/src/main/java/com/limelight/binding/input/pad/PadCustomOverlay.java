@@ -9,6 +9,7 @@ import android.widget.FrameLayout;
 
 import com.limelight.binding.input.LayoutGamepad;
 import com.limelight.binding.input.TouchLayout;
+import com.limelight.binding.input.touch.PointerAcceleration;
 import com.limelight.ui.OverlayPlacement;
 
 import java.util.ArrayList;
@@ -24,6 +25,7 @@ import java.util.List;
 final class PadCustomOverlay {
     private static final int ZONE_TOKEN_BASE = 0x10000;
     private static final int BUTTON_TOKEN_BASE = 0x20000;
+    static final int CONTROL_TOKEN_BASE = 0x30000;
     private static final int[] MOVE_STICK_SLOTS = {
             PadLayout.Control.WASD.ordinal(),
             PadLayout.Control.FACE.ordinal(),
@@ -49,6 +51,9 @@ final class PadCustomOverlay {
     private boolean hapticsEnabled = true;
     private boolean explicitSafeInsets;
     private int safeLeft, safeTop, safeRight, safeBottom;
+    private boolean hasLookZone;
+    private String defaultStickCurve = PointerAcceleration.LINEAR;
+    private int defaultStickSpeedPercent = PadTouchZone.DEFAULT_SENSITIVITY;
 
     private final PadTouchZoneHandler.PointerOut pointerOut = new PadTouchZoneHandler.PointerOut() {
         @Override
@@ -113,24 +118,44 @@ final class PadCustomOverlay {
         return true;
     }
 
+    PadTouchZoneHandler.AimForwarder aimForwarder() {
+        return aimForwarder;
+    }
+
+    void setDefaultStickAimConfig(String curve, int speedPercent) {
+        this.defaultStickCurve = curve == null ? PointerAcceleration.LINEAR : curve;
+        this.defaultStickSpeedPercent = Math.max(PadTouchZone.MIN_SENSITIVITY,
+                Math.min(PadTouchZone.MAX_SENSITIVITY, speedPercent));
+    }
+
+    /**
+     * When no {@code LOOK_*} touch zone defines the layout's camera output, selects right-stick
+     * camera mode for controller buttons or mouse mode for KBM buttons when idle.
+     */
+    void prepareButtonAim(boolean preferStick) {
+        if (hasLookZone) return;
+        if (aimForwarder.activeCount() == 0 && !aimForwarder.isDecaying()) {
+            if (preferStick) {
+                aimForwarder.reconfigure(defaultStickCurve, defaultStickSpeedPercent, false, true);
+            } else {
+                aimForwarder.reconfigure(null, PadTouchZone.DEFAULT_SENSITIVITY, false, false);
+            }
+        }
+    }
+
     /** Rebuilds overlay views from {@code layout} while guaranteeing 0 views added when empty. */
     @SuppressLint("RtlHardcoded")
     void sync(PadLayout layout, boolean shown, boolean editing, float baseOpacity) {
         removeViews();
         List<PadTouchZone> zones = layout.touchZones();
         List<PadCustomButton> buttons = layout.customButtons();
+        configureAimFromZones(zones);
+        PadTouchZoneHandler.StickSink aimStickSink = stickSink(LOOK_STICK_SLOTS[0]);
+        aimForwarder.setSinks(pointerOut, aimStickSink);
         if (zones.isEmpty() && buttons.isEmpty()) return;
 
-        configureAimFromZones(zones);
-        PadTouchZoneHandler.StickSink aimStickSink = null;
         int moveSlotIdx = 0;
         int lookSlotIdx = 0;
-        for (PadTouchZone z : zones) {
-            if (z.kind == PadTouchZone.Kind.LOOK_STICK && aimStickSink == null) {
-                aimStickSink = stickSink(LOOK_STICK_SLOTS[0]);
-            }
-        }
-        aimForwarder.setSinks(pointerOut, aimStickSink);
 
         int zoneInsertAt = firstModernChildIndex();
         for (int i = 0; i < zones.size(); i++) {
@@ -143,7 +168,7 @@ final class PadCustomOverlay {
                 zoneStick = stickSink(slotIndex);
             } else if (z.kind == PadTouchZone.Kind.LOOK_STICK) {
                 int slotIndex = LOOK_STICK_SLOTS[Math.min(lookSlotIdx++, LOOK_STICK_SLOTS.length - 1)];
-                zoneStick = slotIndex == LOOK_STICK_SLOTS[0] && aimStickSink != null
+                zoneStick = slotIndex == LOOK_STICK_SLOTS[0]
                         ? aimStickSink : stickSink(slotIndex);
             }
             PadTouchZoneHandler.PointerOut zonePointerOut = z.kind.isLook() ? new PadTouchZoneHandler.PointerOut() {
@@ -169,6 +194,7 @@ final class PadCustomOverlay {
             PadCustomButton b = buttons.get(i);
             PadCustomButtonView bv = new PadCustomButtonView(context, b, skin, heldInputs,
                     aimForwarder, BUTTON_TOKEN_BASE + i);
+            bv.setPrepareAim(() -> prepareButtonAim(b.bindingKind == PadCustomButton.BindingKind.GAMEPAD_BUTTON));
             bv.setPointerSink(pointerSink);
             bv.setGamepad(gamepad, customSlotBase + i * 2, customSlotBase + i * 2 + 1, gamepadChanged);
             bv.setLayoutSwitchListener(layoutSwitchListener);
@@ -284,11 +310,13 @@ final class PadCustomOverlay {
     private void configureAimFromZones(List<PadTouchZone> zones) {
         for (PadTouchZone z : zones) {
             if (z.kind.isLook()) {
+                hasLookZone = true;
                 aimForwarder.reconfigure(z.accelerationCurve, z.sensitivityPercent, z.invertY,
                         z.kind == PadTouchZone.Kind.LOOK_STICK);
                 return;
             }
         }
+        hasLookZone = false;
         aimForwarder.reconfigure(null, PadTouchZone.DEFAULT_SENSITIVITY, false, false);
     }
 

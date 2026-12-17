@@ -536,12 +536,16 @@ fn frames_that_only_move_later_stay_less_than_a_picture_past_the_margin() {
     // The move applies at once, and a window across it reads as a wide spread: the lock waits
     // for one that shows where the frames went.
     assert_eq!(lock.next_interval_ns(SIXTY), SIXTY + GAME);
-    lock.on_report(&report(-3_000_000, 9_000_000));
+    lock.on_report(&report(-3_000_000, 5_000_000));
     assert_eq!(lock.pending_ns, 0);
     for _ in 0..45 {
         assert_eq!(lock.next_interval_ns(SIXTY), SIXTY);
     }
+    // A window scattered over more than half a refresh stays suppressed even after recent_move expires.
     lock.on_report(&report(-3_000_000, 9_000_000));
+    assert_eq!(lock.pending_ns, 0);
+    // A moderately wide window (between a quarter and half a refresh) moves once recent_move expires.
+    lock.on_report(&report(-3_000_000, 5_000_000));
     assert_eq!(lock.pending_ns, GAME);
     // A 180 fps game moves two pictures at once when the frames have room for both.
     let mut lock = PhaseLock::default();
@@ -554,6 +558,75 @@ fn frames_that_only_move_later_stay_less_than_a_picture_past_the_margin() {
     for lead in [-3_000_000, 0, 3_000_000] {
         lock.on_report(&Report { frames: 30, period_ns: GAME as u32, lead_ns: lead, spread_ns: 0 });
         assert_eq!((lock.pending_ns, lock.trim_ns), (0, 0), "lead {lead}");
+    }
+}
+
+fn picture_window(lock: &mut PhaseLock, period: i64, lead: i64) -> i64 {
+    lock.on_report(&Report { frames: 30, period_ns: period as u32, lead_ns: lead as i32, spread_ns: 550_000 });
+    (0..30).map(|_| lock.next_interval_ns(period) - period).sum()
+}
+
+#[test]
+fn a_picture_move_that_did_not_change_the_lead_is_not_repeated() {
+    // At 60 fps on 120 Hz the report covers a held turn (two refreshes).
+    // Taking the next picture of a 120 fps game can move the turn along
+    // with it. Another move would only stretch a frame to three refreshes
+    // at every report, without gaining any room before the latch.
+    let mut lock = PhaseLock::default();
+    lock.set_step(GAME);
+    assert_eq!(picture_window(&mut lock, SIXTY, 600_000), GAME);
+    for window in 0..20 {
+        lock.set_step(GAME);
+        let lead = if window % 2 == 0 { 580_000 } else { 600_000 };
+        assert_eq!(picture_window(&mut lock, SIXTY, lead), 0, "window {window}");
+    }
+    assert!(lock.drift_ns.unwrap().abs() < 1_000);
+    // A real change in where frames land lets the lock move them again.
+    assert_eq!(picture_window(&mut lock, SIXTY, -3_000_000), GAME);
+}
+
+#[test]
+fn a_new_source_or_refresh_can_move_a_previously_unmoved_picture() {
+    for source_changed in [false, true] {
+        let mut lock = PhaseLock::default();
+        lock.set_step(GAME);
+        assert_eq!(picture_window(&mut lock, SIXTY, 600_000), GAME);
+        assert_eq!(picture_window(&mut lock, SIXTY, 600_000), 0);
+        assert_eq!(picture_window(&mut lock, SIXTY, 600_000), 0);
+        if source_changed {
+            lock.set_step(SIXTY / 3);
+            assert_eq!(picture_window(&mut lock, SIXTY, 600_000), 2 * (SIXTY / 3));
+        } else {
+            assert_eq!(picture_window(&mut lock, 16_683_333, 600_000), GAME);
+        }
+    }
+}
+
+#[test]
+fn an_effective_picture_move_can_arrive_a_report_late_and_keep_following_drift() {
+    for stale in [false, true] {
+        let mut lock = PhaseLock::default();
+        lock.set_step(GAME);
+        let mut lead = 600_000;
+        assert_eq!(picture_window(&mut lock, SIXTY, lead), GAME);
+        if stale {
+            assert_eq!(picture_window(&mut lock, SIXTY, lead), 0);
+        }
+        // On 60 Hz the same move gains a different place before the latch.
+        lead -= GAME;
+        assert_eq!(picture_window(&mut lock, SIXTY, lead), 0);
+        assert_eq!(lock.drift_ns, Some(0));
+        // The game now runs 10 us early per frame, enough to need a further
+        // move in these 20 windows. Account for the actual shift of each one.
+        let mut total = 0;
+        for _ in 0..20 {
+            lead = wrap_half(lead + 30 * 10_000, SIXTY);
+            let shift = picture_window(&mut lock, SIXTY, lead);
+            lead = wrap_half(lead - shift, SIXTY);
+            total += shift;
+        }
+        assert_eq!(total, GAME);
+        assert!((lock.drift_ns.unwrap() - 10_000).abs() < 100);
     }
 }
 
@@ -867,4 +940,364 @@ fn trim_limit_bounds_per_window_phase_shift_across_refresh_rates() {
             period / 6
         );
     }
+}
+
+#[test]
+fn discrete_step_bounds_fractional_mismatches_and_uses_full_source_picture_intervals() {
+    // 1) Fractional broadcast mismatch in both directions (59.94 Hz and 60.06 Hz) at exact
+    // target - 1 ns must never request a full-frame drop (count == pictures).
+    for (pictures, step_ns, period_ns) in [
+        (2i64, 8_333_333i64, 16_683_350i64), // 120->60 on 59.94 Hz
+        (2, 8_333_333, 16_650_000),          // 120->60 on 60.06 Hz
+        (3, 5_555_555, 16_683_350),          // 180->60 on 59.94 Hz
+        (3, 5_555_555, 16_650_000),          // 180->60 on 60.06 Hz
+    ] {
+        let mut lock = PhaseLock::default();
+        lock.set_step_with_max(step_ns, pictures - 1);
+        let lead = PhaseLock::DEFAULT_MARGIN_NS - 1;
+        lock.on_report(&Report {
+            frames: 30,
+            period_ns: period_ns as u32,
+            lead_ns: lead as i32,
+            spread_ns: 0,
+        });
+        assert!(
+            lock.pending_ns > 0 && lock.pending_ns <= (pictures - 1) * step_ns,
+            "pictures={pictures} period={period_ns}: pending={} exceeded max {}",
+            lock.pending_ns,
+            (pictures - 1) * step_ns
+        );
+        assert_eq!(lock.pending_ns % step_ns, 0, "move must be a whole number of source pictures");
+    }
+
+    // 2) Multi-refresh report (120 fps game -> 60 fps stream -> 180 Hz display, and
+    // 180 fps game -> 60 fps stream -> 240 Hz display): pending_ns must be k * step_ns (full
+    // source picture interval), NOT k * (step_ns % period).
+    let mut lock_180 = PhaseLock::default();
+    lock_180.set_step_with_max(8_333_333, 1);
+    lock_180.on_report(&Report {
+        frames: 30,
+        period_ns: 5_555_555,
+        lead_ns: PhaseLock::DEFAULT_MARGIN_NS as i32 - 500_000,
+        spread_ns: 0,
+    });
+    assert_eq!(lock_180.pending_ns, 8_333_333, "120->60->180 Hz must step by a full 8.33 ms picture");
+
+    let mut lock_240 = PhaseLock::default();
+    lock_240.set_step_with_max(5_555_555, 2);
+    lock_240.on_report(&Report {
+        frames: 30,
+        period_ns: 4_166_666,
+        lead_ns: 1_000_000,
+        spread_ns: 0,
+    });
+    assert!(
+        lock_240.pending_ns == 5_555_555 || lock_240.pending_ns == 11_111_110,
+        "180->60->240 Hz must step by 1 or 2 full 5.56 ms pictures, got {}",
+        lock_240.pending_ns
+    );
+
+    // 3) Switching 2x <-> 3x clears any pending step from the previous source cadence.
+    lock_240.set_step_with_max(8_333_333, 1);
+    assert_eq!((lock_240.pending_ns, lock_240.hold_frames), (0, 0));
+    assert_eq!(lock_240.lead_before_move_ns, None);
+}
+
+#[test]
+fn wide_spread_suppresses_proportional_step_and_three_jumps_clear_drift_baseline() {
+    // 1) Wide spread (> period / 2) in continuous mode must not apply proportional pending_ns.
+    let mut lock = PhaseLock::default();
+    lock.on_report(&Report { frames: 30, period_ns: SIXTY as u32, lead_ns: 0, spread_ns: 9_000_000 });
+    assert_eq!(lock.pending_ns, 0);
+
+    // 2) At 240 Hz, three narrow jumped reports followed by normal reports must reset the drift
+    // baseline so accumulated drift over 480 frames cannot alias across period / 2 into negative drift.
+    let period = 4_166_667i64;
+    let target = period / 3;
+    let mut lock = PhaseLock::default();
+    lock.on_report(&Report {
+        frames: 120,
+        period_ns: period as u32,
+        lead_ns: (target + 1_500_000) as i32,
+        spread_ns: 100_000,
+    });
+    for _ in 0..3 {
+        for _ in 0..120 {
+            let _ = lock.next_interval_ns(period);
+        }
+        // Jump across period/2 in error space with narrow spread three times in a row -> skipped_trim >= 3.
+        let jumped_lead = if lock.error_ns >= 0 {
+            target - 1_500_000
+        } else {
+            target + 1_500_000
+        };
+        lock.on_report(&Report {
+            frames: 120,
+            period_ns: period as u32,
+            lead_ns: jumped_lead as i32,
+            spread_ns: 100_000,
+        });
+    }
+    assert_eq!(lock.drift_lead_ns, None, "skipped_trim >= 3 must clear drift baseline");
+    assert_eq!(lock.drift_frames, 0);
+    // Next normal report establishes a fresh baseline without aliasing into negative drift.
+    for _ in 0..120 {
+        let _ = lock.next_interval_ns(period);
+    }
+    lock.on_report(&Report { frames: 120, period_ns: period as u32, lead_ns: 1_500_000, spread_ns: 100_000 });
+    assert_eq!(lock.drift_ns, None, "first post-reset report only establishes baseline");
+    for _ in 0..120 {
+        let _ = lock.next_interval_ns(period);
+    }
+    // +5 us/frame true drift = +600 us over 120 frames.
+    lock.on_report(&Report { frames: 120, period_ns: period as u32, lead_ns: 2_100_000, spread_ns: 100_000 });
+    assert!(
+        lock.drift_ns.is_some_and(|d| d > 0),
+        "positive drift must not alias negative after skipped_trim reset: {:?}",
+        lock.drift_ns
+    );
+}
+
+#[test]
+fn delayed_negative_pull_does_not_inject_false_negative_drift_through_percentile_window() {
+    // Start 3 ms late so the host schedules a real negative pull (`drift_step_ns < -(period/16)`)
+    // across a 30-frame 10th-percentile window where 3 pre-pull frames linger in the pipeline:
+    // verify `pull_lag` actually triggers, defers drift on the transition window, and recovers ~0
+    // true drift once the pre-pull tail flushes.
+    let period = SIXTY;
+    let mut lock = PhaseLock::default();
+    // Window 1: frames start 3 ms late -> drift_lead_ns = Some(-3_000_000), pending_ns = -2.25 ms.
+    lock.on_report(&Report {
+        frames: 30,
+        period_ns: period as u32,
+        lead_ns: -3_000_000,
+        spread_ns: 100_000,
+    });
+    assert!(lock.drift_lead_ns.is_some());
+    assert!(lock.pending_ns < -(period / 16), "must schedule a large negative pull");
+    for _ in 0..30 {
+        let _ = lock.next_interval_ns(period);
+    }
+    assert!(
+        lock.drift_step_ns < -(period / 16),
+        "applied pull must cross the pull_lag threshold: {}",
+        lock.drift_step_ns
+    );
+    // Window 2: 3 old low-slack frames still pin the 10th percentile at -3_000_000 even though the
+    // remaining 27 frames already moved earlier by +2.25 ms. pull_lag defers drift measurement.
+    lock.on_report(&Report {
+        frames: 30,
+        period_ns: period as u32,
+        lead_ns: -3_000_000,
+        spread_ns: 2_250_000,
+    });
+    assert_eq!(
+        lock.drift_ns, None,
+        "pull_lag must defer drift measurement on the pinned transition window"
+    );
+    assert_eq!(lock.drift_frames, 30, "baseline and accumulated span are kept for the clean next window");
+    for _ in 0..30 {
+        let _ = lock.next_interval_ns(period);
+    }
+    // Window 3: pre-pull frames flushed; lead reflects the full applied negative pull with zero true drift.
+    let expected_lead = -3_000_000 - lock.drift_shift_ns;
+    lock.on_report(&Report {
+        frames: 30,
+        period_ns: period as u32,
+        lead_ns: wrap_half(expected_lead, period) as i32,
+        spread_ns: 100_000,
+    });
+    assert!(
+        lock.drift_ns.is_some_and(|d| d.abs() < 1_000),
+        "spanning across pull_lag must recover ~0 true drift instead of false negative drift: {:?}",
+        lock.drift_ns
+    );
+}
+
+#[test]
+fn suppressed_multi_window_gap_at_240hz_rebaselines_without_half_refresh_drift_aliasing() {
+    // Regression: client-side SteadyReports suppression can silence 3 consecutive 120-frame
+    // windows at 240 Hz (480 frames elapsed). With +5,000 ns/frame true drift, +2.4 ms wraps
+    // across period/2 (2.083 ms) to -1.767 ms; PhaseLock must rebaseline instead of estimating
+    // negative drift (-920 ns/frame).
+    let period = 4_166_667i64;
+    let frames = 120u16;
+    let true_drift = 5_000i64;
+    let mut lock = PhaseLock::default();
+    let mut lead = 1_400_000i64;
+    lock.on_report(&Report { frames, period_ns: period as u32, lead_ns: lead as i32, spread_ns: 100_000 });
+    // Simulate 3 suppressed windows + 1 resuming window = 480 frames with no intervening reports.
+    for _ in 0..(4 * i64::from(frames)) {
+        let interval = lock.next_interval_ns(period);
+        lead = wrap_half(lead + true_drift - (interval - period), period);
+    }
+    lock.on_report(&Report { frames, period_ns: period as u32, lead_ns: lead as i32, spread_ns: 100_000 });
+    assert_eq!(
+        lock.drift_ns, None,
+        "480-frame span at 240 Hz permits half-refresh aliasing and must rebaseline"
+    );
+    // Subsequent clean windows recover positive drift in the true direction (the first window
+    // after a wrapped negative error may defer once via pull_lag while pulling back to target,
+    // and the resulting 240-frame multi-window span rebaselines safely before measuring cleanly).
+    for _ in 0..3 {
+        for _ in 0..i64::from(frames) {
+            let interval = lock.next_interval_ns(period);
+            lead = wrap_half(lead + true_drift - (interval - period), period);
+        }
+        lock.on_report(&Report { frames, period_ns: period as u32, lead_ns: lead as i32, spread_ns: 100_000 });
+    }
+    assert!(
+        lock.drift_ns.is_some_and(|d| d > 4_000),
+        "post-rebaseline windows must measure positive drift (~+5000 ns/frame): {:?}",
+        lock.drift_ns
+    );
+
+    // 480 Hz (2,083,333 ns, 240 frames/report) with +2,500 ns/frame true drift (~1200 ppm) and
+    // just ONE suppressed window (480 frames elapsed): displacement exceeds period/2 (1.04 ms)
+    // and must rebaseline instead of aliasing drift/trim negative.
+    let period_480 = 2_083_333i64;
+    let frames_480 = 240u16;
+    let drift_480 = 2_500i64;
+    let mut lock_480 = PhaseLock::default();
+    let mut lead_480 = 694_444i64;
+    lock_480.on_report(&Report { frames: frames_480, period_ns: period_480 as u32, lead_ns: lead_480 as i32, spread_ns: 50_000 });
+    // First normal drifting window learns positive drift & trim.
+    for _ in 0..i64::from(frames_480) {
+        let interval = lock_480.next_interval_ns(period_480);
+        lead_480 = wrap_half(lead_480 + drift_480 - (interval - period_480), period_480);
+    }
+    lock_480.on_report(&Report { frames: frames_480, period_ns: period_480 as u32, lead_ns: lead_480 as i32, spread_ns: 50_000 });
+    let prev_drift = lock_480.drift_ns.expect("first 480 Hz window measures drift");
+    let prev_trim = lock_480.trim_ns;
+    assert!(prev_drift > 0 && prev_trim >= 0);
+    // One suppressed window + one forwarded window = 480 frames elapsed without a report.
+    for _ in 0..(2 * i64::from(frames_480)) {
+        let interval = lock_480.next_interval_ns(period_480);
+        lead_480 = wrap_half(lead_480 + drift_480 - (interval - period_480), period_480);
+    }
+    lock_480.on_report(&Report { frames: frames_480, period_ns: period_480 as u32, lead_ns: lead_480 as i32, spread_ns: 50_000 });
+    assert_eq!(lock_480.drift_ns, Some(prev_drift), "480 Hz skipped window must rebaseline, not alias drift negative");
+    assert_eq!(lock_480.trim_ns, prev_trim, "480 Hz skipped window must not poison trim negative");
+
+    // Multi-refresh streams (60 fps = 8 refreshes/frame, 120 fps = 4 refreshes/frame, 480 fps = 1)
+    // on a 480 Hz physical display with +1,200 ppm drift and ONE lost UDP report (1.0 s = 480
+    // physical refreshes): ambiguity guard counts elapsed physical refreshes, not stream frames.
+    for (fps, frames_per_win) in [(480i64, 240u16), (120, 60), (60, 30)] {
+        let nominal = 1_000_000_000 / fps;
+        let drift_per_frame = nominal * 1_200 / 1_000_000;
+        let mut lock_mr = PhaseLock::default();
+        let mut lead_mr = 694_444i64;
+        lock_mr.on_report(&Report {
+            frames: frames_per_win,
+            period_ns: period_480 as u32,
+            lead_ns: lead_mr as i32,
+            spread_ns: 50_000,
+        });
+        // One lost UDP report -> two windows = 1.0 s = 480 physical refreshes without a report.
+        for _ in 0..(2 * i64::from(frames_per_win)) {
+            let interval = lock_mr.next_interval_ns(nominal) + (nominal / period_480 - 1) * period_480;
+            lead_mr = wrap_half(lead_mr + drift_per_frame - (interval - nominal), period_480);
+        }
+        lock_mr.on_report(&Report {
+            frames: frames_per_win,
+            period_ns: period_480 as u32,
+            lead_ns: lead_mr as i32,
+            spread_ns: 50_000,
+        });
+        assert!(
+            lock_mr.drift_ns.is_none_or(|d| d >= 0),
+            "{fps} fps on 480 Hz lost report must not alias drift negative: {:?}",
+            lock_mr.drift_ns
+        );
+        assert!(
+            lock_mr.trim_ns >= 0,
+            "{fps} fps on 480 Hz lost report must not poison trim negative: {}",
+            lock_mr.trim_ns
+        );
+    }
+
+    // Consecutive 500 ms reports at 480 fps on 480 Hz with +2,250 ppm drift (exceeds 2,083 ppm
+    // 500 ms Nyquist): near-antipode guard rejects the wrapped negative move instead of learning
+    // wrong-sign negative drift or trim.
+    let mut lock_hi = PhaseLock::default();
+    let mut win_hi = SlackWindow::default();
+    let mut lead_hi = 694_444i64;
+    let drift_2250 = period_480 * 2_250 / 1_000_000; // +4,687 ns/frame
+    lock_hi.on_report(&Report {
+        frames: frames_480,
+        period_ns: period_480 as u32,
+        lead_ns: lead_hi as i32,
+        spread_ns: 50_000,
+    });
+    for w in 0..4 {
+        for _ in 0..i64::from(frames_480) {
+            let interval = lock_hi.next_interval_ns(period_480);
+            lead_hi = wrap_half(lead_hi + drift_2250 - (interval - period_480), period_480);
+            win_hi.push(lead_hi, period_480);
+        }
+        let rep = win_hi.report(10).unwrap();
+        lock_hi.on_report(&rep);
+        assert!(
+            lock_hi.drift_ns.is_none_or(|d| d >= 0),
+            "480 Hz +2250 ppm window {w} must not learn negative drift: {:?}",
+            lock_hi.drift_ns
+        );
+        assert!(
+            lock_hi.trim_ns >= 0,
+            "480 Hz +2250 ppm window {w} must not poison trim negative: {}",
+            lock_hi.trim_ns
+        );
+    }
+
+    // Discrete step mode (180 Hz source -> 60 fps stream, step = 5.556 ms) on a 480 Hz display
+    // with +2,250 ppm drift: even when no step occurs, near-antipode protection must also apply
+    // in discrete mode so estimated drift never flips negative.
+    let mut lock_disc = PhaseLock::default();
+    let nominal_60 = SIXTY;
+    let step_180 = nominal_60 / 3;
+    lock_disc.set_step_with_max(step_180, 2);
+    let mut win_disc = SlackWindow::default();
+    let mut lead_disc = 694_444i64;
+    let drift_60_2250 = nominal_60 * 2_250 / 1_000_000;
+    lock_disc.on_report(&Report {
+        frames: 30,
+        period_ns: period_480 as u32,
+        lead_ns: lead_disc as i32,
+        spread_ns: 50_000,
+    });
+    for w in 0..4 {
+        for _ in 0..30 {
+            let interval = lock_disc.next_interval_ns(nominal_60) + (nominal_60 / period_480 - 1) * period_480;
+            lead_disc = wrap_half(lead_disc + drift_60_2250 - (interval - nominal_60), period_480);
+            win_disc.push(lead_disc, period_480);
+        }
+        let rep = win_disc.report(10).unwrap();
+        lock_disc.on_report(&rep);
+        assert!(
+            lock_disc.drift_ns.is_none_or(|d| d >= 0),
+            "discrete 180Hz->60fps on 480 Hz +2250 ppm window {w} must not learn negative drift: {:?}",
+            lock_disc.drift_ns
+        );
+    }
+}
+
+#[test]
+fn slack_window_handles_extreme_i64_max_period_without_overflow() {
+    let mut window = SlackWindow::default();
+    let period = i64::MAX;
+    for i in 0..10i64 {
+        window.push(period - 1_000 + i * 10, period);
+    }
+    assert!(window.report(10).is_some());
+}
+
+#[test]
+fn release_report_sentinel_is_recognized_while_decode_rejects_it() {
+    let encoded = Report::RELEASE.encode();
+    assert!(Report::is_release(&encoded));
+    assert!(Report::RELEASE.is_release_report());
+    assert_eq!(Report::decode(&encoded), None, "older hosts reject RELEASE cleanly");
+    let valid = Report { frames: 30, period_ns: SIXTY as u32, lead_ns: 1_500_000, spread_ns: 100_000 }.encode();
+    assert!(!Report::is_release(&valid));
+    assert!(Report::decode(&valid).is_some());
 }

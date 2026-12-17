@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use rubylight_protocol::audio_ext::{CHANNELS_714, CHANNEL_MASK_714};
 use windows::core::{implement, Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, E_UNEXPECTED, HANDLE, PROPERTYKEY, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, E_UNEXPECTED, HANDLE, PROPERTYKEY, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Media::Audio::{
     eConsole, eRender, EDataFlow, ERole, IAudioClient, IAudioClient3, IAudioRenderClient, IMMDevice,
@@ -31,7 +31,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, GetCurrentThread,
-    SetEvent, SetThreadPriority, WaitForSingleObject, THREAD_PRIORITY_TIME_CRITICAL,
+    SetEvent, SetThreadPriority, WaitForMultipleObjects, WaitForSingleObject,
+    THREAD_PRIORITY_TIME_CRITICAL,
 };
 
 use super::pipeline::lock;
@@ -257,25 +258,27 @@ fn client_for(wanted: &str) -> windows::core::Result<IAudioClient> {
     }
 }
 
+/// The default output's mix format has 12 or more channels on the current COM-initialized thread.
+fn check_714() -> bool {
+    let _com = Com::init();
+    let Ok(client) = default_client() else { return false };
+    // SAFETY: the mix format is read and freed once.
+    let channels = unsafe {
+        let Ok(mix) = client.GetMixFormat() else { return false };
+        let channels = (*mix).nChannels;
+        CoTaskMemFree(Some(mix.cast_const().cast()));
+        channels
+    };
+    usize::from(channels) >= CHANNELS
+}
+
 /// The default output's mix format has 12 or more channels. Run on a thread of its own so the
 /// caller's COM apartment is never touched.
 pub fn plays_714() -> bool {
-    let Ok(thread) = std::thread::Builder::new().name("wasapi-714".into()).spawn(|| {
-        let _com = Com::init();
-        let Ok(client) = default_client() else { return 0 };
-        // SAFETY: the mix format is read and freed once.
-        unsafe {
-            let Ok(mix) = client.GetMixFormat() else { return 0 };
-            let channels = (*mix).nChannels;
-            CoTaskMemFree(Some(mix.cast_const().cast()));
-            channels
-        }
-    }) else {
+    let Ok(thread) = std::thread::Builder::new().name("wasapi-714".into()).spawn(check_714) else {
         return false;
     };
-    thread
-        .join()
-        .is_ok_and(|channels| usize::from(channels) >= CHANNELS)
+    thread.join().unwrap_or(false)
 }
 
 struct Offer {
@@ -293,7 +296,7 @@ pub fn offered() -> bool {
     if !offer.probing && offer.checked.is_none_or(|at| at.elapsed() >= OFFER_FOR) {
         offer.probing = true;
         if let Err(error) = std::thread::Builder::new().name("wasapi-offer".into()).spawn(|| {
-            let plays = plays_714();
+            let plays = check_714();
             let mut offer = lock(&OFFER);
             *offer = Offer { plays, checked: Some(Instant::now()), probing: false };
         }) {
@@ -339,9 +342,34 @@ pub(super) fn fill(queue: &mut Queue, out: &mut [f32]) {
 
 struct Event(HANDLE);
 
+// SAFETY: Win32 event handles created via `CreateEventW` are kernel objects valid across threads.
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+
+impl Event {
+    fn new(manual_reset: bool) -> windows::core::Result<Self> {
+        // SAFETY: creating a plain unnamed event owned by `Event`.
+        unsafe { CreateEventW(None, manual_reset, false, PCWSTR::null()) }.map(Self)
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    fn signal(&self) {
+        // SAFETY: `self.0` is a live Win32 event handle owned by `Event`.
+        let _ = unsafe { SetEvent(self.0) };
+    }
+
+    fn wait(&self, timeout_ms: u32) -> bool {
+        // SAFETY: `self.0` is a live Win32 event handle owned by `Event`.
+        unsafe { WaitForSingleObject(self.0, timeout_ms) == WAIT_OBJECT_0 }
+    }
+}
+
 impl Drop for Event {
     fn drop(&mut self) {
-        // SAFETY: created in Device::open and closed once.
+        // SAFETY: created in Event::new and closed once.
         let _ = unsafe { CloseHandle(self.0) };
     }
 }
@@ -383,8 +411,7 @@ struct Device {
 impl Device {
     fn open(wanted: &str) -> windows::core::Result<Self> {
         // Declared before `client` so any `?` after `SetEventHandle` drops `client` first.
-        // SAFETY: creating a plain unnamed auto-reset event owned by `Event`.
-        let event = Event(unsafe { CreateEventW(None, false, false, PCWSTR::null()) }?);
+        let event = Event::new(false)?;
         let mut client = client_for(wanted)?;
         let format = format();
         let format_ptr = (&raw const format).cast::<WAVEFORMATEX>();
@@ -423,7 +450,7 @@ impl Device {
                                 format_ptr,
                                 None,
                             )
-                            .and_then(|()| client.SetEventHandle(event.0));
+                            .and_then(|()| client.SetEventHandle(event.raw()));
                         if init.is_ok() {
                             low_period = Some(selected);
                         } else {
@@ -447,7 +474,7 @@ impl Device {
                     format_ptr,
                     None,
                 )?;
-                client.SetEventHandle(event.0)?;
+                client.SetEventHandle(event.raw())?;
             }
             let buffer = client.GetBufferSize()?;
             let period = match low_period {
@@ -467,22 +494,27 @@ impl Device {
         stop: &AtomicBool,
         reopen: &AtomicBool,
         wake: &Mutex<WakeHandle>,
+        stop_event: &Event,
     ) -> windows::core::Result<bool> {
         // SAFETY: the client and render client are this device's; the buffer WASAPI hands out
         // holds `frames` frames of the stream's format until it is released.
         unsafe {
-            let _wake_guard = register_wake(wake, self.event.0);
+            let _wake_guard = register_wake(wake, self.event.raw());
             self.client.Start()?;
             let mut switch = false;
             let played = (|| {
-                while !stop.load(Ordering::Relaxed) {
+                let handles = [self.event.raw(), stop_event.raw()];
+                while !stop.load(Ordering::Acquire) {
                     if reopen.swap(false, Ordering::AcqRel) {
                         switch = true;
                         break;
                     }
-                    let waited = WaitForSingleObject(self.event.0, 200);
+                    let waited = WaitForMultipleObjects(&handles, false, 200);
                     if reopen.swap(false, Ordering::AcqRel) {
                         switch = true;
+                        break;
+                    }
+                    if stop.load(Ordering::Acquire) || waited == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
                         break;
                     }
                     if waited == WAIT_TIMEOUT {
@@ -531,6 +563,7 @@ fn register_wake(wake: &Mutex<WakeHandle>, handle: HANDLE) -> WakeGuard<'_> {
 pub struct Output {
     pub queue: Arc<Mutex<Queue>>,
     stop: Arc<AtomicBool>,
+    stop_event: Arc<Event>,
     thread: Option<JoinHandle<()>>,
     /// Frames the active device takes at once, at 48 kHz (updated on device reopen).
     period_frames: Arc<AtomicUsize>,
@@ -549,25 +582,32 @@ impl Output {
     pub fn open_named(device: &str) -> Result<Self, String> {
         let queue = Arc::new(Mutex::new(Queue::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_event = Arc::new(Event::new(true).map_err(|e| e.to_string())?);
         let period_frames = Arc::new(AtomicUsize::new(0));
         let (opened, first) = mpsc::channel();
         let thread = {
-            let (queue, stop, period_frames) = (queue.clone(), stop.clone(), period_frames.clone());
+            let (queue, stop, stop_event, period_frames) = (
+                queue.clone(),
+                stop.clone(),
+                stop_event.clone(),
+                period_frames.clone(),
+            );
             let device = device.trim().to_owned();
             std::thread::Builder::new()
                 .name("nightjar-wasapi".into())
-                .spawn(move || run(&queue, &stop, &period_frames, opened, device))
+                .spawn(move || run(&queue, &stop, &stop_event, &period_frames, opened, device))
                 .map_err(|e| e.to_string())?
         };
         match first.recv_timeout(Duration::from_secs(10)) {
-            Ok(Ok(_period)) => Ok(Self { queue, stop, thread: Some(thread), period_frames }),
+            Ok(Ok(_period)) => Ok(Self { queue, stop, stop_event, thread: Some(thread), period_frames }),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Ask the thread to stop and let it go: joining could wait as long as it is stuck.
-                stop.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Release);
+                stop_event.signal();
                 Err("the WASAPI output thread (nightjar-wasapi) did not open an output within 10 s".into())
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err("the WASAPI output thread ended before opening an output".into()),
@@ -581,7 +621,8 @@ impl Output {
 
 impl Drop for Output {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        self.stop_event.signal();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -593,6 +634,7 @@ impl Drop for Output {
 fn run(
     queue: &Mutex<Queue>,
     stop: &AtomicBool,
+    stop_event: &Event,
     period_frames: &AtomicUsize,
     opened: mpsc::Sender<Result<u32, String>>,
     wanted: String,
@@ -611,7 +653,7 @@ fn run(
     }
     let mut opened = Some(opened);
     let mut failing = false;
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         let mut switch_now = false;
         reopen.store(false, Ordering::Release);
         match Device::open(&wanted) {
@@ -627,7 +669,7 @@ fn run(
                     None => eprintln!("nightjar: audio: 7.1.4 output open again ({} frames a period)", device.period),
                 }
                 failing = false;
-                match device.render(queue, stop, &reopen, &wake) {
+                match device.render(queue, stop, &reopen, &wake, stop_event) {
                     Ok(true) => {
                         eprintln!("nightjar: audio: default 7.1.4 output changed; switching");
                         switch_now = true;
@@ -654,10 +696,9 @@ fn run(
         }
         // Not straight back at a device that just failed.
         for _ in 0..5 {
-            if stop.load(Ordering::Relaxed) || reopen.load(Ordering::Acquire) {
+            if stop.load(Ordering::Acquire) || reopen.load(Ordering::Acquire) || stop_event.wait(100) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
     }
     if let Ok(task) = task {
@@ -810,6 +851,24 @@ mod tests {
         assert!(low_period_enabled_from(Some("")));
         assert!(!low_period_enabled_from(Some("0")));
         assert!(!low_period_enabled_from(Some(" 0 ")));
+    }
+
+    #[test]
+    fn stop_event_wakes_wait_immediately() {
+        let audio = Event::new(false).unwrap();
+        let stop = Arc::new(Event::new(true).unwrap());
+        let waiter_stop = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let handles = [audio.raw(), waiter_stop.raw()];
+            // SAFETY: both event handles stay alive until after WaitForMultipleObjects returns.
+            let rc = unsafe { WaitForMultipleObjects(&handles, false, 5_000) };
+            let _ = tx.send(rc == WAIT_EVENT(WAIT_OBJECT_0.0 + 1));
+        });
+        stop.signal();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(stop.wait(0), "manual-reset stop event remains signaled");
+        handle.join().unwrap();
     }
 
     /// Opens this PC's default output with the 7.1.4 format and plays silence for a moment.

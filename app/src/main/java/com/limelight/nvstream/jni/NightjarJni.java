@@ -13,30 +13,44 @@ public final class NightjarJni {
     private NightjarJni() {}
 
     static final class Loader {
-        private boolean checked;
-        private boolean available;
+        private static final int UNCHECKED = 0;
+        private static final int AVAILABLE = 1;
+        private static final int UNAVAILABLE = 2;
+        private volatile int state;
         private String failure;
 
-        synchronized boolean isAvailable(Runnable loadLibrary) {
-            if (!checked) {
-                try {
-                    loadLibrary.run();
-                    available = true;
-                } catch (LinkageError e) {
-                    failure = "the library did not load (" + e.getMessage() + ")";
-                    available = false;
-                }
-                checked = true;
+        boolean isAvailable(Runnable loadLibrary) {
+            int current = state;
+            if (current != UNCHECKED) {
+                return current == AVAILABLE;
             }
-            return available;
+            return loadOnce(loadLibrary);
         }
 
-        synchronized String failure() {
-            return checked && !available ? failure : null;
+        private synchronized boolean loadOnce(Runnable loadLibrary) {
+            int current = state;
+            if (current == UNCHECKED) {
+                try {
+                    loadLibrary.run();
+                    current = AVAILABLE;
+                } catch (LinkageError e) {
+                    failure = "the library did not load (" + e.getMessage() + ")";
+                    current = UNAVAILABLE;
+                }
+                // Volatile publication after the attempt finishes: either cached result is read
+                // lock-free from now on, including the failure string.
+                state = current;
+            }
+            return current == AVAILABLE;
+        }
+
+        String failure() {
+            return state == UNAVAILABLE ? failure : null;
         }
     }
 
     private static final Loader LOADER = new Loader();
+    private static final Runnable LOAD_LIBRARY = () -> System.loadLibrary("nightjar_core");
     private static volatile Throwable unavailableForTest;
 
     /** Simulates an unavailable {@code nightjar_core} library in JVM tests; always clear in {@code finally}. */
@@ -49,7 +63,7 @@ public final class NightjarJni {
         if (unavailableForTest != null) {
             return false;
         }
-        return LOADER.isAvailable(() -> System.loadLibrary("nightjar_core"));
+        return LOADER.isAvailable(LOAD_LIBRARY);
     }
 
     /** Why {@link #isAvailable()} is false, or null while it is true. */
@@ -82,7 +96,7 @@ public final class NightjarJni {
 
     /** Loads {@code nightjar_core} without consulting {@link #forceUnavailableForTest(Throwable)}. */
     public static void ensureLibraryLoaded() {
-        if (!LOADER.isAvailable(() -> System.loadLibrary("nightjar_core"))) {
+        if (!LOADER.isAvailable(LOAD_LIBRARY)) {
             throw new UnsatisfiedLinkError(LOADER.failure());
         }
     }
@@ -163,6 +177,10 @@ public final class NightjarJni {
             byte eventType, int pointerId, float x, float y, float pressure,
             float contactAreaMajor, float contactAreaMinor, short rotation);
 
+    public static native int sendTouchEvents(
+            byte[] events, int[] ids, float[] xs, float[] ys, float[] pressures,
+            float[] majors, float[] minors, short[] rotations, int count);
+
     public static native int sendPenEvent(
             byte eventType, byte toolType, byte penButtons, float x, float y,
             float pressure, float contactAreaMajor, float contactAreaMinor,
@@ -230,6 +248,10 @@ public final class NightjarJni {
     public static native boolean reportFrameSlack(long slackNs, long periodNs);
 
     public static native void flushPhaseLockReport();
+
+    public static native void resetPhaseLock();
+
+    public static native void releasePhaseLock();
 
     public static native int getPhaseLockLeadUs();
 
@@ -515,9 +537,30 @@ public final class NightjarJni {
         return nativeHdrCalibrationCall(request);
     }
 
+    public static String colorLutCall(String request) {
+        ensureLibraryLoaded();
+        return nativeColorLutCall(request);
+    }
+
+    public static byte[] colorLutCompileCube(byte[] cubeBytes, String[] metaOut) {
+        ensureLibraryLoaded();
+        return nativeColorLutCompileCube(cubeBytes, metaOut);
+    }
+
+    public static byte[] colorLutDecodeNjlut(byte[] njlutBytes, float[] headerOut) {
+        ensureLibraryLoaded();
+        return nativeColorLutDecodeNjlut(njlutBytes, headerOut);
+    }
+
     private static native String nativeCapabilitiesCall(String request);
 
     private static native String nativeUriCall(String request);
 
     private static native String nativeHdrCalibrationCall(String request);
+
+    private static native String nativeColorLutCall(String request);
+
+    private static native byte[] nativeColorLutCompileCube(byte[] cubeBytes, String[] metaOut);
+
+    private static native byte[] nativeColorLutDecodeNjlut(byte[] njlutBytes, float[] headerOut);
 }

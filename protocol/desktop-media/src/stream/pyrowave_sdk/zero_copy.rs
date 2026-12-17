@@ -116,6 +116,8 @@ const COMPUTE_INDEX: &CStr = c"SDL.gpu.device.vulkan.compute_queue_index";
 pub const FEATURES_PROPERTY: &CStr = c"nightjar.pyrowave.vulkan_features";
 /// Wraps a VkImage as an SDL GPU texture (the same patch).
 pub const TEXTURE_IMAGE_PROPERTY: &CStr = c"SDL.gpu.texture.create.vulkan.image";
+/// Selects which plane aspect (`COLOR` or `PLANE_0..2`) a wrapped Vulkan image's view samples (the same patch).
+pub const TEXTURE_IMAGE_ASPECT_PROPERTY: &CStr = c"SDL.gpu.texture.create.vulkan.image_aspect";
 
 /// The subgroup operations the decoder's shaders use (pyrowave.h).
 const SUBGROUP_OPS: vk::SubgroupFeatureFlags = vk::SubgroupFeatureFlags::from_raw(
@@ -309,6 +311,11 @@ pub fn plan_video_for(devices: &[DeviceCaps], wanted: crate::vulkan_video::Exten
     }
     let video = video.and(wanted);
     let (usable, mapping, interop) = (video.usable(), video.mapping(), video.interop());
+    let foreign = if !mapping.is_empty() {
+        video.foreign_queue()
+    } else {
+        crate::vulkan_video::Extensions::default()
+    };
     // Interop alone is enough: NVDEC's pictures are copied into the device by CUDA (`CudaMap`),
     // and with no video or import extensions neither Vulkan video (`device_context` checks
     // `usable`) nor VAAPI's mapping (`map_plan` checks `mapping`) is tried on it.
@@ -319,7 +326,7 @@ pub fn plan_video_for(devices: &[DeviceCaps], wanted: crate::vulkan_video::Exten
             "the Vulkan devices SDL picks from lack the video decoding extensions, the DMA-BUF import ones and the CUDA interop ones".into()
         });
     }
-    Ok(crate::vulkan_video::Extensions(usable.0 | mapping.0 | interop.0))
+    Ok(crate::vulkan_video::Extensions(usable.0 | mapping.0 | interop.0 | foreign.0))
 }
 
 /// The video extensions the GPU renderer's request would ask for (`plan_video` of the devices the

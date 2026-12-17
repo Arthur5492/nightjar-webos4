@@ -386,7 +386,9 @@ pub fn grid_schedule_to_ns(
 /// sends the newest one if it is at most a second old.
 pub struct PhaseLockReports {
     window: SlackWindow,
-    last_report_ms: u64,
+    stable_period_ns: i64,
+    last_frame_ms: Option<u64>,
+    last_report_ms: Option<u64>,
     pending: Option<(phase_lock::Report, u64)>,
     lead_us: i32,
 }
@@ -394,12 +396,19 @@ pub struct PhaseLockReports {
 pub const PHASE_LOCK_REPORT_INTERVAL_MS: u64 = 500;
 const PHASE_LOCK_MIN_FRAMES: usize = 10;
 const PHASE_LOCK_MAX_REPORT_AGE_MS: u64 = 1000;
+const PHASE_LOCK_GAP_RESET_MS: u64 = 250;
+const PHASE_LOCK_MAX_REPORT_WINDOW_MS: u64 = 1500;
+const PHASE_LOCK_PERIOD_JITTER_NS: i64 = 500;
+const PHASE_LOCK_MIN_PERIOD_NS: i64 = 2_000_000;
+const PHASE_LOCK_MAX_PERIOD_NS: i64 = 41_700_000;
 
 impl Default for PhaseLockReports {
     fn default() -> Self {
         Self {
             window: SlackWindow::default(),
-            last_report_ms: 0,
+            stable_period_ns: 0,
+            last_frame_ms: None,
+            last_report_ms: None,
             pending: None,
             lead_us: i32::MIN,
         }
@@ -407,20 +416,50 @@ impl Default for PhaseLockReports {
 }
 
 impl PhaseLockReports {
+    /// Clears accumulated samples and any unsent report (for display/stream rate changes or stalls).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     /// Adds a frame; true when a new report is ready for [`Self::take`].
     pub fn push(&mut self, slack_ns: i64, period_ns: i64, now_ms: u64) -> bool {
-        if self.last_report_ms == 0 {
-            self.last_report_ms = now_ms;
-        }
-        self.window.push(slack_ns, period_ns);
-        if now_ms - self.last_report_ms < PHASE_LOCK_REPORT_INTERVAL_MS {
+        if !(PHASE_LOCK_MIN_PERIOD_NS..=PHASE_LOCK_MAX_PERIOD_NS).contains(&period_ns) {
+            self.reset();
             return false;
         }
-        let elapsed_ns = now_ms
-            .saturating_sub(self.last_report_ms)
-            .min(u32::MAX as u64) as i64
-            * 1_000_000;
-        self.last_report_ms = now_ms;
+        if self.last_frame_ms.is_none_or(|last| {
+            now_ms < last || now_ms.saturating_sub(last) > PHASE_LOCK_GAP_RESET_MS
+        }) {
+            self.reset();
+            self.last_report_ms = Some(now_ms);
+        }
+        let period_ns = if self.stable_period_ns > 0
+            && (period_ns - self.stable_period_ns).abs() <= PHASE_LOCK_PERIOD_JITTER_NS
+        {
+            self.stable_period_ns
+        } else {
+            if self.stable_period_ns != 0 {
+                self.pending = None;
+                self.last_report_ms = Some(now_ms);
+            }
+            self.stable_period_ns = period_ns;
+            period_ns
+        };
+        self.last_frame_ms = Some(now_ms);
+        self.window.push(slack_ns, period_ns);
+        let elapsed_ms = now_ms.saturating_sub(self.last_report_ms.unwrap_or(now_ms));
+        if elapsed_ms < PHASE_LOCK_REPORT_INTERVAL_MS {
+            return false;
+        }
+        if self.window.len() < PHASE_LOCK_MIN_FRAMES {
+            if elapsed_ms >= PHASE_LOCK_MAX_REPORT_WINDOW_MS {
+                self.window.report(PHASE_LOCK_MIN_FRAMES);
+                self.last_report_ms = Some(now_ms);
+            }
+            return false;
+        }
+        let elapsed_ns = elapsed_ms.min(u32::MAX as u64) as i64 * 1_000_000;
+        self.last_report_ms = Some(now_ms);
         match self.window.report_over(PHASE_LOCK_MIN_FRAMES, elapsed_ns) {
             Some(report) => {
                 self.lead_us = report.lead_ns / 1000;
@@ -434,7 +473,8 @@ impl PhaseLockReports {
     /// The pending report if it is fresh; the mailbox is emptied either way.
     pub fn take(&mut self, now_ms: u64) -> Option<phase_lock::Report> {
         let (report, at) = self.pending.take()?;
-        (now_ms >= at && now_ms - at <= PHASE_LOCK_MAX_REPORT_AGE_MS).then_some(report)
+        (now_ms >= at && now_ms.saturating_sub(at) <= PHASE_LOCK_MAX_REPORT_AGE_MS)
+            .then_some(report)
     }
 
     /// The early edge of the last report in microseconds, `i32::MIN` before the first.

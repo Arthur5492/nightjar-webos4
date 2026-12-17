@@ -1,5 +1,9 @@
 package com.limelight.binding.audio;
 
+/**
+ * Adaptive audio buffer sizing, underrun/drift control, late-packet dropping, and AAudio
+ * eligibility rules for Android audio playback.
+ */
 final class AudioBufferPolicy {
     // Mirrors AudioTrack.PERFORMANCE_MODE_*; the constants only exist from Android 8.0.
     static final int PERF_NONE = 0, PERF_LOW_LATENCY = 1, PERF_POWER_SAVING = 2;

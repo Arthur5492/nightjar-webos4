@@ -119,6 +119,7 @@ impl UnixHdrCalibrationSwapchain {
 }
 
 /// Why `rebuild_renderer` did not make the renderer asked for.
+// Linux and macOS (unix): renderer switch failure reasons shared by both platforms.
 #[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Rebuild {
@@ -129,6 +130,7 @@ pub(crate) enum Rebuild {
     Failed(String),
 }
 
+// Linux and macOS (unix): human-readable text for Rebuild errors.
 #[cfg(unix)]
 impl Rebuild {
     pub(crate) fn text(&self) -> &str {
@@ -142,6 +144,7 @@ impl Rebuild {
 impl RendererState {
     /// What a stream that asked for the GPU renderer is told when the switch was refused. Only a
     /// renderer that could not be made is remembered (`gpu_failed`); a busy device is not.
+    // Linux and macOS (unix): records GPU renderer creation failures (tested on Unix).
     #[cfg(unix)]
     pub(crate) fn rebuild_refused(&mut self, error: &Rebuild) -> String {
         if let Rebuild::Failed(why) = error {
@@ -151,7 +154,7 @@ impl RendererState {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) use crate::render_device::RemakeGuard;
 pub(crate) use crate::render_device::renderer_gone;
 
@@ -194,35 +197,60 @@ pub(crate) fn renderer_gpu_device(renderer: *mut SDL_Renderer) -> Option<stream:
     (!device.is_null()).then_some(stream::pipeline::GpuDevice(device))
 }
 
-/// Whether Linux needs the GPU renderer for Vulkan video, which decodes on its Vulkan device: when
-/// VAAPI cannot open a device (NVIDIA's driver without a VAAPI one) and the GPU SDL picks has the
-/// video extensions, or `NIGHTJAR_VULKAN_VIDEO=1` (`choice`); not when no stream can decode with it
-/// (`vulkan_video_possible`) or `NIGHTJAR_VULKAN_VIDEO=0`. A machine with VAAPI keeps its
-/// renderer, unless its VA driver wraps another API (`linux_video::vaapi_plan`). The reason goes
-/// to the log.
+/// Whether Linux should use the GPU renderer (Vulkan) for Vulkan video or Vulkan presentation
+/// when the Renderer setting is Automatic:
+/// - Never when no stream decodes in hardware (`possible == false`) or `NIGHTJAR_VULKAN_VIDEO=0`.
+/// - When `NIGHTJAR_VULKAN_VIDEO=1`, when VA-API is unavailable, or when VA-API wraps another API
+///   (`nvidia-vaapi-driver`), if `zero_copy::video_devices()` succeeds.
+/// - On desktop/compositor sessions (`prefer_gpu == true`, i.e. not direct KMS video planes),
+///   whenever `zero_copy::video_devices()` confirms Vulkan 1.3 video decode is available on the GPU,
+///   promoting Linux `Auto` to Vulkan while leaving older GPUs without Vulkan Video on OpenGL.
+///
+/// Explicit `Renderer::OpenGl` and direct KMS video planes are never overridden.
 #[cfg(target_os = "linux")]
-pub(crate) fn gpu_for_vulkan_video(possible: bool, choice: vulkan_video::Choice) -> bool {
+pub(crate) fn gpu_for_vulkan_video(
+    possible: bool,
+    choice: vulkan_video::Choice,
+    prefer_gpu: bool,
+) -> bool {
     use vulkan_video::Choice;
     if !possible || choice == Choice::Off {
         return false;
     }
-    let why = match (choice, media::vaapi_device(None)) {
-        (Choice::First, _) => format!("{}=1", vulkan_video::ENVIRONMENT),
-        (_, Err(error)) => format!("VAAPI is unavailable ({error})"),
+    let vaapi_reason = match (choice, media::vaapi_device(None)) {
+        (Choice::First, _) => Some(format!("{}=1", vulkan_video::ENVIRONMENT)),
+        (_, Err(error)) => Some(format!("VAAPI is unavailable ({error})")),
         // A wrapper VA driver (nvidia-vaapi-driver) is left out of the order: Vulkan video
         // decodes instead, on the GPU renderer.
-        (_, Ok(identity)) => match linux_video::vaapi_plan(Ok(&identity.vendor), stream::env_flag(linux_video::FORCE_VAAPI_ENVIRONMENT) == Some(true)) {
-            linux_video::VaapiPlan { skip: true, why: Some(why) } => why,
-            _ => return false,
+        (_, Ok(identity)) => match linux_video::vaapi_plan(
+            Ok(&identity.vendor),
+            stream::env_flag(linux_video::FORCE_VAAPI_ENVIRONMENT) == Some(true),
+        ) {
+            linux_video::VaapiPlan { skip: true, why: Some(why) } => Some(why),
+            _ => None,
         },
     };
+    if vaapi_reason.is_none() && !prefer_gpu {
+        return false;
+    }
     match stream::pyrowave_sdk::zero_copy::video_devices() {
         Ok(_) => {
-            vulkan_video::note(&format!("{why}: the GPU renderer is used for Vulkan video decoding"));
+            match vaapi_reason {
+                Some(why) => vulkan_video::note(&format!(
+                    "{why}: the GPU renderer is used for Vulkan video decoding"
+                )),
+                None => vulkan_video::note(
+                    "Vulkan video decoding is available on this GPU: using the Vulkan GPU renderer by default",
+                ),
+            }
             true
         }
         Err(error) => {
-            vulkan_video::note(&format!("{why}, and Vulkan video cannot be used either: {error}"));
+            if let Some(why) = vaapi_reason {
+                vulkan_video::note(&format!(
+                    "{why}, and Vulkan video cannot be used either: {error}"
+                ));
+            }
             false
         }
     }
@@ -401,11 +429,28 @@ impl App {
         // may need the GPU renderer, as at start.
         // A stream on video planes (KMS) shows HDR and 10-bit pictures on the plane, not the renderer.
         let planes = kms_planned(settings, self.renderer);
-        let need = if planes { None } else { settings.gpu_need() }.or_else(|| {
-            (!gpu && !state.vulkan_video && vulkan_video && state.choice == config::Renderer::Auto && gpu_for_vulkan_video(vulkan_video, vulkan_choice))
+        let display_hdr = settings.hdr
+            && handheld::hdr_display(handheld::gamescope(), sdl::display_hdr_for(self.window));
+        let has_lut = !kms::active()
+            && stream::lut::display_needs_gpu_for_lut(
+                &self.launcher.color_lut_store,
+                &self.store.color_luts_dir(),
+                &self.launcher.current_display_id,
+                settings.hdr,
+                display_hdr,
+            );
+        let need = if planes { None } else { settings.gpu_need() }
+            .or_else(|| {
+                (!gpu
+                    && vulkan_video
+                    && state.choice == config::Renderer::Auto
+                    && gpu_for_vulkan_video(vulkan_video, vulkan_choice, !kms::active()))
                 .then_some("Vulkan video")
-        });
-        let display_hdr = settings.hdr && handheld::hdr_display(handheld::gamescope(), sdl::display_hdr_for(self.window));
+            })
+            .or_else(|| {
+                (!gpu && state.choice == config::Renderer::Auto && has_lut)
+                    .then_some("color LUT")
+            });
         // A stream that still stops on the old device: wait for it before a switch this stream
         // needs, and refuse the start when it does not end in time instead of skipping the switch
         // silently. A switch the stream does not need waits for nothing.
@@ -442,7 +487,8 @@ impl App {
         let needs_vulkan_video = || {
             let vulkan_choice = vulkan_video::Choice::from_environment();
             let vulkan_video = vulkan_video_possible(settings.decoder != DecoderPreference::Software, vulkan_choice, vaapi_map_switched_on());
-            gpu_for_vulkan_video(vulkan_video, vulkan_choice)
+            // In KMS direct-to-display mode, keep OpenGL video planes whenever VA-API works.
+            gpu_for_vulkan_video(vulkan_video, vulkan_choice, false)
         };
         let on_planes = stream::kms_scanout::planned(settings, "opengl").is_ok() && !needs_vulkan_video();
         if !handheld::back_to_planes(kms_auto_planes, true, on_planes, busy) {
@@ -543,7 +589,7 @@ impl App {
             let _ = self.teardown_kms_hdr_calibration();
         }
         let swapchain_hdr = sdl::swapchain_takes_hdr(self.renderer);
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let (display_hdr, can_use_hdr_backend, target_gpu_for_hdr, vulkan_video) = (
             sdl::window_display_hdr(self.window),
             true,
@@ -611,17 +657,26 @@ impl App {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     pub(crate) fn switch_for_stream(&mut self, settings: &config::Settings) {
         if self.streaming.is_some() || self.attempts.is_busy() || self.probe.is_some() || !self.ending_probes.is_empty()
             || self.pending_replace.is_some()
         {
             return;
         }
+        let has_lut = settings.upscaling != config::Upscaling::MetalFx
+            && stream::lut::display_needs_gpu_for_lut(
+                &self.launcher.color_lut_store,
+                &self.store.color_luts_dir(),
+                &self.launcher.current_display_id,
+                settings.hdr,
+                settings.hdr,
+            );
         let shaders = settings.codec.is_pyrowave()
             || settings.prefer_yuv444 || settings.upscaling.is_shader() || settings.upscaling == config::Upscaling::Ai
             || (settings.decoder == DecoderPreference::Software && (settings.hdr || settings.sdr_10bit))
-            || (settings.hdr && stream::hlg_requested());
+            || (settings.hdr && stream::hlg_requested())
+            || has_lut;
         let wanted = (sdl::renderer_name(self.renderer) == "gpu") != shaders
             || sdl::swapchain_takes_hdr(self.renderer) != settings.hdr;
         if wanted {
@@ -736,12 +791,26 @@ impl App {
             return;
         }
         self.renderer_choice_retry = None;
-        let Some(gpu) = handheld::renderer_for_choice(choice, sdl::renderer_name(self.renderer) == "gpu") else {
+        let currently_gpu = sdl::renderer_name(self.renderer) == "gpu";
+        let vulkan_choice = vulkan_video::Choice::from_environment();
+        let vulkan_possible = vulkan_video_possible(
+            self.launcher.settings.decoder != DecoderPreference::Software,
+            vulkan_choice,
+            vaapi_map_switched_on(),
+        );
+        let promote_auto_to_gpu = choice == config::Renderer::Auto
+            && !currently_gpu
+            && !kms::active()
+            && gpu_for_vulkan_video(vulkan_possible, vulkan_choice, true);
+        let Some(gpu) = handheld::renderer_for_choice(choice, currently_gpu)
+            .or_else(|| promote_auto_to_gpu.then_some(true))
+        else {
             self.renderer_choice_blocked = None;
             self.renderer_state.choice = choice;
             return;
         };
-        match self.rebuild_renderer(gpu, false, false, self.renderer_state.vulkan_video, "the Renderer setting") {
+        let want_vulkan_video = gpu && (self.renderer_state.vulkan_video || vulkan_possible);
+        match self.rebuild_renderer(gpu, false, false, want_vulkan_video, "the Renderer setting") {
             Ok(()) => {
                 self.renderer_choice_blocked = None;
                 self.renderer_state.choice = choice;
@@ -771,12 +840,14 @@ impl App {
         }
     }
 
-    /// Makes Linux's renderer again on the same window, as the GPU renderer (`gpu`) or OpenGL, with
-    /// nothing streaming or launching on it: what the GUI made on the old one goes first and comes
-    /// back on the new one, and what run() took from the renderer is taken again. `hdr`: for an HDR
-    /// stream (`display_hdr`: a display has HDR on). When the renderer asked for cannot be made, one
-    /// of the old kind is (the GPU renderer once more without Vulkan video's options, never OpenGL in
-    /// its place), and the error says why; with none at all Nightjar ends, loudly.
+    /// Makes the Unix (Linux/macOS) renderer again on the same window, as the GPU renderer (`gpu`)
+    /// or OpenGL/Metal, with nothing streaming or launching on it: what the GUI made on the old
+    /// one goes first and comes back on the new one, and what run() took from the renderer is
+    /// taken again. `hdr`: for an HDR stream (`display_hdr`: a display has HDR on). When the
+    /// renderer asked for cannot be made, one of the old kind is (the GPU renderer once more
+    /// without Vulkan video's options, never OpenGL/Metal in its place), and the error says why;
+    /// with none at all Nightjar ends, loudly.
+    // Linux (gpu/opengl) and macOS (gpu/metal) share dynamic renderer rebuild on the live window.
     #[cfg(unix)]
     fn rebuild_renderer(&mut self, gpu: bool, hdr: bool, display_hdr: bool, vulkan_video: bool, reason: &str) -> Result<(), Rebuild> {
         // A session still stopping on this renderer's GPU device keeps it: the caller says the
@@ -790,17 +861,42 @@ impl App {
             return Err(Rebuild::Busy(tr("A start that has ended is still using the graphics card, so it cannot be switched yet. The change is kept and applied when that start stops; if it does not stop, restart Nightjar.").to_owned()));
         }
         let from = sdl::renderer_name(self.renderer);
-        let wanted = if gpu { "gpu" } else if cfg!(any(target_os = "macos", target_os = "ios")) { "metal" } else { "opengl" };
+        let wanted = if gpu {
+            "gpu"
+        } else if cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )) {
+            "metal"
+        } else {
+            "opengl"
+        };
         // Waits for a settings probe still on the old device, and forgets what it found.
         stream::pyrowave_mode::settings_probe_reset();
         // And for the latency benchmark's decoders, which may decode on the old device.
-        self.latency_bench.finish();
+        if !self.latency_bench.finish_until(Instant::now() + stream::LEAVE_WAIT) {
+            self.launcher.latency_bench = self.latency_bench.state();
+            return Err(Rebuild::Busy(tr("A start that has ended is still using the graphics card, so it cannot be switched yet. The change is kept and applied when that start stops; if it does not stop, restart Nightjar.").to_owned()));
+        }
         self.launcher.latency_bench = self.latency_bench.state();
+        // Reclaim any timed-out native Vulkan decode sessions parked on this renderer's device
+        // before releasing KMS calibration or GUI resources; if quiescence cannot be confirmed,
+        // keep the existing renderer intact and defer the switch.
+        // SAFETY: `self.renderer` is live on the main thread.
+        if !unsafe { crate::sdl::reclaim_renderer_device(self.renderer) } {
+            return Err(Rebuild::Busy(tr("A start that has ended is still using the graphics card, so it cannot be switched yet. The change is kept and applied when that start stops; if it does not stop, restart Nightjar.").to_owned()));
+        }
         let _ = self.teardown_kms_hdr_calibration();
         self.hdr_cal_painter.release();
         self.gui.release_renderer();
         // SAFETY: the renderer run() made, its textures freed, with no stream or launch using it.
-        unsafe { crate::sdl::destroy_renderer(self.renderer) };
+        if !unsafe { crate::sdl::destroy_renderer(self.renderer) } {
+            // The renderer was preserved; restore released GUI state so it keeps drawing.
+            self.gui.renderer_changed();
+            reset_launcher_textures(&mut self.hosts, &mut self.launcher, &self.gui.ctx);
+            return Err(Rebuild::Busy(tr("A start that has ended is still using the graphics card, so it cannot be switched yet. The change is kept and applied when that start stops; if it does not stop, restart Nightjar.").to_owned()));
+        }
         if hdr {
             sdl::set_hdr_asked(true);
         }
@@ -823,7 +919,7 @@ impl App {
             // SDL's own fallback is OpenGL: from the GPU renderer, the GPU renderer once more, plainly.
             if !made.is_null() {
                 // SAFETY: the renderer just made, nothing on it yet.
-                unsafe { crate::sdl::destroy_renderer(made) };
+                let _ = unsafe { crate::sdl::destroy_renderer(made) };
             }
             made = sdl::create_renderer_with(self.window, true, false);
             if !made.is_null() && sdl::renderer_name(made) == "gpu" {
@@ -834,7 +930,7 @@ impl App {
         if made.is_null() {
             #[cfg(target_os = "linux")]
             let previous_vulkan = self.renderer_state.vulkan_video;
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             let previous_vulkan = false;
             made = sdl::create_renderer_with(self.window, from == "gpu", previous_vulkan);
         }
@@ -861,7 +957,7 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             self.renderer_state.made_for_hdr = to == "gpu" && hdr && display_hdr;
-            if failure.is_none() { self.renderer_state.vulkan_video = vulkan_video; }
+            if failure.is_none() { self.renderer_state.vulkan_video = to == "gpu" && vulkan_video; }
         }
         match failure {
             None => {
@@ -876,23 +972,23 @@ impl App {
     }
 
     /// A render device event (`renderer_gone`), from the launcher's loop or a stream's: Windows
-    /// makes the renderer again in the launcher's next frame (`recover_renderer`).
+    /// and Linux recreate the renderer in the launcher's next frame (`recover_renderer`).
     pub(crate) fn note_render_device(&mut self, kind: SDL_EventType) {
         let gone = renderer_gone(kind);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if gone { self.recovery.lost = true; }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = gone;
     }
 
     /// Whether the renderer's device is known to be lost or has a pending SDL render-device event.
-    /// Always false off Windows, where `recover_renderer` does not apply.
+    /// Always false on Apple targets, where `recover_renderer` does not apply.
     pub(crate) fn is_renderer_lost(&self) -> bool {
-        #[cfg(windows)] { self.recovery.is_lost() }
-        #[cfg(not(windows))] { false }
+        #[cfg(any(windows, target_os = "linux"))] { self.recovery.is_lost() }
+        #[cfg(not(any(windows, target_os = "linux")))] { false }
     }
 
-    /// Sets the renderer's V-Sync interval unless the D3D11 device is already lost (SDL3's
+    /// Sets the renderer's V-Sync interval unless the render device is already lost (SDL3's
     /// `D3D11_ReleaseAll` zeroes `swapChain` without clearing `swapChainFlags`, so calling
     /// `SDL_SetRenderVSync` on a lost D3D11 renderer dereferences a null swap chain).
     pub(crate) fn set_render_vsync(&self, interval: i32) {
@@ -902,47 +998,58 @@ impl App {
         }
     }
 
-    /// Records render-device loss from a stream's `exit` and keeps its device reference so
-    /// `recover_renderer` can log `GetDeviceRemovedReason()` and flush deferred releases.
+    /// Registers a launch attempt with `self.attempts` and watches its shared device-loss latch
+    /// through start and asynchronous teardown.
+    pub(crate) fn begin_attempt(&mut self, connecting: Connecting) {
+        #[cfg(any(windows, target_os = "linux"))]
+        self.recovery.watch_loss(connecting.loss_flag());
+        self.attempts.begin(connecting);
+    }
+
+    /// Records render-device loss from a stream's `exit` or latched device-loss flag, keeps
+    /// watching the stream's shared loss flag through asynchronous teardown, and (on Windows)
+    /// keeps its device reference so `recover_renderer` can log `GetDeviceRemovedReason()` and
+    /// flush releases.
     pub(crate) fn note_stream_end_device(&mut self, exit: &Exit, streaming: &mut Streaming) -> bool {
-        #[cfg(windows)]
-        if matches!(exit, Exit::RenderDeviceLost(_)) || streaming.device_removed() {
-            self.recovery.lost = true;
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.recovery.watch_loss(streaming.loss_flag());
+            if matches!(exit, Exit::RenderDeviceLost(_)) || streaming.render_device_lost() {
+                self.recovery.lost = true;
+            }
         }
-        #[cfg(not(windows))]
-        let _ = exit;
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = (exit, streaming);
         let lost = self.is_renderer_lost();
         #[cfg(windows)]
         if lost {
             self.recovery.lost = true;
             self.recovery.remember_device(streaming.take_device());
         }
-        #[cfg(not(windows))]
-        let _ = streaming;
         lost
     }
 
     /// Starts a stream reconnect immediately, or defers it until `recover_renderer` replaces a
-    /// lost Windows render device.
+    /// lost Windows or Linux render device.
     pub(crate) fn start_or_defer_reconnect(&mut self, mut plan: LaunchPlan, teardown: stream::Teardown, renderer_lost: bool) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if renderer_lost {
             self.recovery.defer_reconnect(plan);
             self.push_teardown(teardown);
             return;
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = renderer_lost;
         self.refresh_plan(&mut plan);
         let mut stopping = self.take_stopping();
         stopping.push(teardown);
-        self.attempts.begin(Connecting::start(plan, self.waker.clone(), stopping));
+        self.begin_attempt(Connecting::start(plan, self.waker.clone(), stopping));
     }
 
     /// Whether a mid-stream reconnect is waiting for `recover_renderer` to finish.
     pub(crate) fn has_pending_device_reconnect(&self) -> bool {
-        #[cfg(windows)] { self.recovery.pending_reconnect.is_some() }
-        #[cfg(not(windows))] { false }
+        #[cfg(any(windows, target_os = "linux"))] { self.recovery.pending_reconnect.is_some() }
+        #[cfg(not(any(windows, target_os = "linux")))] { false }
     }
 
     /// Ends the stream with `exit` and updates `--autostream` if active.
@@ -954,17 +1061,165 @@ impl App {
             && !auto.stream_ended(planned, reconnecting) { self.running = false; }
     }
 
-    /// Checks whether a launcher present lost the Windows D3D11 device (via SDL event or
+    /// Checks whether a launcher present lost the render device (via SDL event or, on Windows,
     /// `GetDeviceRemovedReason()` on `DXGI_ERROR_DEVICE_RESET`) and recovers before commands run.
     pub(crate) fn recover_after_launcher_present(&mut self, present_failed: bool) {
         if present_failed {
             eprintln!("nightjar: launcher SDL_RenderPresent failed: {}", sdl::error());
         }
         #[cfg(windows)]
-        if self.recovery.is_lost()
-            || self.recovery.check_launcher_present_failure(present_failed, self.renderer_device())
         {
-            self.recover_renderer();
+            self.recovery.poll_watched_losses();
+            if self.recovery.is_lost()
+                || self.recovery.check_launcher_present_failure(present_failed, self.renderer_device())
+            {
+                self.recover_renderer();
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.recovery.poll_watched_losses();
+            if self.recovery.is_lost() {
+                self.recover_renderer();
+            }
+        }
+    }
+
+    /// Recreates the Linux renderer after SDL reports render-device loss/reset (`renderer_gone` or
+    /// `Exit::RenderDeviceLost`). Guards against infinite loss loops via [`RemakeGuard`], tears
+    /// down pending launches/probes on the dead device, rebuilds the renderer (falling back
+    /// visibly to OpenGL if Vulkan cannot be recreated), and resumes any deferred reconnect.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recover_renderer(&mut self) {
+        self.recovery.lost = false;
+        let from = sdl::renderer_name(self.renderer);
+        eprintln!("nightjar: the Linux {from:?} render device was lost; rebuilding the renderer");
+        if let Some(connecting) = self.attempts.take() {
+            eprintln!("nightjar: the launch connecting on the lost device ends");
+            self.attempts.end(connecting);
+            self.launcher.message(
+                tr("The stream could not start"),
+                tr("The graphics driver was reset, which ended the stream. Connect again."),
+            );
+        }
+        if let Some(probe) = self.probe.take() {
+            let (launch, name) = (probe.launch(), probe.app_name().to_owned());
+            eprintln!("nightjar: the decoder checks on the lost device end");
+            self.ending_probes.push(probe);
+            self.start_failed(
+                launch,
+                Some(name),
+                None,
+                tr("The graphics driver was reset, which ended the stream. Connect again.").to_owned(),
+            );
+        }
+        if let Some((launch, name)) =
+            release_pending_replace(&mut self.pending_replace, &mut self.launcher.dialog, None)
+        {
+            eprintln!("nightjar: the launch waiting to replace the running app ends on the lost device");
+            self.start_failed(
+                launch,
+                Some(name),
+                None,
+                tr("The graphics driver was reset, which ended the stream. Connect again.").to_owned(),
+            );
+        }
+        if !self.recovery.remakes.allow(Instant::now()) {
+            no_renderer(&format!(
+                "the graphics driver lost its device {} times within {} seconds",
+                RemakeGuard::MOST,
+                RemakeGuard::WITHIN.as_secs()
+            ));
+        }
+        // Linux holds no refcounted GPU device handle (`DeviceRef` is a no-op outside Windows):
+        // every connecting attempt, decoder probe, PyroWave settings probe, and stream teardown
+        // that may hold a raw `SDL_GPUDevice*` must exit before `rebuild_renderer` destroys the
+        // old renderer, or we exit loudly without freeing the device under an active worker.
+        let deadline = Instant::now() + stream::LEAVE_WAIT;
+        let mut probes_stopped = true;
+        for probe in std::mem::take(&mut self.ending_probes) {
+            probe.cancel();
+            probes_stopped &= probe.finish_until(deadline);
+        }
+        let pyrowave_stopped = stream::pyrowave_mode::settings_probe_finish_until(deadline);
+        for teardown in self.attempts.drain_teardowns() {
+            self.push_teardown(teardown);
+        }
+        let teardowns_stopped = self.join_teardowns(deadline.saturating_duration_since(Instant::now()));
+        let mut attempts_stopped = false;
+        stream::end_all_before(
+            self.attempts.take_all(),
+            deadline.saturating_duration_since(Instant::now()),
+            || {
+                attempts_stopped = true;
+            },
+        );
+        let bench_stopped = self.latency_bench.finish_until(deadline);
+        self.launcher.latency_bench = self.latency_bench.state();
+        if !probes_stopped
+            || !pyrowave_stopped
+            || !teardowns_stopped
+            || !attempts_stopped
+            || !bench_stopped
+        {
+            no_renderer(
+                "a background launch, decoder probe, latency benchmark, or teardown did not release the lost graphics device in time",
+            );
+        }
+        // Every worker on the old renderer has exited above: clear old-device loss watches before
+        // recreating the renderer so none can re-trigger recovery on the new device.
+        self.recovery.lost = false;
+        self.recovery.clear_watched_losses();
+        let want_gpu = from == "gpu";
+        let want_vk_video = want_gpu && self.renderer_state.vulkan_video;
+        if let Err(error) = self.rebuild_renderer(want_gpu, false, false, want_vk_video, "render device loss") {
+            match error {
+                Rebuild::Busy(why) => {
+                    no_renderer(&format!(
+                        "the lost {from:?} renderer is still busy and cannot be safely recreated ({why})"
+                    ));
+                }
+                Rebuild::Failed(why) => {
+                    if want_gpu {
+                        eprintln!(
+                            "nightjar: Vulkan GPU renderer recovery failed ({why}); falling back to OpenGL"
+                        );
+                        self.renderer_state.gpu_failed = Some(why.clone());
+                        if let Err(gl_err) = self.rebuild_renderer(
+                            false,
+                            false,
+                            false,
+                            false,
+                            "OpenGL fallback after render device loss",
+                        ) {
+                            no_renderer(&format!(
+                                "neither GPU nor OpenGL renderer could be rebuilt after device loss ({why}; {})",
+                                gl_err.text()
+                            ));
+                        }
+                        self.launcher.notify(
+                            tr("Renderer"),
+                            trf("The GPU renderer could not be made: {}.", &[&why]),
+                        );
+                    } else {
+                        no_renderer(&format!(
+                            "the {from:?} renderer could not be rebuilt after device loss ({why})"
+                        ));
+                    }
+                }
+            }
+        }
+        // SAFETY: the renderer just rebuilt; clear stale render-device events from the lost one.
+        unsafe {
+            SDL_FlushEvents(SDL_EVENT_RENDER_TARGETS_RESET.0, SDL_EVENT_RENDER_DEVICE_LOST.0);
+        }
+        if let Some(mut plan) = self.recovery.pending_reconnect.take()
+            && self.running
+        {
+            eprintln!("nightjar: reconnecting {} after Linux renderer recovery", plan.app.name);
+            self.refresh_plan(&mut plan);
+            let stopping = self.take_stopping();
+            self.begin_attempt(Connecting::start(plan, self.waker.clone(), stopping));
         }
     }
 
@@ -980,6 +1235,7 @@ impl App {
     #[cfg(windows)]
     pub(crate) fn recover_renderer(&mut self) {
         self.recovery.lost = false;
+        self.recovery.clear_watched_losses();
         // Direct3D's reason, from a launch's or ended stream's hold on the old device; with none,
         // SDL let it go.
         let why = self.launch_devices().chain(self.recovery.lost_devices.iter()).find_map(|device| device.removed_reason());
@@ -995,6 +1251,20 @@ impl App {
             eprintln!("nightjar: the decoder checks on the lost device end");
             self.ending_probes.push(probe);
             self.start_failed(launch, Some(name), None, tr("The graphics driver was reset, which ended the stream. Connect again.").to_owned());
+        }
+        if let Some((launch, name)) = release_pending_replace(
+            &mut self.pending_replace,
+            &mut self.launcher.dialog,
+            Some(&mut self.recovery.lost_devices),
+        ) {
+            eprintln!("nightjar: the launch waiting to replace the running app ends on the lost device");
+            self.start_failed(
+                launch,
+                Some(name),
+                None,
+                tr("The graphics driver was reset, which ended the stream. Connect again.")
+                    .to_owned(),
+            );
         }
         if !self.recovery.remakes.allow(Instant::now()) {
             no_renderer(&format!(
@@ -1029,7 +1299,7 @@ impl App {
         }
         // SAFETY: the renderer run() made, its gui textures freed. No stream runs in the launcher's
         // frame, and a launch or a decoder still on the old device holds that device itself.
-        unsafe { crate::sdl::destroy_renderer(old) };
+        let _ = unsafe { crate::sdl::destroy_renderer(old) };
         // The old swap chain stays on the window, which then takes no new one, while anything
         // else holds its device (a launch's `LaunchPlan::device`, its decoder, or an ended stream):
         // Direct3D destroys it at the device's next flush. Taking `lost_devices` drops our own
@@ -1069,7 +1339,7 @@ impl App {
             eprintln!("nightjar: reconnecting {} after renderer recovery", plan.app.name);
             self.refresh_plan(&mut plan);
             let stopping = self.take_stopping();
-            self.attempts.begin(Connecting::start(plan, self.waker.clone(), stopping));
+            self.begin_attempt(Connecting::start(plan, self.waker.clone(), stopping));
         }
     }
 
@@ -1279,5 +1549,118 @@ mod hdr_calibration_swapchain_tests {
             None,
             "KMS OpenGL launcher must never rebuild OpenGL -> Vulkan gpu for HDR calibration"
         );
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) fn release_pending_replace(
+    pending_replace: &mut Option<Box<LaunchPlan>>,
+    dialog: &mut Dialog,
+    lost_devices: Option<&mut Vec<media::DeviceRef>>,
+) -> Option<((u64, i32, bool, LaunchKind), String)> {
+    let plan = pending_replace.take()?;
+    if matches!(dialog, Dialog::ConfirmReplace { .. }) {
+        *dialog = Dialog::None;
+    }
+    if let Some(lost) = lost_devices {
+        lost.push(plan.device.clone());
+    }
+    let kind = LaunchKind::of_plan(plan.join, plan.small_stream_input_only, plan.mic_only);
+    Some(((plan.host_id, plan.app.id, plan.resume, kind), plan.app.name))
+}
+
+#[cfg(test)]
+mod device_loss_tests {
+    use super::*;
+
+    #[test]
+    fn release_pending_replace_drops_plan_dismisses_dialog_and_hands_device_to_flush_list() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>PC</hostname><uniqueid>uid</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state></root>"#;
+        let settings = config::Settings::default();
+        let (pacing, vrr) = stream::present::pacing_for(&settings, false, false);
+        let plan = LaunchPlan {
+            host_id: 42,
+            record: Default::default(),
+            host_name: "PC".into(),
+            info: nightjar_core::http::ServerInfo::parse(xml, 47989).expect("valid xml"),
+            native: None,
+            listed: true,
+            app: nightjar_core::http::App {
+                name: "Elden Ring".into(),
+                id: 99,
+                hdr_supported: false,
+                uuid: String::new(),
+                host_index: None,
+                art_version: String::new(),
+                control: nightjar_core::http::AppControl::None,
+                monitor_resume: false,
+            },
+            resume: false,
+            negotiated_packet_size: 0,
+            join: false,
+            small_stream_input_only: false,
+            mic_only: false,
+            settings,
+            identity: Arc::new(ClientIdentity::generate().expect("identity")),
+            display: Display {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60.0,
+                refresh_reported: true,
+            },
+            hardware: Hardware::None,
+            device: Default::default(),
+            dmabuf: false,
+            kms_planes: false,
+            metal_renderer: false,
+            gpu_renderer: false,
+            gpu_decoder: None,
+            packed_modes: 0,
+            color_decodable: (0, String::new()),
+            base_decodable: stream::color_probe::Base::software(),
+            pacing,
+            vrr,
+            gamepad_mask: 0,
+            playstation_mask: 0,
+            prepared_controllers: String::new(),
+            controllers_from: Default::default(),
+            microphone_muted: false,
+            bitrate_limit_kbps: 0,
+            network: Default::default(),
+            pace: None,
+            host_link_mbps: 0,
+            recovery: None,
+            video_shown: false,
+            confirm_replace: false,
+            display_luminance: None,
+            hdr_calibration: None,
+            color_lut_store: Default::default(),
+            lut_assets_dir: std::path::PathBuf::new(),
+            display_id: String::new(),
+            display_name: String::new(),
+            bitrate_before_manual: None,
+            resume_bitrate_kbps: None,
+            resume_quality: None,
+        };
+        let mut pending = Some(Box::new(plan));
+        let mut dialog = Dialog::ConfirmReplace {
+            app: "Elden Ring".into(),
+            running: "Desktop".into(),
+        };
+        let mut lost = Vec::new();
+
+        let out = release_pending_replace(&mut pending, &mut dialog, Some(&mut lost));
+        assert!(pending.is_none(), "pending_replace must be cleared before remake_renderer");
+        assert!(matches!(dialog, Dialog::None), "ConfirmReplace prompt must be dismissed");
+        assert_eq!(lost.len(), 1, "lost device handle must be queued for Flush_released");
+        assert_eq!(out, Some(((42, 99, false, LaunchKind::Stream), "Elden Ring".into())));
+
+        // Unrelated dialog stays intact if another dialog was open.
+        let mut other = Dialog::Message {
+            title: "Other".into(),
+            body: "Keep".into(),
+        };
+        assert!(release_pending_replace(&mut pending, &mut other, Some(&mut lost)).is_none());
+        assert!(matches!(other, Dialog::Message { .. }));
     }
 }

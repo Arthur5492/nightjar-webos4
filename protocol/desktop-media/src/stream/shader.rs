@@ -5,9 +5,11 @@ use sdl3_sys::everything::*;
 pub(super) enum Shader {
     Upscale,
     Wavelet,
+    // Both Linux (Vulkan) and macOS/iOS (Metal) use SDL_GPU for the planar YUV shader pass.
     #[cfg(unix)]
     Planes,
     Packed,
+    Lut3d,
 }
 
 impl Shader {
@@ -16,23 +18,25 @@ impl Shader {
         match self {
             Self::Upscale => include_bytes!("../upscale.hlsl"),
             Self::Wavelet => include_bytes!("../pyrowave.hlsl"),
+            Self::Lut3d => include_bytes!("../lut3d.hlsl"),
             _ => unreachable!("not a texture filter"),
         }
     }
 
     pub fn info(self) -> SDL_GPUShaderCreateInfo {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let (code, entrypoint, format): (&[u8], _, _) = (
             match self {
                 Self::Upscale => include_bytes!("../metal/upscale.metal"),
                 Self::Wavelet => include_bytes!("../metal/pyrowave.metal"),
                 Self::Planes => include_bytes!("../metal/pyrowave-planes.metal"),
                 Self::Packed => include_bytes!("../metal/packed444.metal"),
+                Self::Lut3d => include_bytes!("../metal/lut3d.metal"),
             },
             c"nightjar_fragment",
             SDL_GPU_SHADERFORMAT_MSL,
         );
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         let (code, entrypoint, format): (&[u8], _, _) = match self {
             Self::Upscale => (
                 include_bytes!("../upscale.spv"),
@@ -44,6 +48,7 @@ impl Shader {
                 c"fragment",
                 SDL_GPU_SHADERFORMAT_SPIRV,
             ),
+            // Linux (non-Apple Unix): Vulkan SPIR-V planar YUV fragment shader.
             #[cfg(unix)]
             Self::Planes => (
                 include_bytes!("../pyrowave-planes.spv"),
@@ -52,6 +57,11 @@ impl Shader {
             ),
             Self::Packed => (
                 include_bytes!("../packed444.spv"),
+                c"fragment",
+                SDL_GPU_SHADERFORMAT_SPIRV,
+            ),
+            Self::Lut3d => (
+                include_bytes!("../lut3d.spv"),
                 c"fragment",
                 SDL_GPU_SHADERFORMAT_SPIRV,
             ),
@@ -64,9 +74,10 @@ impl Shader {
             stage: SDL_GPU_SHADERSTAGE_FRAGMENT,
             num_samplers: match self {
                 Self::Packed => 0,
-                // The three planes and Frame Warp's HUD mask.
+                // Both Linux and macOS/iOS (unix): the three planes and Frame Warp's HUD mask.
                 #[cfg(unix)]
                 Self::Planes => 4,
+                Self::Lut3d => 2,
                 _ => 1,
             },
             num_uniform_buffers: 1,
@@ -89,6 +100,7 @@ mod tests {
             ("pyrowave", include_bytes!("../pyrowave.spv"), include_str!("../metal/pyrowave.metal")),
             ("pyrowave-planes", include_bytes!("../pyrowave-planes.spv"), include_str!("../metal/pyrowave-planes.metal")),
             ("packed444", include_bytes!("../packed444.spv"), include_str!("../metal/packed444.metal")),
+            ("lut3d", include_bytes!("../lut3d.spv"), include_str!("../metal/lut3d.metal")),
         ] {
             let digest: String = Sha256::digest(spirv).iter().map(|byte| format!("{byte:02x}")).collect();
             assert_eq!(

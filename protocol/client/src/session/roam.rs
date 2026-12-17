@@ -470,6 +470,9 @@ impl Roamer {
             )?;
             socket.connect(path.target)?;
             let receive = path.receive.as_ref().map(|_| socket.try_clone()).transpose()?;
+            if let Some(reader) = &receive {
+                reader.set_nonblocking(true)?;
+            }
             sockets.push((socket, receive));
         }
         let mut microphone = lock(&self.microphone);

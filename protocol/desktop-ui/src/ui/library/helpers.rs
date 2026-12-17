@@ -55,55 +55,10 @@ pub(super) fn count_chips(
     }
     debug_assert_eq!(entries.len(), entry_meta.len());
     debug_assert_eq!(hidden.len(), hidden_meta.len());
-    let mut has_hidden = false;
-    for chip in chips.iter_mut() {
-        chip.count = 0;
-        if chip.filter == console::LibraryFilter::Hidden {
-            has_hidden = true;
-        }
-    }
-    let hidden_count = if has_hidden {
-        hidden_meta.iter().filter(|meta| meta.title_lower.contains(words)).count()
-    } else {
-        0
-    };
-    for (entry, meta) in entries.iter().zip(entry_meta) {
-        if !meta.title_lower.contains(words) {
-            continue;
-        }
-        let added = entry.added();
-        let installed = entry.installed();
-        let store = entry.store();
-        let mut collections: Option<Vec<String>> = None;
-        for chip in chips.iter_mut() {
-            let hit = match &chip.filter {
-                console::LibraryFilter::All => added,
-                console::LibraryFilter::Installed => added && installed,
-                console::LibraryFilter::NotInstalled => added && !installed,
-                console::LibraryFilter::Store(s) => added && store == Some(s.as_str()),
-                console::LibraryFilter::Games => added && store.is_some(),
-                console::LibraryFilter::Other => added && store.is_none(),
-                console::LibraryFilter::Collection(c) => {
-                    added && collections.get_or_insert_with(|| entry.collections()).iter().any(|col| col == c)
-                }
-                console::LibraryFilter::NoCollection => {
-                    added && collections.get_or_insert_with(|| entry.collections()).is_empty()
-                }
-                console::LibraryFilter::Unadded => !added,
-                console::LibraryFilter::Hidden => false,
-            };
-            if hit {
-                chip.count += 1;
-            }
-        }
-    }
-    if has_hidden {
-        for chip in chips.iter_mut() {
-            if chip.filter == console::LibraryFilter::Hidden {
-                chip.count = hidden_count;
-            }
-        }
-    }
+    let matching = entries.iter().zip(entry_meta)
+        .filter_map(|(entry, meta)| meta.title_lower.contains(words).then_some(entry));
+    let hidden_count = hidden_meta.iter().filter(|meta| meta.title_lower.contains(words)).count();
+    nightjar_policy::console::filters::recount_filters(chips, matching, hidden_count);
 }
 
 /// Above a cover of `width`, what its rise under the focus and its ring take, and a gap.

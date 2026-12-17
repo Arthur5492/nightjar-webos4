@@ -188,7 +188,12 @@ impl Gamepads {
     }
 
     pub fn update_mouse(&mut self, queue: &mut InputQueue) -> bool {
-        let now = std::time::Instant::now();
+        self.update_mouse_at(std::time::Instant::now(), queue)
+    }
+
+    /// Advances controller-emulated mouse ticks at the caller-supplied monotonic timestamp `now`
+    /// so both the poller thread and deterministic unit tests share one clock reading per tick.
+    pub fn update_mouse_at(&mut self, now: std::time::Instant, queue: &mut InputQueue) -> bool {
         let mut active = false;
         for pad in &mut self.pads {
             active |= pad.mouse.active;
@@ -202,6 +207,55 @@ impl Gamepads {
             );
         }
         active
+    }
+
+    /// Remaining time until the next 250 Hz controller-mouse tick, or `None` when inactive.
+    pub fn mouse_next_tick_in(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.pads.iter().filter_map(|pad| pad.mouse.next_tick_in(now)).min()
+    }
+
+    /// Test-only: pushes a synthetic gamepad with active controller mouse emulation and preset
+    /// stick deflection (no SDL handle) for `direct_motion` poller tests.
+    #[cfg(test)]
+    pub(crate) fn push_test_mouse_pad(&mut self, ls: (i16, i16), rs: (i16, i16)) {
+        use super::pad::{Guide, Pad};
+        use crate::gamepad_types::Mapping;
+        use sdl3_sys::everything::{SDL_GAMEPAD_BUTTON_GUIDE, SDL_JoystickID};
+        let mut mouse = crate::controller_mouse::Mouse::default();
+        mouse.active = true;
+        self.pads.push(Pad {
+            audio: None,
+            bt_audio: None,
+            id: SDL_JoystickID(self.pads.len() as u32 + 1),
+            handle: std::ptr::null_mut(),
+            index: self.pads.len() as u8,
+            sent_as: 0,
+            key: "test-pad".into(),
+            name: "Test Pad".into(),
+            mapping: Mapping::default(),
+            raw_buttons: 0,
+            raw_axes: [0; 6],
+            usb_id: (0, 0),
+            steam_virtual: false,
+            c_down: false,
+            mouse,
+            touchpad: crate::controller_mouse::Touchpad::default(),
+            buttons: 0,
+            lt: 0,
+            rt: 0,
+            ls,
+            rs,
+            motion_rates: Default::default(),
+            announced: true,
+            refused: false,
+            has_touchpad_click: false,
+            clickpad_swallowed: 0,
+            back_waiting: false,
+            guide: Guide::Up,
+            guide_bit: 1 << SDL_GAMEPAD_BUTTON_GUIDE.0,
+            touchpad_contacts: Vec::new(),
+            deck_imu: None,
+        });
     }
 
     /// What the user chose for the controller's buttons in the stream menu.

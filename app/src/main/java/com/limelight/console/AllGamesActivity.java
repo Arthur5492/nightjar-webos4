@@ -605,6 +605,9 @@ public class AllGamesActivity extends NightjarActivity implements HostFeed.Liste
 
     @Override
     protected void onDestroy() {
+        if (capsule != null) {
+            capsule.dismiss();
+        }
         if (sortSheet != null) {
             sortSheet.dismiss();
             sortSheet = null;

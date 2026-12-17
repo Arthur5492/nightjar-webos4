@@ -515,15 +515,61 @@ fn online() -> bool {
         .is_ok_and(|level| level == NetworkConnectivityLevel::InternetAccess)
 }
 
+/// Interleaves IPv6 and IPv4 socket addresses (preserving order within each family, starting
+/// with whichever family appeared first) so one unreachable address family does not starve the other.
+#[cfg(any(not(windows), test))]
+fn order_probe_addresses(
+    addresses: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> Vec<std::net::SocketAddr> {
+    let mut v4 = std::collections::VecDeque::new();
+    let mut v6 = std::collections::VecDeque::new();
+    let mut first_v6 = None;
+    for addr in addresses {
+        if first_v6.is_none() {
+            first_v6 = Some(addr.is_ipv6());
+        }
+        if addr.is_ipv6() {
+            v6.push_back(addr);
+        } else {
+            v4.push_back(addr);
+        }
+    }
+    let mut ordered = Vec::with_capacity(v4.len() + v6.len());
+    let mut take_v6 = first_v6.unwrap_or(false);
+    while !v4.is_empty() || !v6.is_empty() {
+        let next = if take_v6 {
+            v6.pop_front().or_else(|| v4.pop_front())
+        } else {
+            v4.pop_front().or_else(|| v6.pop_front())
+        };
+        if let Some(addr) = next {
+            ordered.push(addr);
+        }
+        take_v6 = !take_v6;
+    }
+    ordered
+}
+
+#[cfg(any(not(windows), test))]
+fn any_address_reachable(
+    addresses: impl IntoIterator<Item = std::net::SocketAddr>,
+    timeout: std::time::Duration,
+) -> bool {
+    order_probe_addresses(addresses)
+        .into_iter()
+        .take(6)
+        .any(|addr| std::net::TcpStream::connect_timeout(&addr, timeout).is_ok())
+}
+
 /// Off Windows there is no connectivity API to ask: a short TCP probe of the host the check
 /// itself would ask (GitHub's API, port 443) says whether a request could go out at all.
 #[cfg(not(windows))]
 fn online() -> bool {
-    use std::net::{TcpStream, ToSocketAddrs};
-    let Some(address) = ("api.github.com", 443).to_socket_addrs().ok().and_then(|mut addresses| addresses.next()) else {
+    use std::net::ToSocketAddrs;
+    let Ok(addresses) = ("api.github.com", 443).to_socket_addrs() else {
         return false;
     };
-    TcpStream::connect_timeout(&address, std::time::Duration::from_secs(2)).is_ok()
+    any_address_reachable(addresses, std::time::Duration::from_secs(2))
 }
 
 /// The time now in milliseconds since the Unix epoch (0 when the clock is before it).

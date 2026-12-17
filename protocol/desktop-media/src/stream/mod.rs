@@ -37,28 +37,42 @@ pub mod guests;
 pub mod party_audio;
 pub mod quick_suspend;
 pub mod mobile_runtime;
+pub mod orientation;
 mod touch;
 /// Touchpad passthrough: Raw Input on Windows, evdev on Linux, trackpad touches on macOS.
 mod touchpad;
 #[cfg(all(target_os = "macos", feature = "demo-library"))]
 pub use present::macos_video_check::run as check_metal;
 
+pub mod lut;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+pub(crate) mod macos_activity;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    test,
+    feature = "test-support"
+))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    allow(dead_code)
+)]
+pub mod macos_metal_present;
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    allow(dead_code)
+)]
+pub mod macos_vt;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+mod metalfx;
+pub mod session_lock;
 mod shader;
 mod upscale;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-mod metalfx;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(crate) mod macos_activity;
-pub mod session_lock;
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
-pub mod macos_vt;
-#[cfg(any(target_os = "macos", target_os = "ios", test, feature = "test-support"))]
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
-pub mod macos_metal_present;
 pub fn metalfx_supported() -> bool {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     return metalfx::supported();
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     false
 }
 static AUDIO_DEVICE_CACHE_GEN: std::sync::atomic::AtomicU64 =
@@ -150,13 +164,15 @@ mod wasapi;
 mod wlan;
 pub mod gpu_planes;
 pub mod pyrowave_sdk;
+// Shared SDL_GPU planar presentation used on both Linux (Vulkan) and macOS/iOS (Metal).
 #[cfg(unix)]
 mod planes_gpu;
 // The overlay's meshes on an HDR10 swapchain image; its constants and module are tested everywhere.
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod ui_pq;
-#[cfg(all(test, unix))]
+// Linux-only Vulkan video decode/present tests (`vulkan_video` is stubbed on macOS/iOS).
+#[cfg(all(test, target_os = "linux"))]
 mod vulkan_tests_unix;
 mod negotiate;
 pub use negotiate::hlg_requested;
@@ -219,9 +235,9 @@ mod state;
 mod types;
 
 pub use types::{
-    host_client_for, prune_teardowns, reap_session, sheet_chord, spawn_background, Display, Exit,
-    Facts, HostDiagnostics, LaunchPlan, Overlay, OverlayChange, Sheet, SheetChord, Teardown, Wait,
-    LATENCY_CSV, TOAST_SHOWN,
+    host_client_for, prune_teardowns, reap_session, sheet_chord, spawn_background,
+    spawn_background_checked, Display, Exit, Facts, HostDiagnostics, LaunchPlan, Overlay,
+    OverlayChange, Sheet, SheetChord, Teardown, Wait, LATENCY_CSV, TOAST_SHOWN,
 };
 use state::*;
 use types::*;
@@ -268,19 +284,19 @@ pub struct Streaming {
     pub pacer: Pacer,
     pub texture: VideoTexture,
     upscaler: Option<upscale::Upscaler>,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     metalfx: Option<metalfx::Spatial>,
     /// Why MetalFX does not draw the current picture (`metalfx::blocker`), for the overlay.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     metalfx_blocked: Option<&'static str>,
     /// Apple `CADisplayLink` latch reader for phase lock (#116) on macOS 14+ and iOS 16+.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     macos_display_link: Option<macos_metal_present::native::DisplayLinkLatch>,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     macos_display_link_probed: bool,
     /// `NSProcessInfo` latency-critical activity token inhibiting App Nap and timer coalescing
     /// while streaming (nightjar#274).
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     _macos_activity: Option<macos_activity::LatencyActivity>,
     /// AI enhancement (`config::Upscaling::Ai`) for the current picture shape and output size.
     #[cfg(windows)]
@@ -301,6 +317,9 @@ pub struct Streaming {
     #[cfg(target_os = "linux")]
     phase_first_miss_us: Option<u64>,
     phase: phase::Phase,
+    /// True once at least one phase-lock report was sent in the current fixed-refresh stretch,
+    /// so switching back to active VRR or turning V-Sync off sends [`Report::RELEASE`] once.
+    phase_reported: bool,
     /// Whether racing the display's beam can work here, once the beam race is on and a picture is
     /// shown; on a VRR stream that tears, whether the display refreshes on present (`sync_vrr`).
     race_probe: Option<race_probe::RaceProbe>,
@@ -368,9 +387,10 @@ pub struct Streaming {
     scan_tally: scan_sync::Tally,
     /// Cached D3D11 event query for `scan_sync::finish_drawing`, dropped when the stream ends.
     scan_query: scan_sync::DrawQuery,
-    /// Last render output size seen on Windows: a change drops cached back-buffer RTVs and runs
-    /// one `SDL_RenderClear` so SDL flushes `D3D11_UpdateForWindowSizeChange`.
-    #[cfg(windows)]
+    /// Last render output size seen on Windows and Linux: on Windows a change drops cached
+    /// back-buffer RTVs and runs one `SDL_RenderClear` so SDL flushes `D3D11_UpdateForWindowSizeChange`;
+    /// on Linux OpenGL it keeps a resize frame from skipping the clear.
+    #[cfg(any(windows, target_os = "linux"))]
     last_output_size: (i32, i32),
     /// A `VrrSync::Scan` present has its drawing finished first and waits for the present before
     /// it to start its scan. `NIGHTJAR_VRR_SETTLE=0` leaves it to the beam's reading alone, as
@@ -420,6 +440,10 @@ pub struct Streaming {
     /// The host's latest pipeline frame rates; `None` until it sends them.
     pipeline_rates: Option<PipelineRatesReport>,
     pub exit: Option<Exit>,
+    /// Latched true whenever render-device loss is observed on this stream (SDL event, native
+    /// Vulkan `VK_ERROR_DEVICE_LOST`, or D3D11 removal), even if another exit reason already
+    /// populated `self.exit` so renderer recovery is never masked.
+    render_device_lost: bool,
     /// The Settings section to open once the stream has ended, as the Control Center's Controller settings asks.
     pub settings_after: Option<&'static str>,
     /// The Control Center's Controller settings was chosen once: the second choice leaves the stream.
@@ -450,8 +474,8 @@ pub struct Streaming {
     text_field: text_field::TextField,
     /// RAII guard suspending Windows IME while keyboard input is captured into the stream.
     ime_guard: ime_guard::StreamImeGuard,
-    /// The keyboard layout last reported to the host.
-    keyboard_layout: Option<rubylight_protocol::keyboard_layout::KeyboardLayout>,
+    /// The keyboard layout last reported to the host and single-flight probe state.
+    keyboard_layout: text_field::KeyboardLayoutState,
     clipboard_busy: bool,
     /// Clipboard sync, while the PC offered it.
     clipboard_sync: Option<clipboard_sync::Sync<clipboard_sync::Sdl>>,
@@ -461,6 +485,10 @@ pub struct Streaming {
     last_command: Option<Instant>,
     audio_status: ([u8; 16], Instant),
     controller_mouse_active: bool,
+    /// When the next 250 Hz controller-mouse tick is due, so `wait()` wakes right on cadence.
+    controller_mouse_next_tick: Option<Instant>,
+    /// True while the host OS session is locked: silences playback regardless of focus or settings.
+    session_locked: bool,
     /// A Guide held for the setting's time asks for the stream menu; main opens it with the window.
     guide_menu: bool,
     /// A Guide press waits on the loop's tick, so the loop wakes often.
@@ -513,6 +541,9 @@ pub struct Streaming {
     /// The sizes decoded pictures are cropped to past an encoder's alignment padding.
     stream_sizes: render::StreamSizes,
     display_change: Option<Instant>,
+    /// The window's pixel size on the screen it last stood on: a fold or unfold of a phone that
+    /// folds (iPhone Duo) moves it to the other screen ([`Self::panel_resized`]).
+    panel_size: (u32, u32),
     last_arrival: Option<(u32, u64)>,
     /// Emptied buffer `pump` swaps with the decoder's queue, so taking a frame allocates nothing
     /// and holds the decoder's lock only for the swap.
@@ -581,6 +612,7 @@ pub struct Streaming {
     last_probe: Instant,
     window: Window,
     last_counters: (u64, u64, u64, u64, u64, u64, u64),
+    last_decode_samples: u64,
     last_video_bytes: u64,
     last_wire_bytes: u64,
     last_audio_bytes: u64,
@@ -606,12 +638,85 @@ pub struct Streaming {
     timings: VecDeque<(u32, u64)>,
     /// Frame Warp's shift for each present, while the stream runs it (`Facts::frame_warp`).
     frame_warp: Option<frame_warp::Presenter>,
+    /// Client-side 3D LUT color calibration state, GPU texture, and session A/B toggle.
+    lut: lut::StreamLut,
 }
 
 impl Streaming {
     /// Whether the compact overlay appends device battery percentage and local clock time.
     pub fn compact_overlay_device_info(&self) -> bool {
-        self.settings.compact_overlay_device_info
+        // An Apple TV has no battery and shows the time itself: the row is hidden there too.
+        !cfg!(target_os = "tvos") && self.settings.compact_overlay_device_info
+    }
+
+    /// Returns `Some((lut_label, enabled))` when a LUT-capable presenter has an eligible 3D LUT
+    /// loaded for the active display, driving the Control Center Picture tab A/B toggle.
+    pub fn color_lut_toggle_available(&self) -> Option<(&str, bool)> {
+        self.lut.toggle_available()
+    }
+
+    /// Toggles the session-only 3D LUT A/B bypass without unloading the GPU 3D texture.
+    pub fn set_color_lut_session_enabled(&mut self, enabled: bool) {
+        if self.lut.set_session_enabled(enabled) {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Resolves effective `(output_is_hdr, transfer)` and prepares the active 3D LUT pass BEFORE
+    /// KMS scanout, `video_only`/`pq_target`, and `draw_direct` run.
+    ///
+    /// `allow_packed_mode_change` must be `true` ONLY immediately before a fresh decoded picture
+    /// upload so redraw-only paths and A/B toggles never destroy an already-uploaded packed picture.
+    pub(super) fn prepare_color_lut(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        incoming: Option<&pipeline::Decoded>,
+        enhancer_sdr_to_hdr: bool,
+        allow_packed_mode_change: bool,
+    ) {
+        if !self.lut.has_any_enabled_for_display() {
+            if self.lut.is_active() {
+                // Ensure any stale GPU pass from a prior display is cleared.
+                // SAFETY: `renderer` is the live SDL renderer of the presenting thread.
+                let _ = unsafe {
+                    self.lut.prepare(
+                        renderer,
+                        false,
+                        nightjar_policy::color_lut::StreamTransfer::Sdr,
+                    )
+                };
+            }
+            if allow_packed_mode_change {
+                self.texture
+                    .set_direct_packed(self.settings.upscaling == config::Upscaling::Bilinear);
+            }
+            return;
+        }
+        let renderer_hdr = crate::sdl::hdr_available(renderer);
+        let debounced_hdr = self.hdr_output.map(|o| o.shown);
+        let (tex_hdr, tex_transfer) = if let Some(decoded) = incoming {
+            self.texture.incoming_hdr_and_transfer(decoded)
+        } else {
+            (self.texture.is_hdr(), self.texture.stream_transfer())
+        };
+        let (effective_hdr, effective_transfer) = lut::effective_lut_domain(
+            debounced_hdr,
+            tex_hdr,
+            tex_transfer,
+            enhancer_sdr_to_hdr,
+            renderer_hdr,
+        );
+        // SAFETY: `renderer` is the live SDL renderer of the presenting thread.
+        let outcome = unsafe { self.lut.prepare(renderer, effective_hdr, effective_transfer) };
+        if let Some(toast) = outcome.toast {
+            self.add_toast(toast);
+        }
+        if allow_packed_mode_change {
+            self.texture.set_direct_packed(
+                self.settings.upscaling == config::Upscaling::Bilinear
+                    && !lut::gates_direct_paths(outcome.active),
+            );
+        }
     }
 
     /// Whether the pictures are on a display plane now, so the overlay draws into its own plane.
@@ -623,25 +728,81 @@ impl Streaming {
     }
 
     /// Sends the keyboard layout to a host that takes it, at the start and when it changed.
+    /// On Linux, probing reads files and runs `gsettings`, so it runs off the SDL main thread.
     fn report_keyboard_layout(&mut self) {
         if !self.facts.keyboard_layout {
             return;
         }
-        let Some(layout) = text_field::current_layout() else {
-            if self.keyboard_layout.is_none() {
+        #[cfg(target_os = "linux")]
+        {
+            if !self.keyboard_layout.begin_probe() {
+                return;
+            }
+            let shared = self.shared.clone();
+            if std::thread::Builder::new()
+                .name("keyboard-layout".into())
+                .spawn(move || {
+                    shared.notify(Notice::KeyboardLayout(text_field::current_layout()));
+                })
+                .is_err()
+            {
+                let (_, reprobe) = self.keyboard_layout.finish_probe(None);
+                if self.keyboard_layout.note_unknown_once() {
+                    eprintln!("nightjar: keyboard layout probe failed to spawn");
+                }
+                if reprobe {
+                    self.report_keyboard_layout();
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.apply_keyboard_layout(text_field::current_layout());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn on_keyboard_layout_probe(
+        &mut self,
+        layout: Option<rubylight_protocol::keyboard_layout::KeyboardLayout>,
+    ) {
+        let (candidate, reprobe) = self.keyboard_layout.finish_probe(layout);
+        self.send_keyboard_layout(candidate);
+        if reprobe {
+            self.report_keyboard_layout();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn apply_keyboard_layout(
+        &mut self,
+        layout: Option<rubylight_protocol::keyboard_layout::KeyboardLayout>,
+    ) {
+        let candidate = self.keyboard_layout.candidate(layout);
+        self.send_keyboard_layout(candidate);
+    }
+
+    fn send_keyboard_layout(
+        &mut self,
+        candidate: Option<rubylight_protocol::keyboard_layout::KeyboardLayout>,
+    ) {
+        if !self.facts.keyboard_layout {
+            return;
+        }
+        let Some(layout) = candidate else {
+            if self.keyboard_layout.note_unknown_once() {
                 eprintln!("nightjar: keyboard layout unknown, not reported");
             }
             return;
         };
-        if self.keyboard_layout.as_ref() == Some(&layout) {
-            return;
-        }
         match self.session.send(ClientMessage::KeyboardLayout(layout.clone())) {
             Ok(()) => {
                 eprintln!("nightjar: keyboard layout {:?} {}", layout.source, layout.tag);
-                self.keyboard_layout = Some(layout);
+                self.keyboard_layout.mark_sent(layout);
             }
-            Err(error) => eprintln!("nightjar: could not report the keyboard layout {}: {error}", layout.tag),
+            Err(error) => {
+                eprintln!("nightjar: could not report the keyboard layout {}: {error}", layout.tag);
+            }
         }
     }
 
@@ -652,7 +813,7 @@ impl Streaming {
         }
         if !self.facts.clipboard_sync {
             eprintln!("nightjar: clipboard sync: the PC did not offer it");
-            if self.plan.info.capabilities.family() == nightjar_core::http::Family::Rubylight {
+            if self.plan.info.capabilities.supports_clipboard_sync_query() {
                 self.show_toast(tr("Clipboard sync is off: the PC did not offer it. It must allow this device to read and write its clipboard."));
             }
             return;
@@ -660,7 +821,7 @@ impl Streaming {
         let images = self.facts.image_clipboard;
         let files_upload = self.plan.info.capabilities.has(nightjar_core::http::Feature::FileUpload);
         let files_download = self.plan.info.capabilities.has(nightjar_core::http::Feature::FileDownload);
-        let (sync, hello) = clipboard_sync::Sync::start_with_caps(
+        let (sync, hello, startup_actions) = clipboard_sync::Sync::start_with_caps(
             clipboard_sync::Sdl,
             images,
             files_upload,
@@ -670,6 +831,9 @@ impl Streaming {
             Ok(()) => {
                 eprintln!("nightjar: clipboard sync on (images={images}, files_up={files_upload}, files_down={files_download})");
                 self.clipboard_sync = Some(sync);
+                for action in startup_actions {
+                    self.enqueue_clipboard_sync_action(action);
+                }
             }
             Err(error) => {
                 eprintln!("nightjar: clipboard sync: could not start: {error}");
@@ -703,89 +867,14 @@ impl Streaming {
 
     fn enqueue_clipboard_sync_action(&mut self, action: clipboard_sync::AsyncAction) {
         if self.clipboard_async_tx.is_none() {
-            let Some(client) = lock(&self.shared.host_client).clone() else {
-                if let Some(sync) = self.clipboard_sync.as_mut() {
-                    sync.clear_in_flight_upload();
-                }
-                return;
-            };
             let (tx, rx) = std::sync::mpsc::channel::<clipboard_sync::AsyncAction>();
             let shared = self.shared.clone();
             if std::thread::Builder::new()
                 .name("clipboard sync io".into())
                 .spawn(move || {
                     for action in rx {
-                        let done = match action {
-                            clipboard_sync::AsyncAction::UploadBlob {
-                                mime,
-                                data,
-                                companion_text,
-                                content_hash,
-                            } => match client.upload_clipboard_blob(mime, &data) {
-                                Ok(blob_ref) => clipboard_sync::AsyncDone::BlobUploaded {
-                                    blob_ref,
-                                    companion_text,
-                                    content_hash,
-                                },
-                                Err(e) => clipboard_sync::AsyncDone::Failed(format!("upload blob: {e}")),
-                            },
-                            clipboard_sync::AsyncAction::DownloadBlob {
-                                blob_ref,
-                                companion_text,
-                            } => match client.download_clipboard_blob(&blob_ref.id) {
-                                Ok((mime, data)) => {
-                                    if mime == rubylight_protocol::clipboard_sync::MIME_PNG {
-                                        match crate::clipboard::prepare_png_with_hash(&data) {
-                                            Ok((prepared, hash)) => {
-                                                clipboard_sync::AsyncDone::BlobDownloaded {
-                                                    mime,
-                                                    data,
-                                                    prepared: Some((prepared, hash)),
-                                                    companion_text,
-                                                }
-                                            }
-                                            Err(e) => clipboard_sync::AsyncDone::Failed(format!(
-                                                "decode downloaded image: {e}"
-                                            )),
-                                        }
-                                    } else {
-                                        clipboard_sync::AsyncDone::BlobDownloaded {
-                                            mime,
-                                            data,
-                                            prepared: None,
-                                            companion_text,
-                                        }
-                                    }
-                                }
-                                Err(e) => clipboard_sync::AsyncDone::Failed(format!("download blob: {e}")),
-                            },
-                            clipboard_sync::AsyncAction::DownloadFiles { offer } => {
-                                match clipboard_sync::download_offer_to_staging(&client, &offer) {
-                                    Ok((staging, paths)) => clipboard_sync::AsyncDone::FilesDownloaded {
-                                        staging,
-                                        paths,
-                                        offer_hash: rubylight_protocol::clipboard_sync::content_hash_file_offer(&offer),
-                                    },
-                                    Err(e) => clipboard_sync::AsyncDone::Failed(format!("download files: {e}")),
-                                }
-                            }
-                            clipboard_sync::AsyncAction::ServeFileChunk { req, path } => {
-                                match clipboard_sync::read_file_chunk(&path, req.offset, req.length) {
-                                    Ok(bytes) => match client.upload_file_transfer_chunk(&req.ticket, &bytes) {
-                                        Ok(()) => clipboard_sync::AsyncDone::ChunkServed,
-                                        Err(e) => clipboard_sync::AsyncDone::Failed(format!("serve chunk: {e}")),
-                                    },
-                                    Err(e) => {
-                                        let _ = client.reject_file_transfer_chunk(&req.ticket, &e);
-                                        clipboard_sync::AsyncDone::Failed(format!("read chunk: {e}"))
-                                    }
-                                }
-                            }
-                            clipboard_sync::AsyncAction::RejectFileChunk { ticket, reason } => {
-                                let _ = client.reject_file_transfer_chunk(&ticket, &reason);
-                                clipboard_sync::AsyncDone::ChunkServed
-                            }
-                        };
+                        let client = lock(&shared.host_client).clone();
+                        let done = clipboard_sync::run_async_action(client.as_deref(), action);
                         shared.notify(Notice::ClipboardSyncAsync(done));
                     }
                 })
@@ -856,6 +945,28 @@ impl Streaming {
         self.show_toast(joined);
     }
 
+    /// The window took `size` (its pixels): true when it now stands on another screen, a phone
+    /// that folds (iPhone Duo) opened or closed, and the stream should follow it as it follows a
+    /// display change ([`Self::display_changed`]). The last picture's place is forgotten, so a
+    /// touch before the next picture maps onto the new window instead of the old one.
+    pub fn panel_resized(&mut self, size: (u32, u32)) -> bool {
+        let before = std::mem::replace(&mut self.panel_size, size);
+        let moved = nightjar_policy::panel_follow::is_new_panel(before, size, false);
+        if moved {
+            eprintln!("nightjar: screen changed {}x{} -> {}x{}", before.0, before.1, size.0, size.1);
+            self.mobile.last_video_rect = None;
+            // The picture on screen takes its new place now, also while the PC sends no other.
+            self.needs_redraw = true;
+        }
+        moved
+    }
+
+    /// The whole window's pixel size, when the stream started at a part of it: what the next
+    /// [`Self::panel_resized`] compares with.
+    pub fn set_panel_size(&mut self, size: (u32, u32)) {
+        self.panel_size = size;
+    }
+
     pub fn display_changed(&mut self, renderer: *mut SDL_Renderer) {
         // The swapchain's HDR answer may have changed with the display: ask SDL again.
         crate::sdl::forget_swapchain_answers();
@@ -869,8 +980,49 @@ impl Streaming {
             self.phase_missing_logged = false;
             self.phase_first_miss_us = None;
             self.gamescope_fifo.restart();
+            // Re-evaluate live VRR eligibility when the stream moves between fixed-refresh and
+            // VRR-capable displays so launching on a fixed panel with VRR enabled in settings can
+            // still upgrade to VRR once moved fullscreen onto a VRR display.
+            // SAFETY: `renderer` is live on the presenting thread.
+            let win = unsafe { SDL_GetRenderWindow(renderer) };
+            let display_id = if !win.is_null() {
+                // SAFETY: live window.
+                unsafe { SDL_GetDisplayForWindow(win) }.0
+            } else {
+                0
+            };
+            let capable = if self.settings.vrr && display_id != 0 {
+                drm_vrr::display_vrr_capable(display_id, crate::handheld::gamescope())
+            } else {
+                None
+            };
+            let was_vrr = self.plan.vrr && self.vrr.display_vrr();
+            let eligible = self.vrr.update_for_display_vrr(
+                &self.settings,
+                capable != Some(false),
+                self.plan.packed_modes != 0,
+                &mut self.pacer.mode,
+                env_flag("NIGHTJAR_VRR_CHECK") != Some(false),
+            );
+            if eligible != self.plan.vrr {
+                self.vrr.sync = if eligible {
+                    present::VrrSync::choose(std::env::var("NIGHTJAR_VRR_SYNC").ok().as_deref(), self.settings.vrr_tear_free, false)
+                } else {
+                    present::VrrSync::Off
+                };
+                self.plan.vrr = eligible;
+            }
+            // A recheck runs only after the next present. Drop the old probe now so the
+            // first frame cannot restore pacing from the previous monitor's verdict.
+            self.race_probe = None;
+            self.glass.reset_timing(session::now_us());
+            // A fixed panel with V-Sync off and an adaptive one can both use interval 0.
+            // SDL must still reselect IMMEDIATE or MAILBOX for the new display.
+            if was_vrr != self.vrr.display_vrr() {
+                self.sync_vrr(renderer, true);
+            }
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             self.macos_display_link = None;
             self.macos_display_link_probed = false;
@@ -880,6 +1032,9 @@ impl Streaming {
             self.waitable_swapchain = None;
             self.waitable_probed = false;
             self.texture.release_back_buffers();
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        {
             self.last_output_size = (0, 0);
         }
         // The landing is the display's: the wait's budget measures it afresh on another one.
@@ -887,6 +1042,30 @@ impl Streaming {
         // Fractional V-Sync's turns count on the old display's refreshes: they start over.
         (self.held_anchor, self.held_clock, self.held_stats) = Default::default();
         self.display_change = Some(Instant::now());
+        // Re-resolve active 3D LUT when the stream window moves to another monitor; if the new
+        // display cannot be identified, clear eligibility so it never inherits another monitor's LUT.
+        // SAFETY: `renderer` is live on the presenting thread.
+        let win = unsafe { SDL_GetRenderWindow(renderer) };
+        let resolved_display = if !win.is_null() {
+            // SAFETY: SDL display name is copied immediately before any other SDL call.
+            let name = unsafe {
+                let raw = SDL_GetDisplayName(SDL_GetDisplayForWindow(win));
+                if raw.is_null() {
+                    None
+                } else {
+                    Some(std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned())
+                }
+            };
+            name.and_then(|name| nightjar_policy::display_profile::DisplayMatcher::new(&name, &name))
+        } else {
+            None
+        };
+        if let Some(matcher) = resolved_display {
+            self.lut.set_display(matcher.id, matcher.name);
+        } else {
+            self.lut.set_display(String::new(), String::new());
+        }
+        self.needs_redraw = true;
         if self.facts.display_caps && self.facts.role != AppRole::InputOnly {
             let os_caps = crate::sdl::display_caps(renderer);
             let caps = if self.settings.hdr && os_caps.hdr {
@@ -943,7 +1122,7 @@ impl Streaming {
             }
             resolved.map(|(timing, _)| timing)
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             let _ = log_phase;
             if !self.macos_display_link_probed {
@@ -954,7 +1133,7 @@ impl Streaming {
                     if window.is_null() {
                         std::ptr::null_mut()
                     } else {
-                        #[cfg(target_os = "ios")]
+                        #[cfg(any(target_os = "ios", target_os = "tvos"))]
                         let prop = SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER;
                         #[cfg(target_os = "macos")]
                         let prop = SDL_PROP_WINDOW_COCOA_WINDOW_POINTER;
@@ -969,16 +1148,26 @@ impl Streaming {
                 self.macos_display_link =
                     unsafe { macos_metal_present::native::DisplayLinkLatch::new(native_window) };
             }
+            let _ = now_us;
+            let sample_now_us = session::now_us();
             if let Some((latch, now_media)) =
                 self.macos_display_link.as_ref().and_then(|link| link.latest())
-                && let Some(timing) =
-                    macos_metal_present::PromotionPacer::phase_timing(latch, now_media, now_us)
+                && let Some(timing) = macos_metal_present::PromotionPacer::phase_timing(
+                    latch,
+                    now_media,
+                    sample_now_us,
+                )
             {
                 return Some(timing);
             }
             phase::timing(renderer, refresh_hz, report_held, &mut self.held_anchor)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )))]
         {
             let _ = (now_us, log_phase);
             phase::timing(renderer, refresh_hz, report_held, &mut self.held_anchor)
@@ -1001,7 +1190,7 @@ impl Streaming {
                     || info.server_commands.get(index) != Some(&name) {
                     return Err("The command changed or permission was denied. Reconnect to refresh the PC commands.".into());
                 }
-                Ok(if info.capabilities.family() == nightjar_core::http::Family::Rubylight {
+                Ok(if info.capabilities.one_byte_server_commands() {
                     vec![index as u8]
                 } else { vec![index as u8, 0, 0, 0] })
             });

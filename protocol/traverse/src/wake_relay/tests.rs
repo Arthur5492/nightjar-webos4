@@ -618,3 +618,101 @@ fn a_relay_with_only_a_v6_pc_address_wakes_by_unicast_and_scoped_multicast() {
     assert_eq!(status(&decision), Some(Status::TargetNotOnLan));
     assert_eq!(bursts(&decision), 0);
 }
+
+#[test]
+fn unicast_on_shared_lan_wakes_with_limited_broadcast_even_without_matching_subnet_broadcast() {
+    let mut enrolled = enrollment();
+    enrolled.broadcasts.clear();
+    let split_mask = [Interface {
+        ip: Ipv4Addr::new(192, 168, 1, 10),
+        prefix: 25,
+    }];
+    let mut relay = Relay::new();
+    let (_, bytes) = request(3, NOW);
+    let decision = relay.handle(&enrolled, &device(), from(), &bytes, NOW, &split_mask);
+    let Decision::Wake { reply, burst } = &decision else {
+        panic!("{decision:?}");
+    };
+    assert_eq!(reply.status, Status::PacketSent);
+    assert_eq!(burst.packets.len(), BURST_REPEATS * 2);
+    assert!(
+        burst
+            .packets
+            .iter()
+            .any(|(d, _)| *d == SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 30), WOL_PORT))
+    );
+    assert!(
+        burst
+            .packets
+            .iter()
+            .any(|(d, _)| *d == SocketAddrV4::new(Ipv4Addr::BROADCAST, WOL_PORT))
+    );
+
+    // A public interface must never match a private PC address even with a wide mask.
+    let public_iface = [Interface {
+        ip: Ipv4Addr::new(203, 0, 113, 20),
+        prefix: 1,
+    }];
+    let (_, bytes) = request(3, NOW + BURST_GAP_SECONDS);
+    let decision = relay.handle(
+        &enrolled,
+        &device(),
+        from(),
+        &bytes,
+        NOW + BURST_GAP_SECONDS,
+        &public_iface,
+    );
+    assert_eq!(status(&decision), Some(Status::TargetNotOnLan));
+    assert_eq!(bursts(&decision), 0);
+}
+
+#[test]
+fn probe_targets_and_destinations_scope_link_local_v6_per_matching_interface() {
+    let link_local: Ipv6Addr = "fe80::30".parse().unwrap();
+    let interfaces_v6 = [
+        Ipv6Interface {
+            ip: "fd00:1:2::20".parse().unwrap(),
+            prefix: 64,
+            scope_id: 12,
+        },
+        Ipv6Interface {
+            ip: "fe80::20".parse().unwrap(),
+            prefix: 64,
+            scope_id: 0,
+        },
+        Ipv6Interface {
+            ip: "fe80::21".parse().unwrap(),
+            prefix: 64,
+            scope_id: 7,
+        },
+        Ipv6Interface {
+            ip: "fe80::22".parse().unwrap(),
+            prefix: 64,
+            scope_id: 9,
+        },
+    ];
+
+    assert_eq!(
+        probe_targets(IpAddr::V6(link_local), 47989, &interfaces_v6),
+        vec![
+            SocketAddr::V6(SocketAddrV6::new(link_local, 47989, 0, 7)),
+            SocketAddr::V6(SocketAddrV6::new(link_local, 47989, 0, 9)),
+        ]
+    );
+    assert!(probe_targets(IpAddr::V6(link_local), 47989, &[]).is_empty());
+
+    let ula: Ipv6Addr = "fd00:1:2::30".parse().unwrap();
+    assert_eq!(
+        probe_targets(IpAddr::V6(ula), 47989, &interfaces_v6),
+        vec![SocketAddr::V6(SocketAddrV6::new(ula, 47989, 0, 12))]
+    );
+    assert_eq!(
+        probe_targets(IpAddr::V6(ula), 47989, &[]),
+        vec![SocketAddr::V6(SocketAddrV6::new(ula, 47989, 0, 0))]
+    );
+
+    let dests = lan_destinations_v6(Some(link_local), &interfaces_v6);
+    assert!(dests.contains(&SocketAddrV6::new(link_local, WOL_PORT, 0, 7)));
+    assert!(dests.contains(&SocketAddrV6::new(link_local, WOL_PORT, 0, 9)));
+    assert!(!dests.contains(&SocketAddrV6::new(link_local, WOL_PORT, 0, 0)));
+}

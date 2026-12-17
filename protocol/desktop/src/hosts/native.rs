@@ -66,7 +66,11 @@ impl Hosts {
                         return Some((Vec::new(), Vec::new()));
                     }
                     match client.wake() {
-                        Ok(wake) => Some(crate::wol::targets(&wake)),
+                        // Keep the last working adapters if the PC is still
+                        // bringing up its network after resume.
+                        Ok(wake) => {
+                            Some(crate::wol::targets(&wake)).filter(|(macs, _)| !macs.is_empty())
+                        }
                         Err(e) => {
                             eprintln!("nightjar: wake targets not read: {}", describe(&e));
                             None

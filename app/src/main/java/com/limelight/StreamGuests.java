@@ -1,5 +1,6 @@
 package com.limelight;
 
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -349,20 +350,32 @@ final class StreamGuests {
         game.menuActions.showStreamDialog(new NavigationDialogBuilder(game)
                 .setTitle(R.string.invite_title)
                 .setMessage(R.string.invite_made)
-                .setPositiveButton(R.string.invite_share, (dialog, which) -> game.startActivity(Intent.createChooser(
-                        new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, message),
-                        game.getString(R.string.invite_title))))
-                .setNeutralButton(R.string.invite_copy, (dialog, which) -> {
-                    ClipboardManager clipboard = (ClipboardManager) game.getSystemService(Context.CLIPBOARD_SERVICE);
-                    if (clipboard == null) return;
-                    clipboard.setPrimaryClip(ClipData.newPlainText(game.getString(R.string.invite_title), message));
-                    // Copying has no visible result beyond the dialog closing: the status line says it.
-                    if (game.messages.status("invite", game.getString(R.string.invite_copied))) {
-                        game.overlays.updatePerformanceOverlay();
+                .setPositiveButton(R.string.invite_share, (dialog, which) -> {
+                    Intent chooser = Intent.createChooser(
+                            new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, message),
+                            game.getString(R.string.invite_title));
+                    try {
+                        game.startActivity(chooser);
+                    } catch (ActivityNotFoundException | SecurityException e) {
+                        if (copyInvite(message)) {
+                            Toast.makeText(game, R.string.invite_copied, Toast.LENGTH_LONG).show();
+                        }
                     }
                 })
+                .setNeutralButton(R.string.invite_copy, (dialog, which) -> copyInvite(message))
                 .setNegativeButton(android.R.string.cancel, null)
                 .create());
+    }
+
+    private boolean copyInvite(String message) {
+        ClipboardManager clipboard = (ClipboardManager) game.getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard == null) return false;
+        clipboard.setPrimaryClip(ClipData.newPlainText(game.getString(R.string.invite_title), message));
+        // Copying has no visible result beyond the dialog closing: the status line says it.
+        if (game.messages.status("invite", game.getString(R.string.invite_copied))) {
+            game.overlays.updatePerformanceOverlay();
+        }
+        return true;
     }
 
     /** Whether {@code action} answers a join request. */

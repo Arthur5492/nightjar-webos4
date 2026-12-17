@@ -171,9 +171,7 @@ pub(super) fn draw_controller_section(
     });
     // Reset (or a file) can give the exit shortcut the Control Center's combo; that one goes back to its
     // default, Start+Select, which no exit shortcut is.
-    if s.gamepad_menu_combo.quit() == Some(s.gamepad_quit_combo) {
-        s.gamepad_menu_combo = crate::config::GamepadMenuCombo::default();
-    }
+    resolve_combo_conflict(s, rows);
     setting_row(ui, s, rows, &["controller_mouse"], "Controller mouse mode", "Hold Start to toggle between gamepad and mouse mode. Turn off if triggered accidentally; the Control Center Mouse tile still works.", |ui, s| toggle(ui, &mut s.controller_mouse));
     rows.when(s.controller_mouse);
     setting_row(ui, s, rows, &["analog_scrolling"], "Mouse-mode scroll stick", "Choose which stick scrolls in controller mouse mode while the other moves the cursor.", |ui, s| {
@@ -222,6 +220,7 @@ pub(super) fn draw_controller_section(
             }
         }).response
     });
+    resolve_combo_conflict(s, rows);
     rows.always();
     setting_row(ui, s, rows, &["control_center_scale"], "Control Center size", "Adjusts the size of the in-stream Control Center without scaling the game video. Auto follows Interface scale.", |ui, s| {
         let name = |scale: u32| if scale == 0 {
@@ -291,4 +290,18 @@ pub(super) fn draw_controller_section(
     setting_row(ui, s, rows, &["usb_forwarding"], "USB forwarding", "Forward plugged-in USB devices (such as drawing tablets or security keys) to the PC from the Control Center. Requires PC support.", |ui, s| {
         toggle(ui, &mut s.usb_forwarding)
     });
+}
+
+fn resolve_combo_conflict(s: &mut Settings, rows: &mut Rows<'_>) {
+    if s.gamepad_menu_combo.quit() != Some(s.gamepad_quit_combo) {
+        return;
+    }
+    s.gamepad_menu_combo = crate::config::GamepadMenuCombo::default();
+    if let Some((inherited, overrides)) = &mut rows.layer {
+        if s.gamepad_menu_combo == inherited.gamepad_menu_combo {
+            overrides.clear(&["gamepad_menu_combo"]);
+        } else {
+            overrides.capture(s, &["gamepad_menu_combo"]);
+        }
+    }
 }

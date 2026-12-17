@@ -226,6 +226,9 @@ fn each_reason_names_what_is_missing() {
     assert_eq!(line(Evidence { fullscreen: false, ..evidence() }), "off (not fullscreen)");
     assert_eq!(line(Evidence { fullscreen: false, check: RestartCheck::default(), ..evidence() }), "off (not fullscreen)");
     assert_eq!(line(Evidence { fullscreen: false, beam: Some(Ok(beam(0.13))), ..evidence() }), "off (not fullscreen)", "a windowed fixed refresh");
+    // Even without a scanline API (Linux X11/Wayland), a windowed stream reports Reason::Windowed
+    // so VrrPacing falls back to V-Sync and Display phase lock engages.
+    assert_eq!(line(Evidence { scanline: false, fullscreen: false, beam: None, ..evidence() }), "off (not fullscreen)");
     // A fixed refresh scans all the time: little blanking at a stream rate far below the top rate.
     assert_eq!(line(Evidence { check: missed(), beam: Some(Ok(beam(0.05))), ..evidence() }), "off (no VRR)");
     // At the display's own rate the two cannot be told apart, so a miss is only a missing restart.

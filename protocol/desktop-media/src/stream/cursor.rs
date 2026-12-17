@@ -1,3 +1,5 @@
+//! Remote cursor shape caching, debounced hiding, and overlay sprite rendering.
+
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -89,6 +91,7 @@ impl OverlaySprite {
         if !self.texture.is_null() || self.width == 0 || self.height == 0 {
             return self.texture;
         }
+        // SAFETY: caller guarantees `renderer` is a live `SDL_Renderer` on the main thread.
         let tex = unsafe {
             SDL_CreateTexture(
                 renderer,
@@ -101,6 +104,8 @@ impl OverlaySprite {
         if tex.is_null() {
             return std::ptr::null_mut();
         }
+        // SAFETY: `tex` is a live `SDL_Texture` of `width * height` RGBA32 pixels and `self.rgba`
+        // holds `width * height * 4` bytes.
         unsafe {
             SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
             if !SDL_UpdateTexture(
@@ -118,14 +123,37 @@ impl OverlaySprite {
     }
 }
 
-/// The OS cursor surface's scale: surface pixels per stream pixel. SDL draws a color cursor
-/// surface in points on macOS (a 32-pixel surface shows as 64 physical pixels on a 2x display)
-/// but in physical pixels elsewhere, where SDL's DPI-scaled cursors are opt-in and off by
-/// default. `dst_w` is the picture's width in render pixels.
-fn os_cursor_scale(dst_w: f32, stream_w: i32, pixel_density: f32) -> f32 {
+/// Whether SDL sizes `SDL_CreateColorCursor` surfaces in logical points rather than physical
+/// pixels: macOS/iOS (`NSImage` points) and Linux Wayland (`Wayland_ShowCursor` sets
+/// `wp_viewport_set_destination` to the custom surface's dimensions in logical surface units when
+/// the window uses `SDL_WINDOW_HIGH_PIXEL_DENSITY`). Windows and X11 draw them in physical pixels.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+fn os_cursor_in_points() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn os_cursor_in_points() -> bool {
+    crate::sdl::video_driver_is("wayland")
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "linux"
+)))]
+fn os_cursor_in_points() -> bool {
+    false
+}
+
+/// The OS cursor surface's scale: surface pixels per stream pixel. `dst_w` is the picture's width
+/// in render pixels, and `in_points` is true when SDL interprets the cursor surface in logical
+/// points (macOS/iOS and Linux Wayland) so it must be divided by `pixel_density`.
+fn os_cursor_scale_for(dst_w: f32, stream_w: i32, pixel_density: f32, in_points: bool) -> f32 {
     let pixels = dst_w / stream_w as f32;
-    if cfg!(any(target_os = "macos", target_os = "ios")) {
-        // Render pixels per point: an NSImage cursor is sized in points.
+    if in_points {
+        // Render pixels per logical point: macOS NSImage and Wayland wp_viewport cursors are sized in points.
         let density = if pixel_density.is_finite() {
             pixel_density.clamp(1.0, 4.0)
         } else {
@@ -135,6 +163,10 @@ fn os_cursor_scale(dst_w: f32, stream_w: i32, pixel_density: f32) -> f32 {
     } else {
         pixels
     }
+}
+
+fn os_cursor_scale(dst_w: f32, stream_w: i32, pixel_density: f32) -> f32 {
+    os_cursor_scale_for(dst_w, stream_w, pixel_density, os_cursor_in_points())
 }
 
 /// One cached OS cursor (`SDL_CreateColorCursor`) with the compact received image it was made
@@ -183,6 +215,7 @@ trait OsOps {
         h: u32,
         x: u32,
         y: u32,
+        hidpi: Option<(&[u8], u32, u32)>,
     ) -> Result<*mut SDL_Cursor, String>;
     fn set_cursor(&mut self, cursor: *mut SDL_Cursor);
     fn destroy_cursor(&mut self, cursor: *mut SDL_Cursor);
@@ -202,7 +235,10 @@ impl OsOps for SdlOsOps {
         h: u32,
         x: u32,
         y: u32,
+        hidpi: Option<(&[u8], u32, u32)>,
     ) -> Result<*mut SDL_Cursor, String> {
+        // SAFETY: `pixels` holds `w * h * 4` RGBA32 bytes and outlives `surface`, which is
+        // destroyed right after `SDL_CreateColorCursor` copies its pixels.
         let surface = unsafe {
             SDL_CreateSurfaceFrom(
                 w as i32,
@@ -215,8 +251,41 @@ impl OsOps for SdlOsOps {
         if surface.is_null() {
             return Err(crate::sdl::error());
         }
+        // On HiDPI logical-point backends (Wayland, macOS), attach the higher-resolution source
+        // image as an SDL alternate surface so the compositor renders a crisp native-DPI cursor
+        // while keeping `(w, h)` as the logical pointer extent.
+        let mut alt_copy: Vec<u8> = Vec::new();
+        let alt_surface = if let Some((alt_pixels, aw, ah)) = hidpi.filter(|&(_, aw, ah)| aw > w || ah > h) {
+            alt_copy.extend_from_slice(alt_pixels);
+            // SAFETY: `alt_copy` holds `aw * ah * 4` RGBA32 bytes and outlives `alt_surface`.
+            let alt = unsafe {
+                SDL_CreateSurfaceFrom(
+                    aw as i32,
+                    ah as i32,
+                    SDL_PIXELFORMAT_RGBA32,
+                    alt_copy.as_mut_ptr().cast(),
+                    (aw * 4) as i32,
+                )
+            };
+            if !alt.is_null() {
+                // SAFETY: both `surface` and `alt` are live SDL surfaces on the main thread.
+                unsafe {
+                    let _ = SDL_AddSurfaceAlternateImage(surface, alt);
+                }
+            }
+            alt
+        } else {
+            std::ptr::null_mut()
+        };
+        // SAFETY: `surface` (and any alternate image) is live and backed by slices until destroyed below.
         let cursor = unsafe { SDL_CreateColorCursor(surface, x as i32, y as i32) };
-        unsafe { SDL_DestroySurface(surface) };
+        // SAFETY: destroy `surface` before `alt_surface` and before `pixels`/`alt_copy` drop.
+        unsafe {
+            SDL_DestroySurface(surface);
+            if !alt_surface.is_null() {
+                SDL_DestroySurface(alt_surface);
+            }
+        }
         if cursor.is_null() {
             return Err(crate::sdl::error());
         }
@@ -263,7 +332,14 @@ fn remake_os_with(
 ) -> Result<(), String> {
     let target @ (w, h, x, y) = sprite.size_at(factor);
     let mut pixels = scale(&sprite.source, w, h);
-    let cursor = ops.create_cursor(pixels.as_mut(), w, h, x, y)?;
+    let hidpi = os_cursor_in_points().then(|| {
+        (
+            sprite.source.as_raw().as_slice(),
+            sprite.source.width(),
+            sprite.source.height(),
+        )
+    });
+    let cursor = ops.create_cursor(pixels.as_mut(), w, h, x, y, hidpi)?;
     let old = std::mem::replace(&mut sprite.cursor, cursor);
     sprite.made = target;
     sprite.failed_target = None;
@@ -426,9 +502,11 @@ impl Cursor {
             return self.apply_overlay(shape);
         }
         match shape {
-            CursorShape::Hide => unsafe {
-                self.hide_at = hide_due(self.hide_at, SDL_CursorVisible(), Instant::now());
-            },
+            CursorShape::Hide => {
+                // SAFETY: querying SDL cursor visibility on the main thread.
+                let visible = unsafe { SDL_CursorVisible() };
+                self.hide_at = hide_due(self.hide_at, visible, Instant::now());
+            }
             CursorShape::Default => {
                 self.default_cursor();
             }
@@ -787,6 +865,7 @@ impl Cursor {
             return true;
         }
         self.hide_at = None;
+        // SAFETY: restoring SDL's default cursor and visibility on the main thread.
         unsafe {
             SDL_SetCursor(SDL_GetDefaultCursor());
             SDL_ShowCursor();
@@ -862,6 +941,7 @@ impl Cursor {
                 self.overlay_hidden = true;
                 return true;
             }
+            // SAFETY: hiding SDL's OS cursor on the main thread.
             unsafe { SDL_HideCursor() };
         }
         false
@@ -1045,6 +1125,7 @@ mod tests {
             h: u32,
             x: u32,
             y: u32,
+            _hidpi: Option<(&[u8], u32, u32)>,
         ) -> Result<*mut SDL_Cursor, String> {
             if self.fail {
                 self.log.push(Op::Create { w, h, x, y, ptr: 0 });
@@ -1270,9 +1351,10 @@ mod tests {
             w: 3456.0,
             h: 2234.0,
         };
-        // macOS cursors are surfaces in points; elsewhere they are physical pixels.
+        // macOS and Wayland cursors are surfaces in logical points; elsewhere they are physical pixels.
+        let in_points = os_cursor_in_points();
         let expected = |width: f32| {
-            if cfg!(target_os = "macos") {
+            if in_points {
                 width / 2.0 / 3456.0
             } else {
                 width / 3456.0
@@ -1287,6 +1369,10 @@ mod tests {
         // No picture: the last scale stays.
         cursor.set_picture(&dst, (0, 0), 2.0);
         assert_eq!(cursor.picture_scale, Some(expected(1728.0)));
+        // Logical-point backends (macOS, Linux Wayland HiDPI) divide by pixel density so fractional
+        // or integer Wayland scales (e.g. 2.65x on 4K) do not double-scale the host cursor.
+        assert!((os_cursor_scale_for(3840.0, 3840, 2.65, true) - (1.0 / 2.65)).abs() < 1e-6);
+        assert_eq!(os_cursor_scale_for(3840.0, 3840, 2.65, false), 1.0);
     }
 
     #[test]

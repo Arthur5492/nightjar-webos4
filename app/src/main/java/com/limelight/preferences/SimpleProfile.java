@@ -391,10 +391,7 @@ public final class SimpleProfile {
                     .putString(PreferenceConfiguration.RTX_VIDEO_PREF_STRING, HostStreamProfile.RTX_ENHANCE_HOST);
         }
 
-        if (!editor.commit()) {
-            com.limelight.LimeLog.warning("Simple settings: the profile could not be saved");
-            return false;
-        }
+        editor.apply();
         cachedCapabilities = null;
         if (writePicture) {
             AutoBitrateChoice.clearPcChoices(context);

@@ -49,7 +49,7 @@ jobs:
         run: bash protocol/build-webos.sh
       - name: Check that webOS 4's glibc is enough
         run: |
-          newest="$(readelf -V protocol/target/armv7-unknown-linux-gnueabi/release/nightjar |
+          newest="$(readelf -V protocol/target/armv7-unknown-linux-gnueabi/webos/nightjar |
             grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"
           echo "newest symbol version: $newest"
           test -n "$newest"

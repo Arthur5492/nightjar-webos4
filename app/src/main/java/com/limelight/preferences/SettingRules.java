@@ -18,6 +18,7 @@ import com.limelight.binding.video.VideoRendererChoice;
  */
 final class SettingRules {
     static final String FRACTIONAL_VSYNC = PreferenceConfiguration.FRACTIONAL_VSYNC_PREF_STRING;
+    static final String PHASE_LOCK = PreferenceConfiguration.PHASE_LOCK_PREF_STRING;
     static final String FRAME_PACING = PreferenceConfiguration.FRAME_PACING_PREF_STRING;
     static final String ADAPTIVE_QUALITY = "adaptive_quality_mode";
     static final String ADAPTIVE_QUALITY_MIN_RESOLUTION = "adaptive_quality_min_resolution";
@@ -58,7 +59,8 @@ final class SettingRules {
     /** The switches whose summary says why they do nothing ({@link #unusedReason}); they have no other summary. */
     static final java.util.Set<String> TAGGED_SWITCHES = new java.util.HashSet<>(java.util.Arrays.asList(
             PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING,
-            "checkbox_onscreen_own_player", "checkbox_audio_passthrough", FRACTIONAL_VSYNC));
+            "checkbox_onscreen_own_player", "checkbox_audio_passthrough", FRACTIONAL_VSYNC, PHASE_LOCK,
+            PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING));
 
     /**
      * Why a row does nothing with the other settings as they are, or null. A setting that works only in some setups
@@ -92,14 +94,20 @@ final class SettingRules {
             case "checkbox_audio_passthrough":
                 // NvConnection.audioPassthroughCodecs: muted audio asks for nothing to pass through.
                 return prefs.getBoolean("checkbox_mute_audio", false) ? unusedWith(context, R.string.title_checkbox_mute_audio) : null;
+            case PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING:
+                if (android.os.Build.VERSION.SDK_INT < VideoRendererChoice.MIN_SDK) {
+                    return context.getString(R.string.vulkan_reason_api);
+                }
+                if (!pyroWaveChosen(prefs) && !prefs.getBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false)) {
+                    return context.getString(R.string.tag_unused_without, context.getString(R.string.title_vulkan_render));
+                }
+                if (vrrOn(context, prefs)) return unusedWith(context, R.string.title_vrr);
+                return FramePacingChoice.LATENCY.equals(FramePacingChoice.read(prefs)) ? null :
+                        context.getString(R.string.tag_unused_without, context.getString(R.string.pacing_latency));
             case FRACTIONAL_VSYNC:
                 // Adaptive refresh and the pacings that place frames themselves hold nothing
-                // (fractionalVsyncApplies), nor does a screen that refreshes when a frame comes
-                // (MediaCodecDecoderRenderer.heldRefreshes); the row names what takes over.
+                // (fractionalVsyncApplies); with VRR off, ARR panels pin a fixed mode (nightjar#382).
                 if (vrrOn(context, prefs)) return unusedWith(context, R.string.title_vrr);
-                if (DisplayFrameRatePolicy.adaptiveInUse(DisplayFrameRatePolicy.arrScreen(context), false, false)) {
-                    return context.getString(R.string.tag_unused_adaptive_screen);
-                }
                 // The Vulkan renderer uses its own FramePacer (without checkbox_fractional_vsync),
                 // and Frame Warp shows a held frame at the next refresh once the PC's model is locked
                 // (GlesUpscaler.drawFrame): neither reads Fractional V-Sync.
@@ -109,7 +117,20 @@ final class SettingRules {
                     return context.getString(R.string.tag_unused_with, StreamSettings.entryFor(context,
                             R.array.frame_pacing_choice_names, R.array.frame_pacing_choice_values, FramePacingChoice.read(prefs)));
                 }
+                if (!prefs.getBoolean(PHASE_LOCK, PreferenceConfiguration.DEFAULT_PHASE_LOCK)) {
+                    return context.getString(R.string.tag_unused_without, context.getString(R.string.title_phase_lock));
+                }
                 return fractionalVsyncRefreshReason(context, prefs);
+            case PHASE_LOCK: {
+                if (vrrOn(context, prefs)) return unusedWith(context, R.string.title_vrr);
+                int phaseVulkan = vulkanPathTitle(prefs);
+                if (phaseVulkan != 0) return unusedWith(context, phaseVulkan);
+                if (pyroWaveChosen(prefs)) return context.getString(R.string.tag_unused_with, PYROWAVE);
+                if (!"off".equals(prefs.getString("upscaling_mode", "off"))) {
+                    return unusedWith(context, R.string.title_upscaling);
+                }
+                return null;
+            }
             default:
                 return null;
         }
@@ -303,8 +324,11 @@ final class SettingRules {
     /** Whether the list of sections shows Debug: asked for, or one of its settings is not at its default. */
     static boolean debugShown(Context context, SharedPreferences prefs) {
         if (prefs.getBoolean(SHOW_DEBUG, false)) return true;
+        java.util.Map<String, ?> snapshot = null;
         for (String key : xml(context).debugKeys) {
-            if (changed(context, key, prefs)) return true;
+            if (!prefs.contains(key) && !IGDB_SECRET.equals(key)) continue;
+            if (snapshot == null && !IGDB_SECRET.equals(key)) snapshot = prefs.getAll();
+            if (changed(context, key, prefs, snapshot)) return true;
         }
         return false;
     }
@@ -486,14 +510,18 @@ final class SettingRules {
      * default. The IGDB client secret, kept apart from the settings, is changed once it is set.
      */
     static boolean changed(Context context, String key, SharedPreferences prefs) {
+        return changed(context, key, prefs, null);
+    }
+
+    static boolean changed(Context context, String key, SharedPreferences prefs, java.util.Map<String, ?> snapshot) {
         if (IGDB_SECRET.equals(key)) {
             return !com.limelight.console.GameInfo.keyPrefs(context)
                     .getString(com.limelight.console.GameInfo.KEY_IGDB_SECRET, "").trim().isEmpty();
         }
-        Object stored = prefs.getAll().get(key);
-        if (stored == null) return false;
         String standard = xml(context).defaults.get(key);
-        return standard != null && !standard.equals(String.valueOf(stored));
+        if (standard == null || !prefs.contains(key)) return false;
+        Object stored = snapshot != null ? snapshot.get(key) : prefs.getAll().get(key);
+        return stored != null && !standard.equals(String.valueOf(stored));
     }
 
     /** What preferences.xml says: each setting's default and the keys of the Debug section's rows. */

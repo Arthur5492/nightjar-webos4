@@ -80,86 +80,37 @@ impl Drop for HeldFrame {
     }
 }
 
-/// The layout a freshly created import is stored in until its map-time transition executes
-/// (`imports::ImportDevice::transition_imported`): its creation `initialLayout`, as
-/// FFmpeg stores it in the `AVVkFrame` (`vulkan_map_from_drm_frame_desc`, libavutil 59+).
-/// It is never handed to `acquire`: `CachedImport::new` executes that transition before
-/// the import is lent, so a lent import's stored layout is GENERAL (`layout_after_import_map`).
-/// The executed transition matters on ANV: an acquire transitioning truthfully out of
-/// UNDEFINED to the reading layout discards the surface VA-API wrote (the mapped-VA-API
-/// diagnostic read 0/128 matching rows), a merely claimed GENERAL without executing it
-/// read bit-perfect, and the executed 83f60e1 transition with `MEMORY_READ | MEMORY_WRITE`
-/// destination access discarded again (128/128 to 0/128) — Mesa destroys imported contents
-/// on a write-access transition out of UNDEFINED (Vulkan-Docs#2652). The transition below
-/// therefore mirrors FFmpeg's DMA-BUF sync path (`vulkan_map_from_drm_frame_sync` through
-/// `ff_vk_frame_barrier` with `AV_HWFRAME_MAP_READ` only): read-only destination access.
+/// The layout a freshly imported external DMA-BUF image is acquired from on its first Vulkan use:
+/// `GENERAL` (the canonical DRM PRIME / DMA-BUF interop layout). Vulkan's `VkImageCreateInfo`
+/// requires `initialLayout = UNDEFINED` for DRM format modifier images, but transitioning populated
+/// external memory out of `UNDEFINED` permits the driver to discard its contents (observed on Intel
+/// ANV; Khronos Vulkan-Docs#2652). Acquiring directly from `GENERAL` preserves VA-API's decoded
+/// pixels and avoids a map-time round-trip barrier submission.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) const fn fresh_import_layout() -> vk::ImageLayout {
-    vk::ImageLayout::UNDEFINED
+    vk::ImageLayout::GENERAL
 }
 
-/// The barrier executed at map time on a freshly imported image, FFmpeg's DMA-BUF sync
-/// shape (`vulkan_map_from_drm_frame_sync` with `AV_HWFRAME_MAP_READ` only, through
-/// `ff_vk_frame_barrier`, hwcontext_vulkan.c): from the stored UNDEFINED (no Vulkan
-/// access yet, owned outside Vulkan) to GENERAL, `NONE` source stage and access,
-/// `ALL_COMMANDS` destination stage with read-only `SHADER_SAMPLED_READ` destination
-/// access — not the `MEMORY_READ | MEMORY_WRITE` of FFmpeg's no-sync `prepare_frame`
-/// fallback (`PREP_MODE_EXTERNAL_IMPORT`), whose write access discards the contents on
-/// ANV (above). Executed on the renderer's queue and fence-waited by the caller before
-/// the import is lent (`imports::ImportDevice::transition_imported`). No ownership
-/// transfer: FFmpeg's barrier asks for `VK_QUEUE_FAMILY_IGNORED` destination whenever
-/// the frames context shares its images, and our image stays tracked as externally
-/// owned (`VK_QUEUE_FAMILY_EXTERNAL`) throughout, the acquire/release edges around
-/// each use performing the transfers (`acquire`/`release`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn import_map_transition(image: vk::Image) -> vk::ImageMemoryBarrier2<'static> {
-    vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::NONE)
-        .src_access_mask(vk::AccessFlags2::NONE)
-        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-        .old_layout(fresh_import_layout())
-        .new_layout(vk::ImageLayout::GENERAL)
-        .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(image)
-        .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        })
+/// Whether `owner` names an external/foreign producer queue family (`VK_QUEUE_FAMILY_EXTERNAL` or
+/// `VK_QUEUE_FAMILY_FOREIGN_EXT`) requiring a queue-family ownership acquire and release around
+/// Vulkan use.
+pub(super) const fn is_external_queue_family(owner: u32) -> bool {
+    owner == vk::QUEUE_FAMILY_EXTERNAL || owner == vk::QUEUE_FAMILY_FOREIGN_EXT
 }
 
-/// The layout an import is stored in after its map-time transition: GENERAL only once
-/// that transition actually executed (submitted and waited for, `CachedImport::new`);
-/// before it, the creation layout it was stored in.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn layout_after_import_map(before: vk::ImageLayout, executed: bool) -> vk::ImageLayout {
-    if executed && before == fresh_import_layout() {
-        vk::ImageLayout::GENERAL
-    } else {
-        before
-    }
-}
-
-/// The old layout and the queue families of a picture image's barrier before the copy: an
-/// imported image (`VK_QUEUE_FAMILY_EXTERNAL`, FFmpeg's DMA-BUF import or a kept one of
-/// `VaapiMap`) is acquired from outside Vulkan by the renderer's `family`, and released back
-/// after the copy (`release`); FFmpeg's own images are shared and need no transfer. The old
-/// layout is the stored one as-is: a kept VA-API import is GENERAL by the time it is lent
-/// (its map-time transition already executed, `layout_after_import_map`), a released or
-/// reused one GENERAL too (`release` left it there, `ready_for_reuse` restores it), and a
-/// fresh FFmpeg Vulkan image whatever its decode left. A stored UNDEFINED is never
-/// acquired from a mapped import: transitioning out of it is what ANV discards on.
+/// The old layout and the queue families of a picture image's barrier before the copy or sample:
+/// an imported image (`VK_QUEUE_FAMILY_FOREIGN_EXT` when enabled, else `VK_QUEUE_FAMILY_EXTERNAL`)
+/// is acquired from outside Vulkan by the renderer's `family`, and released back after use
+/// (`release`); FFmpeg's own images are shared and need no transfer. The old layout is the stored
+/// one as-is: a kept VA-API import starts in `GENERAL` (`fresh_import_layout`), and a released or
+/// reused one is in `GENERAL` too (`release` left it there, `ready_for_reuse` restores it).
 pub(super) fn acquire(
     owner: u32,
     layout: vk::ImageLayout,
     family: u32,
 ) -> (vk::ImageLayout, u32, u32) {
-    if owner == vk::QUEUE_FAMILY_EXTERNAL {
-        (layout, vk::QUEUE_FAMILY_EXTERNAL, family)
+    if is_external_queue_family(owner) {
+        (layout, owner, family)
     } else {
         (layout, vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
     }
@@ -179,11 +130,14 @@ pub(super) fn acquire_stage(access: vk::AccessFlags2) -> vk::PipelineStageFlags2
 }
 
 /// The barrier after the copy that gives an acquired imported `image` back to VA-API: from the
-/// renderer's `family` to `VK_QUEUE_FAMILY_EXTERNAL`, from the copy's TRANSFER_SRC_OPTIMAL to
-/// GENERAL, after the copy's reads (a release's destination scope is the external owner's).
-/// Every use of an image shared with another API sits between such an acquire and release; a
-/// kept import is acquired again for its surface's next picture.
-pub(super) fn release(image: vk::Image, family: u32) -> vk::ImageMemoryBarrier2<'static> {
+/// renderer's `family` to `external_family` (`VK_QUEUE_FAMILY_FOREIGN_EXT` or
+/// `VK_QUEUE_FAMILY_EXTERNAL`), from the copy's `TRANSFER_SRC_OPTIMAL` to `GENERAL`, after the
+/// copy's reads (a release's destination scope is the external owner's).
+pub(super) fn release(
+    image: vk::Image,
+    family: u32,
+    external_family: u32,
+) -> vk::ImageMemoryBarrier2<'static> {
     vk::ImageMemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::COPY)
         .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
@@ -192,7 +146,7 @@ pub(super) fn release(image: vk::Image, family: u32) -> vk::ImageMemoryBarrier2<
         .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
         .new_layout(vk::ImageLayout::GENERAL)
         .src_queue_family_index(family)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+        .dst_queue_family_index(external_family)
         .image(image)
         .subresource_range(vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -204,11 +158,11 @@ pub(super) fn release(image: vk::Image, family: u32) -> vk::ImageMemoryBarrier2<
 }
 
 /// The layout and owner a picture image of `owner` is left with after its copy, for the frame:
-/// an imported one released to VA-API (`release`) in GENERAL; any other in TRANSFER_SRC_OPTIMAL,
-/// its owner kept.
+/// an imported one released to its external owner (`release`) in GENERAL; any other in
+/// TRANSFER_SRC_OPTIMAL, its owner kept.
 pub(super) fn after_copy(owner: u32) -> (vk::ImageLayout, u32) {
-    if owner == vk::QUEUE_FAMILY_EXTERNAL {
-        (vk::ImageLayout::GENERAL, vk::QUEUE_FAMILY_EXTERNAL)
+    if is_external_queue_family(owner) {
+        (vk::ImageLayout::GENERAL, owner)
     } else {
         (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, owner)
     }
@@ -320,6 +274,12 @@ pub struct Sampled<P> {
     shown: Option<(P, usize)>,
     /// Released pictures whose fence has not been seen finished yet, and their slots.
     returning: Vec<(P, usize)>,
+    /// Pictures whose release barrier submission failed; quarantined until teardown so
+    /// `collect()` never returns an unreleased surface to the decoder early.
+    quarantined: Vec<P>,
+    /// Persistent error recorded once a release barrier fails so neither `show()` nor `finish()`
+    /// falsely succeeds while unreleased pictures remain quarantined.
+    quarantine_error: Option<String>,
 }
 
 impl<P> Sampled<P> {
@@ -329,20 +289,31 @@ impl<P> Sampled<P> {
             next: 0,
             shown: None,
             returning: Vec::new(),
+            quarantined: Vec::new(),
+            quarantine_error: None,
         }
     }
 
-    /// Pictures held: the shown one and those not yet given back.
+    /// Pictures held: the shown one, those awaiting release fences, and any quarantined
+    /// after a failed release submission.
     pub fn held(&self) -> usize {
-        self.returning.len() + usize::from(self.shown.is_some())
+        self.returning.len() + self.quarantined.len() + usize::from(self.shown.is_some())
+    }
+
+    /// Whether a failed release left quarantined pictures that may still be owned for sampling.
+    pub fn has_quarantined(&self) -> bool {
+        !self.quarantined.is_empty()
     }
 
     /// Shows `picture`: flushes the draws of the picture shown so far, samples `picture` on the next
     /// slot and queues the release of the one it replaces (combined in `swap`), then drops released
     /// pictures whose fence has finished in place. If `picture` cannot be sampled it comes back
-    /// unshown with the error; a failed release leaves the replaced picture unreturned (the device
-    /// is lost) and the caller stops sampling.
+    /// unshown with the error; a failed release quarantines the replaced picture (never returning
+    /// it through `collect`) and poisons further `show()`/`finish()` calls.
     pub fn show(&mut self, gpu: &mut impl SampleGpu, picture: P) -> Result<(), (P, String)> {
+        if let Some(error) = &self.quarantine_error {
+            return Err((picture, error.clone()));
+        }
         if let Err(error) = gpu.flush() {
             return Err((picture, error));
         }
@@ -351,10 +322,13 @@ impl<P> Sampled<P> {
             return Err((picture, error));
         }
         if let Some((old, old_slot)) = self.shown.take() {
-            let swapped = gpu.swap(slot, old_slot);
-            self.returning.push((old, old_slot));
-            if let Err(error) = swapped {
-                return Err((picture, error));
+            match gpu.swap(slot, old_slot) {
+                Ok(()) => self.returning.push((old, old_slot)),
+                Err(error) => {
+                    self.quarantined.push(old);
+                    self.quarantine_error.get_or_insert_with(|| error.clone());
+                    return Err((picture, error));
+                }
             }
         } else if let Err(error) = gpu.acquire(slot) {
             return Err((picture, error));
@@ -366,17 +340,26 @@ impl<P> Sampled<P> {
     }
 
     /// Ends the stream: releases the shown picture behind the last draws, then waits for every
-    /// picture to come back and drops them in place.
+    /// picture to come back and drops them in place. Always returns `Err` if any prior release
+    /// failed and left pictures quarantined.
     pub fn finish(&mut self, gpu: &mut impl SampleGpu) -> Result<(), String> {
         if let Some((old, old_slot)) = self.shown.take() {
-            let released = gpu.flush().and_then(|()| gpu.release(old_slot));
-            self.returning.push((old, old_slot));
-            released?;
+            match gpu.flush().and_then(|()| gpu.release(old_slot)) {
+                Ok(()) => self.returning.push((old, old_slot)),
+                Err(error) => {
+                    self.quarantined.push(old);
+                    self.quarantine_error.get_or_insert_with(|| error.clone());
+                    return Err(error);
+                }
+            }
         }
         for &(_, slot) in &self.returning {
             gpu.wait(slot)?;
         }
         self.returning.clear();
+        if let Some(error) = &self.quarantine_error {
+            return Err(error.clone());
+        }
         Ok(())
     }
 
@@ -409,6 +392,13 @@ pub(super) fn plane_view_aspects(separate: bool) -> [vk::ImageAspectFlags; 2] {
     } else {
         [vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1]
     }
+}
+
+/// The aspects a combined VA-API import's plane views are made with: `PLANE_0` and `PLANE_1`
+/// for a two-plane multi-planar image (`NV12`/`P010`), or `COLOR` for a one-plane image.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn import_plane_view_aspects(plane_count: u32) -> [vk::ImageAspectFlags; 2] {
+    plane_view_aspects(plane_count != 2)
 }
 
 /// How many images a Vulkan-video picture is made of: one multi-planar image, or one per plane.
@@ -468,14 +458,26 @@ pub(super) fn native_vk_sampleable(
     }
 }
 
-/// The queue-family pairs of a native Vulkan picture's sampled acquire and release: the
-/// image is exclusive to its decode family (`decode_family`), so when that is not the
-/// presenter's family the acquire transfers ownership to the presenter and the release
-/// transfers it back; on one family both barriers stay inside it (`IGNORED`).
+/// The queue-family pairs of a native Vulkan picture's sampled acquire and release:
 /// `[acquire_src, acquire_dst, release_src, release_dst]`.
+///
+/// Native Vulkan Video output images are created `SharingMode::CONCURRENT` over
+/// `[decode_family, copy_family, ...graphics_families]` whenever those families differ
+/// (`vk_decode::output_sharing_families`), and `SharingMode::EXCLUSIVE` when every
+/// consumer shares `decode_family`. Under `SharingMode::CONCURRENT` (or when both ends
+/// are on one family), Vulkan forbids internal queue-family ownership transfers
+/// (`VUID-VkImageMemoryBarrier2-image-04071`), so both barriers use
+/// `VK_QUEUE_FAMILY_IGNORED`. Only an `EXCLUSIVE` image on a distinct family would
+/// specify explicit `[decode, presenter]` / `[presenter, decode]` ownership transfer
+/// pairs (and the presenter requires `native_vk_family_sampleable` before sampling so
+/// a one-sided QFOT is never submitted).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn native_vk_barrier_families(decode_family: u32, presenter_family: u32) -> [u32; 4] {
-    if decode_family == presenter_family {
+pub(super) fn native_vk_barrier_families(
+    sharing_mode: vk::SharingMode,
+    decode_family: u32,
+    presenter_family: u32,
+) -> [u32; 4] {
+    if sharing_mode == vk::SharingMode::CONCURRENT || decode_family == presenter_family {
         [vk::QUEUE_FAMILY_IGNORED; 4]
     } else {
         [
@@ -485,6 +487,93 @@ pub(super) fn native_vk_barrier_families(decode_family: u32, presenter_family: u
             decode_family,
         ]
     }
+}
+
+/// Whether a native Vulkan Video output image (`decode_family`, `sharing_mode`, and
+/// whether `presenter_family` is in its concurrent queue-family list) may be sampled
+/// in place on `presenter_family` without an unmatched one-sided QFOT.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn native_vk_family_sampleable(
+    decode_family: u32,
+    presenter_family: u32,
+    sharing_mode: vk::SharingMode,
+    shared_with_presenter: bool,
+) -> bool {
+    decode_family == presenter_family
+        || (sharing_mode == vk::SharingMode::CONCURRENT && shared_with_presenter)
+}
+
+/// The barrier recorded on the graphics/presenter queue to transition a native Vulkan
+/// Video output image from `VIDEO_DECODE_DST_KHR` to `SHADER_READ_ONLY_OPTIMAL` for
+/// fragment-shader sampling, paired with a timeline-semaphore wait at
+/// `FRAGMENT_SHADER`.
+///
+/// Never specifies `VIDEO_DECODE_KHR` / `VIDEO_DECODE_WRITE_KHR` on the graphics queue
+/// (`VUID-vkCmdPipelineBarrier2-srcStageMask-03849` /
+/// `VUID-VkImageMemoryBarrier2-srcStageMask-03851`):
+/// - For a QFOT acquire (`acquire[0] != acquire[1]`): `src_stage_mask = NONE`,
+///   `src_access_mask = NONE` (`VUID-VkImageMemoryBarrier2-srcQueueFamilyIndex-03937`).
+/// - For `CONCURRENT` or same-family (`acquire[0] == acquire[1]`):
+///   `src_stage_mask = FRAGMENT_SHADER`, `src_access_mask = NONE`, chaining execution
+///   with the submission's `FRAGMENT_SHADER` timeline-semaphore wait (whose signal/wait
+///   pair already makes `VIDEO_DECODE_WRITE_KHR` available and visible).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn native_sampled_acquire_barrier(
+    image: vk::Image,
+    acquire: [u32; 2],
+) -> vk::ImageMemoryBarrier2<'static> {
+    let qfot = acquire[0] != acquire[1];
+    let src_stage = if qfot {
+        vk::PipelineStageFlags2::NONE
+    } else {
+        vk::PipelineStageFlags2::FRAGMENT_SHADER
+    };
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(vk::AccessFlags2::NONE)
+        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+        .old_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(acquire[0])
+        .dst_queue_family_index(acquire[1])
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+}
+
+/// The barrier recorded on the graphics/presenter queue to return a sampled native
+/// Vulkan Video output image back to `VIDEO_DECODE_DST_KHR` behind the fragment draws
+/// that read it. Uses `dst_stage_mask = NONE`, `dst_access_mask = NONE` (never naming
+/// `VIDEO_DECODE_KHR` on the graphics queue) and relies on the slot's release fence
+/// wait before `OutputLease` drops to synchronize reuse with the decode queue.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn native_sampled_release_barrier(
+    image: vk::Image,
+    release: [u32; 2],
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+        .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+        .dst_access_mask(vk::AccessFlags2::NONE)
+        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+        .src_queue_family_index(release[0])
+        .dst_queue_family_index(release[1])
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
 }
 
 /// Whether a cached VA-API import with `lent` active `Lent` frames can safely be mutated by
@@ -499,6 +588,31 @@ pub(super) fn can_reuse_cached_import(lent: usize) -> bool {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn should_evict_pool(current: Option<u64>, incoming: u64) -> bool {
     current.is_some_and(|prev| prev != incoming)
+}
+
+/// Which of the three mutually-exclusive sampling state machines is about to show a picture.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SamplingMode {
+    Vaapi,
+    FfmpegVulkan,
+    NativeVulkan,
+}
+
+/// Whether switching to `target` finds an active held picture in *either* of the other two
+/// sampling state machines so `end_sampling()` releases it before proceeding.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn other_sampling_held(
+    target: SamplingMode,
+    vaapi_held: usize,
+    vk_held: usize,
+    native_held: usize,
+) -> bool {
+    match target {
+        SamplingMode::Vaapi => vk_held > 0 || native_held > 0,
+        SamplingMode::FfmpegVulkan => vaapi_held > 0 || native_held > 0,
+        SamplingMode::NativeVulkan => vaapi_held > 0 || vk_held > 0,
+    }
 }
 
 /// Surfaces/images whose pictures are wrapped as SDL textures at most, per cache; a stream's
@@ -566,72 +680,49 @@ pub(super) fn native_output_count(dpb_slots: usize) -> usize {
     dpb_slots + 2
 }
 
+/// Builds the combined acquire (`incoming_image`) and release (`old_image`) barrier pair for
+/// `NativeQueue::swap`, keeping each barrier scoped to its picture's queue-family transition.
+pub(super) fn native_swap_barriers(
+    incoming_image: vk::Image,
+    incoming_families: [u32; 4],
+    old_image: vk::Image,
+    old_families: [u32; 4],
+) -> [vk::ImageMemoryBarrier2<'static>; 2] {
+    [
+        native_sampled_acquire_barrier(incoming_image, [incoming_families[0], incoming_families[1]]),
+        native_sampled_release_barrier(old_image, [old_families[2], old_families[3]]),
+    ]
+}
+
 #[cfg(test)]
 mod acquire_tests {
     use ash::vk::Handle as _;
 
     use super::*;
 
-    /// A fresh import's map-time transition is FFmpeg's DMA-BUF sync shape for a read-only
-    /// map (`vulkan_map_from_drm_frame_sync` with `AV_HWFRAME_MAP_READ` only, through
-    /// `ff_vk_frame_barrier`, hwcontext_vulkan.c): executed UNDEFINED -> GENERAL, `NONE`
-    /// source stage and access (nothing in Vulkan yet), `ALL_COMMANDS` destination with
-    /// read-only `SHADER_SAMPLED_READ` — the read access is the point: the executed
-    /// `MEMORY_READ | MEMORY_WRITE` transition (83f60e1, FFmpeg's no-sync
-    /// `PREP_MODE_EXTERNAL_IMPORT` fallback) discarded the surface VA-API wrote on ANV
-    /// (128/128 to 0/128 matching rows; Mesa destroys imported contents on a write-access
-    /// transition out of UNDEFINED, Vulkan-Docs#2652), while a merely claimed GENERAL
-    /// read bit-perfect. No ownership transfer (`IGNORED` destination, external source):
-    /// the import stays externally owned in tracking until its acquire.
+    /// A fresh DMA-BUF import starts in `GENERAL` (the canonical external DRM PRIME layout, never
+    /// `UNDEFINED` whose transition permits discarding populated external memory per Vulkan-Docs#2652)
+    /// and is acquired directly from its external/foreign queue family on first use.
     #[test]
-    fn a_fresh_imports_map_time_transition_matches_ffmpeg_sync_read() {
-        let image = vk::Image::from_raw(0x10);
-        let barrier = import_map_transition(image);
-        assert_eq!(barrier.image, image);
-        assert_eq!(barrier.old_layout.as_raw(), vk::ImageLayout::UNDEFINED.as_raw(), "the creation layout");
-        assert_eq!(barrier.old_layout.as_raw(), fresh_import_layout().as_raw());
-        assert_eq!(barrier.new_layout.as_raw(), vk::ImageLayout::GENERAL.as_raw());
-        assert_eq!(barrier.src_stage_mask.as_raw(), vk::PipelineStageFlags2::NONE.as_raw());
-        assert_eq!(barrier.src_access_mask.as_raw(), vk::AccessFlags2::NONE.as_raw());
-        assert_eq!(barrier.dst_stage_mask.as_raw(), vk::PipelineStageFlags2::ALL_COMMANDS.as_raw());
-        assert_eq!(
-            barrier.dst_access_mask.as_raw(),
-            vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw(),
-            "READ only, as FFmpeg's sync path maps it; write access here discards on ANV"
-        );
-        assert_eq!(barrier.src_queue_family_index, vk::QUEUE_FAMILY_EXTERNAL);
-        assert_eq!(barrier.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
-        assert_eq!(barrier.subresource_range.aspect_mask.as_raw(), vk::ImageAspectFlags::COLOR.as_raw());
-        assert_eq!(barrier.subresource_range.level_count, 1);
-        assert_eq!(barrier.subresource_range.layer_count, 1);
-    }
-
-    /// A fresh import is stored in UNDEFINED only until its map-time transition executes:
-    /// beforehand `layout_after_import_map` keeps it there (acquiring from it to a reading
-    /// layout is the transition ANV discards on), afterwards it is stored in GENERAL and
-    /// `acquire` truthfully returns GENERAL, acquired from outside Vulkan — the same state
-    /// a released import is acquired from (`release` left it in GENERAL). A shared image
-    /// moves no queue family.
-    #[test]
-    fn an_import_is_acquired_in_the_layout_it_is_actually_in() {
+    fn an_import_is_acquired_from_its_external_general_layout() {
         let families = |acquired: (vk::ImageLayout, u32, u32)| (acquired.0.as_raw(), acquired.1, acquired.2);
         assert_eq!(
-            layout_after_import_map(fresh_import_layout(), false).as_raw(),
-            vk::ImageLayout::UNDEFINED.as_raw(),
-            "before the map-time transition executes: still the creation layout"
+            fresh_import_layout().as_raw(),
+            vk::ImageLayout::GENERAL.as_raw(),
+            "fresh external DMA-BUF import starts in GENERAL, never UNDEFINED"
         );
-        let stored = layout_after_import_map(fresh_import_layout(), true);
-        assert_eq!(stored.as_raw(), vk::ImageLayout::GENERAL.as_raw(), "executed: GENERAL, to be tracked as such");
-        assert_eq!(
-            families(acquire(vk::QUEUE_FAMILY_EXTERNAL, stored, 3)),
-            (vk::ImageLayout::GENERAL.as_raw(), vk::QUEUE_FAMILY_EXTERNAL, 3),
-            "fresh import after its map-time transition: GENERAL, acquired from outside Vulkan"
-        );
-        assert_eq!(
-            families(acquire(vk::QUEUE_FAMILY_EXTERNAL, vk::ImageLayout::GENERAL, 3)),
-            (vk::ImageLayout::GENERAL.as_raw(), vk::QUEUE_FAMILY_EXTERNAL, 3),
-            "released import: GENERAL, where `release` left it"
-        );
+        for external in [vk::QUEUE_FAMILY_EXTERNAL, vk::QUEUE_FAMILY_FOREIGN_EXT] {
+            assert_eq!(
+                families(acquire(external, fresh_import_layout(), 3)),
+                (vk::ImageLayout::GENERAL.as_raw(), external, 3),
+                "external import acquired directly from GENERAL and its external/foreign queue family"
+            );
+            assert_eq!(after_copy(external).1, external);
+            let rel = release(vk::Image::from_raw(0x10), 3, external);
+            assert_eq!(rel.src_queue_family_index, 3);
+            assert_eq!(rel.dst_queue_family_index, external);
+            assert_eq!(rel.new_layout.as_raw(), vk::ImageLayout::GENERAL.as_raw());
+        }
         assert_eq!(
             families(acquire(vk::QUEUE_FAMILY_IGNORED, vk::ImageLayout::UNDEFINED, 3)),
             (vk::ImageLayout::UNDEFINED.as_raw(), vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED),
@@ -653,5 +744,79 @@ mod acquire_tests {
             all,
             "a decode image: its decode access changes nothing"
         );
+    }
+
+    #[test]
+    fn other_sampling_held_checks_both_other_modes_on_every_transition() {
+        assert!(!other_sampling_held(SamplingMode::Vaapi, 2, 0, 0));
+        assert!(other_sampling_held(SamplingMode::Vaapi, 0, 1, 0));
+        assert!(other_sampling_held(SamplingMode::Vaapi, 0, 0, 1));
+
+        assert!(!other_sampling_held(SamplingMode::FfmpegVulkan, 0, 2, 0));
+        assert!(other_sampling_held(SamplingMode::FfmpegVulkan, 1, 0, 0));
+        assert!(other_sampling_held(SamplingMode::FfmpegVulkan, 0, 0, 1));
+
+        assert!(!other_sampling_held(SamplingMode::NativeVulkan, 0, 0, 2));
+        assert!(other_sampling_held(SamplingMode::NativeVulkan, 1, 0, 0));
+        assert!(other_sampling_held(SamplingMode::NativeVulkan, 0, 1, 0));
+    }
+
+    #[test]
+    fn sampled_releases_picture_immediately_when_finished_without_wait_wraparound() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct Token(Arc<AtomicUsize>);
+        impl Drop for Token {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        struct FenceGpu {
+            finished_slots: [bool; 3],
+        }
+        impl SampleGpu for FenceGpu {
+            fn flush(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn wait(&mut self, slot: usize) -> Result<(), String> {
+                self.finished_slots[slot] = true;
+                Ok(())
+            }
+            fn finished(&self, slot: usize) -> bool {
+                self.finished_slots[slot]
+            }
+            fn acquire(&mut self, _slot: usize) -> Result<(), String> {
+                Ok(())
+            }
+            fn release(&mut self, slot: usize) -> Result<(), String> {
+                self.finished_slots[slot] = false;
+                Ok(())
+            }
+        }
+
+        let dropped_0 = Arc::new(AtomicUsize::new(0));
+        let mut gpu = FenceGpu {
+            finished_slots: [true, true, true],
+        };
+        let mut sampled = Sampled::new(3);
+        sampled
+            .show(&mut gpu, Arc::new(Token(dropped_0.clone())))
+            .unwrap();
+        // Frame 1 replaces frame 0 on slot 0 (which hasn't finished releasing yet).
+        sampled
+            .show(&mut gpu, Arc::new(Token(Arc::new(AtomicUsize::new(0)))))
+            .unwrap();
+        assert_eq!(dropped_0.load(Ordering::Relaxed), 0);
+        // Mark slot 0's release finished before slot 0 wraps around: showing on slot 2
+        // runs collect(), dropping frame 0 immediately without waiting for slot 0's wrap.
+        gpu.finished_slots[0] = true;
+        sampled
+            .show(&mut gpu, Arc::new(Token(Arc::new(AtomicUsize::new(0)))))
+            .unwrap();
+        assert_eq!(dropped_0.load(Ordering::Relaxed), 1);
+        sampled.finish(&mut gpu).unwrap();
+        assert_eq!(sampled.held(), 0);
     }
 }

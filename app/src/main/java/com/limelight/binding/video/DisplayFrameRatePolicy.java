@@ -14,6 +14,10 @@ import com.limelight.nvstream.jni.NightjarPolicyJni;
 
 import java.util.List;
 
+/**
+ * Display refresh-rate, Android ARR/VRR eligibility, content-rate voting, and window display-mode
+ * selection policy backed by {@link NightjarPolicyJni}.
+ */
 public final class DisplayFrameRatePolicy {
     public static boolean useAdaptiveRefreshRate(int sdk, boolean vrr, boolean arrSupported) {
         return NightjarPolicyJni.displayIntGate(0, sdk, arrSupported ? 1 : 0, 0, 0, 0, 0, vrr, 0f) == 1;
@@ -26,20 +30,34 @@ public final class DisplayFrameRatePolicy {
     @VisibleForTesting
     public static Boolean arrScreenOverride;
 
+    public static boolean arrDisplay(Display display) {
+        if (arrScreenOverride != null) return arrScreenOverride;
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA
+                && display != null && display.hasArrSupport();
+    }
+
     public static boolean arrScreen(Context context) {
         if (arrScreenOverride != null) return arrScreenOverride;
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) return false;
-        Display display = com.limelight.preferences.PreferenceConfiguration.defaultDisplay(context);
-        return display != null && display.hasArrSupport();
+        Display display = com.limelight.preferences.PreferenceConfiguration.activeDisplay(context);
+        if (display == null) {
+            display = com.limelight.preferences.PreferenceConfiguration.defaultDisplay(context);
+        }
+        return arrDisplay(display);
     }
 
     public static boolean adaptiveInUse(boolean arrSupported, boolean vrr, boolean arrFixedTiming) {
-        return NightjarPolicyJni.displayBoolGate(0, 0, arrSupported, vrr, arrFixedTiming, false, false, false);
+        return arrSupported && (vrr || !arrFixedTiming);
     }
 
     public static boolean vrrOffered(Context context) {
         if (vrrOfferedOverride != null) return vrrOfferedOverride;
-        return true;
+        return arrScreen(context);
+    }
+
+    /** Whether VRR can activate for the specific video output display (e.g. external presentation vs handset). */
+    public static boolean vrrOfferedForDisplay(Display display) {
+        if (vrrOfferedOverride != null) return vrrOfferedOverride;
+        return arrDisplay(display);
     }
 
     public enum ArrState {

@@ -166,8 +166,7 @@ impl App {
                     plan.confirm_replace = true;
                     self.refresh_plan(&mut plan);
                     let stopping = self.take_stopping();
-                    self.attempts
-                        .begin(Connecting::start(*plan, self.waker.clone(), stopping));
+                    self.begin_attempt(Connecting::start(*plan, self.waker.clone(), stopping));
                 }
             }
             Command::Pair(host) => {
@@ -417,7 +416,7 @@ impl App {
                             .kind(&self.launcher.profiles.home_wifi),
                     ),
                 );
-                let (_, _, fps, bitrate) = stream::stream_mode(&settings, display_of(self.window));
+                let (_, _, fps, bitrate) = stream::stream_mode(&settings, stream_display_of(self.window));
                 self.network_test = Some(network_test::Test::start(
                     id,
                     client,
@@ -528,7 +527,7 @@ impl App {
                     Hardware::D3d11(_) => "Direct3D 11",
                     Hardware::Auto(..) => "automatic",
                     Hardware::Vaapi => "VA-API",
-                    #[cfg(any(target_os = "macos", target_os = "ios"))]
+                    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
                     Hardware::VideoToolbox => "VideoToolbox",
                     Hardware::Vulkan(_) => "Vulkan video",
                     Hardware::Cuda => "NVDEC",
@@ -542,7 +541,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 match logfile::logs_dir().and_then(|dir| logfile::write_report(&dir, &header)) {
                     Ok(report_path) => {
                         self.launcher.toast(tr("Problem report saved."));
-                        #[cfg(target_os = "ios")]
+                        #[cfg(any(target_os = "ios", target_os = "tvos"))]
                         {
                             let ui_win = crate::ios_bridge::uikit_window(self.window);
                             if !crate::ios_bridge::share_file(ui_win, &report_path) {
@@ -552,7 +551,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                                 );
                             }
                         }
-                        #[cfg(not(target_os = "ios"))]
+                        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
                         {
                             let _ = report_path;
                             if let Err(e) = logfile::open_folder() {
@@ -605,6 +604,67 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     Err(e) => self
                         .launcher
                         .message(tr("Could not save HDR calibration"), e.to_string()),
+                }
+            }
+            Command::ImportColorLut {
+                display_id,
+                display_name,
+                kind,
+            } => {
+                if !cfg!(any(target_os = "ios", target_os = "tvos"))
+                    && self.color_lut_file.is_none()
+                    && !display_id.trim().is_empty()
+                {
+                    self.launcher.color_lut_error = None;
+                    self.color_lut_file = Some((
+                        kind,
+                        display_id,
+                        display_name,
+                        sdl::choose_cube_file(self.window),
+                    ));
+                }
+            }
+            Command::SetColorLutEnabled {
+                display_id,
+                kind,
+                enabled,
+            } => {
+                if display_id.trim().is_empty() {
+                    return;
+                }
+                self.launcher.color_lut_error = None;
+                let mut next = self.launcher.color_lut_store.clone();
+                if next.set_enabled(&display_id, kind, enabled) {
+                    match self.store.save_color_luts(&next) {
+                        Ok(()) => {
+                            self.launcher.color_lut_store = next;
+                            self.sync_color_lut_status();
+                        }
+                        Err(e) => {
+                            self.launcher.color_lut_error =
+                                Some(trf("Could not save 3D LUT settings: {}", &[&e]));
+                        }
+                    }
+                }
+            }
+            Command::RemoveColorLut { display_id, kind } => {
+                if display_id.trim().is_empty() {
+                    return;
+                }
+                self.launcher.color_lut_error = None;
+                let mut next = self.launcher.color_lut_store.clone();
+                if next.remove_slot(&display_id, kind) {
+                    match self.store.save_color_luts(&next) {
+                        Ok(()) => {
+                            self.launcher.color_lut_store = next;
+                            self.sync_color_lut_status();
+                            self.launcher.toast(tr("3D LUT removed."));
+                        }
+                        Err(e) => {
+                            self.launcher.color_lut_error =
+                                Some(trf("Could not save 3D LUT settings: {}", &[&e]));
+                        }
+                    }
                 }
             }
             // Android's Export latency CSV: the last stream's file, saved where the dialog says.
@@ -736,6 +796,14 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
             Command::OpenWebUi(url) => {
                 if let Some((title, body)) = host_page::open_web_ui(&url, sdl::open_url) {
                     self.launcher.message(title, body);
+                }
+            }
+            // No browser to open a guide in (an Apple TV): Nightjar's own Help says the same.
+            Command::OpenGuide(_) if !nightjar_desktop_ui::device::HAS_BROWSER => {
+                let mut more = Vec::new();
+                self.launcher.open_help(&mut more);
+                for next in more {
+                    self.command(next);
                 }
             }
             Command::OpenGuide(page) => {

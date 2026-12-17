@@ -1,5 +1,6 @@
 package com.limelight.binding.video;
 
+import java.lang.reflect.Method;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -533,6 +534,25 @@ final class MediaCodecCapabilities {
         return false;
     }
 
+    private static final class SystemPropertiesHolder {
+        static final Method GET;
+        static final Throwable ERROR;
+
+        static {
+            Method method = null;
+            Throwable error = null;
+            try {
+                // SystemProperties is hidden but readable; the native renderer reads its switches the same way.
+                method = Class.forName("android.os.SystemProperties")
+                        .getMethod("get", String.class, String.class);
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                error = e;
+            }
+            GET = method;
+            ERROR = error;
+        }
+    }
+
     /**
      * A decoder switch for A/B runs: adb shell setprop debug.nightjar.&lt;name&gt; 1 (or 0) before a
      * stream, read once when the stream starts. Unset, or anything but 0 and 1, is
@@ -540,11 +560,15 @@ final class MediaCodecCapabilities {
      */
     static boolean debugSwitch(String name, boolean defaultValue) {
         String property = "debug.nightjar." + name;
+        Method get = SystemPropertiesHolder.GET;
+        if (get == null) {
+            LimeLog.warning("Cannot read " + property + ", using " + (defaultValue ? 1 : 0)
+                    + ": " + SystemPropertiesHolder.ERROR);
+            return defaultValue;
+        }
         String value;
         try {
-            // SystemProperties is hidden but readable; the native renderer reads its switches the same way.
-            value = (String) Class.forName("android.os.SystemProperties")
-                    .getMethod("get", String.class, String.class).invoke(null, property, "");
+            value = (String) get.invoke(null, property, "");
         } catch (ReflectiveOperationException | RuntimeException e) {
             LimeLog.warning("Cannot read " + property + ", using " + (defaultValue ? 1 : 0) + ": " + e);
             return defaultValue;

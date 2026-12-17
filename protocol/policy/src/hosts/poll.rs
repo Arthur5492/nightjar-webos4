@@ -278,7 +278,8 @@ const INTERNAL_DNS_SUFFIXES: &[&str] = &[
     ".localdomain",
 ];
 
-fn is_wan_address(address: &str) -> bool {
+/// Whether a stored address is a public IP or an external DNS name.
+pub fn is_wan_address(address: &str) -> bool {
     let trimmed = address.trim();
     if trimmed.is_empty() {
         return false;

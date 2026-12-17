@@ -359,6 +359,31 @@ final class ActionSheetRows {
         return button;
     }
 
+    static int spacing(Context context) {
+        return Math.round(8 * context.getResources().getDisplayMetrics().density);
+    }
+
+    static boolean isTelevision(Context context) {
+        return (context.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_TYPE_MASK)
+                == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
+    }
+
+    static TextView addSection(Context context, android.view.ViewGroup parent, int title, int spacing, boolean compact) {
+        TextView heading = sectionHeading(context, context.getText(title), spacing, compact);
+        parent.addView(heading);
+        return heading;
+    }
+
+    static MaterialButton addAction(Context context, android.view.ViewGroup parent, int icon, CharSequence label,
+                                    int spacing, boolean television) {
+        return addAction(context, parent, icon, label, com.google.android.material.R.attr.colorOnSurface,
+                com.google.android.material.R.attr.colorOnSurfaceVariant, spacing, television);
+    }
+
+    static void setActionText(Context context, MaterialButton action, CharSequence label, CharSequence note) {
+        action.setText(withNote(context, label, note));
+    }
+
     static TextView sectionHeading(Context context, CharSequence title, int spacing, boolean compact) {
         TextView heading = new TextView(context);
         heading.setText(title);

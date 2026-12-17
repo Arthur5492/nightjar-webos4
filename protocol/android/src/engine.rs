@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use nightjar_core::control::ClientMessage;
@@ -96,6 +96,60 @@ impl CaptureLatencyState {
     }
 }
 
+/// Serializes phase-lock report collection, dispatch, reset, and explicit VRR/ARR release so a
+/// concurrent flush can never transmit an obsolete report after `Report::RELEASE`. Locked before
+/// `ENGINE.session` when both are held (same lock order as `clipboard`).
+#[derive(Default)]
+struct PhaseLockState {
+    reports: PhaseLockReports,
+    reported: bool,
+}
+
+impl PhaseLockState {
+    fn reset(&mut self) {
+        self.reports.reset();
+    }
+
+    fn clear_all(&mut self) {
+        self.reports.reset();
+        self.reported = false;
+    }
+
+    fn flush_with(
+        &mut self,
+        now_ms: u64,
+        mut send_fn: impl FnMut(ClientMessage) -> bool,
+    ) -> bool {
+        let Some(report) = self.reports.take(now_ms) else {
+            return false;
+        };
+        if send_fn(ClientMessage::PhaseLockReport(report)) {
+            self.reported = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_with(
+        &mut self,
+        supported: bool,
+        mut send_fn: impl FnMut(ClientMessage) -> bool,
+    ) -> bool {
+        self.reports.reset();
+        if supported
+            && self.reported
+            && send_fn(ClientMessage::PhaseLockReport(
+                rubylight_protocol::phase_lock::Report::RELEASE,
+            ))
+        {
+            self.reported = false;
+            return true;
+        }
+        false
+    }
+}
+
 struct Engine {
     /// Held only for one short call (a query, a send, microphone). Stop takes the session out
     /// before tearing it down, so callbacks that query it while threads join cannot deadlock.
@@ -115,7 +169,7 @@ struct Engine {
     /// session and active id move together with stop's clear — never interleaved.
     publish: Mutex<()>,
     interrupt: Mutex<Interrupt>,
-    phase_lock: Mutex<PhaseLockReports>,
+    phase_lock: Mutex<PhaseLockState>,
     phase_lock_lead_us: AtomicI32,
     microphone: Mutex<Option<Microphone>>,
     microphone_state: AtomicI32,
@@ -155,7 +209,10 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| Engine {
     stop_generation: AtomicU64::new(0),
     publish: Mutex::new(()),
     interrupt: Mutex::new(Interrupt::default()),
-    phase_lock: Mutex::new(PhaseLockReports::default()),
+    phase_lock: Mutex::new(PhaseLockState {
+        reports: PhaseLockReports::default(),
+        reported: false,
+    }),
     phase_lock_lead_us: AtomicI32::new(i32::MIN),
     microphone: Mutex::new(None),
     microphone_state: AtomicI32::new(MIC_STATE_OFF),
@@ -196,10 +253,7 @@ pub fn with_session<R>(default: R, f: impl FnOnce(&Session) -> R) -> R {
 
 /// Runs `f` on the running session's input queue under a shared read lock without taking
 /// `ENGINE.session`, or returns `default` without an active stream.
-pub fn with_input<R>(
-    default: R,
-    f: impl FnOnce(&mut nightjar_core::input::InputQueue) -> R,
-) -> R {
+pub fn with_input<R>(default: R, f: impl FnOnce(&mut nightjar_core::input::InputQueue) -> R) -> R {
     let guard = ENGINE.input.read().unwrap_or_else(|p| p.into_inner());
     match guard.as_ref() {
         Some((_, handle)) => handle.input(f),
@@ -293,7 +347,7 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
     // Captured after that stop: any stop from here on bumps the generation, and the
     // publish below refuses (and stops the just-started session) when it moved.
     let start_generation = ENGINE.stop_generation.load(Ordering::SeqCst);
-    *lock(&ENGINE.phase_lock) = PhaseLockReports::default();
+    lock(&ENGINE.phase_lock).clear_all();
     ENGINE.phase_lock_lead_us.store(i32::MIN, Ordering::SeqCst);
     *lock(&ENGINE.microphone) = None;
     ENGINE
@@ -323,6 +377,9 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
     let controller_identity = params.controller_identity;
     let pen_barrel_roll = params.pen_barrel_roll;
     let audio_passthrough = params.config.stream.audio_passthrough;
+    // Bound right after the session starts, so per-packet audio reads take the session's
+    // lock-free gauge instead of `ENGINE.audio_gauges`.
+    let audio_gauges_slot = Arc::new(OnceLock::new());
     let id = ENGINE.sessions.fetch_add(1, Ordering::SeqCst) + 1;
     let events = Arc::new(Events::new(Arc::clone(&bridge), id));
     platform::info(&format!(
@@ -341,7 +398,11 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
             params.early_records,
             params.codec_direct,
         )),
-        Box::new(Audio::new(Arc::clone(&bridge), audio_passthrough)),
+        Box::new(Audio::new(
+            Arc::clone(&bridge),
+            audio_passthrough,
+            Arc::clone(&audio_gauges_slot),
+        )),
         events.clone(),
         &interrupt,
     ) {
@@ -363,6 +424,8 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
         }
     };
 
+    let gauges = session.audio_gauges();
+    let _ = audio_gauges_slot.set(gauges.clone());
     let outcome = session.outcome();
     let query_quick_suspend = should_query_quick_suspend(&outcome.host_control_messages);
     platform::info(&format!(
@@ -411,7 +474,7 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
     session.input(|q| q.set_pen_barrel_roll(pen_barrel_roll && outcome.host_pen_barrel_roll));
     let input_handle = session.input_handle();
     *lock(&ENGINE.video_gauges) = session.video_gauges();
-    *lock(&ENGINE.audio_gauges) = Some(session.audio_gauges());
+    *lock(&ENGINE.audio_gauges) = Some(gauges);
     // One publish, under the lock `stop` clears under: `stop` either lands wholly before
     // this (the generation moved, and the just-started session is stopped here instead
     // of being orphaned live) or wholly after it (and takes this session out itself).
@@ -563,21 +626,30 @@ pub fn report_frame_slack(slack_ns: i64, period_ns: i64) -> bool {
     if !ENGINE.phase_lock_supported.load(Ordering::SeqCst) {
         return false;
     }
-    let mut reports = lock(&ENGINE.phase_lock);
-    let ready = reports.push(slack_ns, period_ns, now_ms());
-    if ready {
-        ENGINE
-            .phase_lock_lead_us
-            .store(reports.lead_us(), Ordering::SeqCst);
+    let mut state = lock(&ENGINE.phase_lock);
+    let ready = state.reports.push(slack_ns, period_ns, now_ms());
+    let lead = state.reports.lead_us();
+    if ready || lead == i32::MIN {
+        ENGINE.phase_lock_lead_us.store(lead, Ordering::SeqCst);
     }
     ready
 }
 
+pub fn reset_phase_lock() {
+    lock(&ENGINE.phase_lock).reset();
+    ENGINE.phase_lock_lead_us.store(i32::MIN, Ordering::SeqCst);
+}
+
+pub fn release_phase_lock() {
+    let mut state = lock(&ENGINE.phase_lock);
+    ENGINE.phase_lock_lead_us.store(i32::MIN, Ordering::SeqCst);
+    let supported = ENGINE.phase_lock_supported.load(Ordering::SeqCst);
+    state.release_with(supported, send);
+}
+
 pub fn flush_phase_lock_report() {
-    let report = lock(&ENGINE.phase_lock).take(now_ms());
-    if let Some(report) = report {
-        send(ClientMessage::PhaseLockReport(report));
-    }
+    let mut state = lock(&ENGINE.phase_lock);
+    state.flush_with(now_ms(), send);
 }
 
 pub fn phase_lock_lead_us() -> i32 {
@@ -883,8 +955,7 @@ pub fn record_frame_capture_host_us(
 /// Sends a clock-sync (`0x5537`) or capture-clock (`0x5510`) probe if one is due.
 pub fn tick_capture_clock_probe() -> bool {
     let now_us = platform::monotonic_us();
-    let supports_clock_sync =
-        host_supports(rubylight_protocol::control::CLOCK_SYNC_MESSAGE_TYPE);
+    let supports_clock_sync = host_supports(rubylight_protocol::control::CLOCK_SYNC_MESSAGE_TYPE);
     if supports_clock_sync {
         let should_send = {
             let mut state = lock(&ENGINE.capture_latency);
@@ -926,9 +997,12 @@ pub fn capture_latency_record_submit(frame_number: u32, submit_us: u64) {
     let Some(estimate) = state.clock.estimate(now_us, host_capture_us) else {
         return;
     };
-    state
-        .tracker
-        .record_submit(Some(u64::from(frame_number)), submit_us, host_capture_us, estimate);
+    state.tracker.record_submit(
+        Some(u64::from(frame_number)),
+        submit_us,
+        host_capture_us,
+        estimate,
+    );
 }
 
 /// Records display confirmation for `frame_number` at `display_us` (`CLOCK_MONOTONIC` microseconds).

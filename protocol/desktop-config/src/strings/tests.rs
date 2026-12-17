@@ -84,6 +84,8 @@ fn literal(text: &str) -> Option<(String, usize)> {
     while let Some((at, c)) = chars.next() {
         match c {
             '"' => return Some((out, at + 1)),
+            // Rust folds CRLF in source into LF. Keep offsets in the original bytes.
+            '\r' if text.as_bytes().get(at + 1) == Some(&b'\n') => {}
             '\\' => match chars.next()?.1 {
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
@@ -330,8 +332,10 @@ fn marked() -> Vec<Marked> {
 #[test]
 fn literal_reader_handles_escapes_and_line_joins() {
     assert_eq!(literal("\"a\\nb\" rest").unwrap().0, "a\nb");
+    assert_eq!(literal("\"a\r\nb\" rest").unwrap(), ("a\nb".to_owned(), 6));
     assert_eq!(literal("\"say \\\"hi\\\"\"").unwrap().0, "say \"hi\"");
     assert_eq!(literal("\"one \\\n      two\"").unwrap().0, "one two");
+    assert_eq!(literal("\"one \\\r\n      two\"").unwrap().0, "one two");
     assert_eq!(literal("\"\\u{b7}\"").unwrap().0, "\u{b7}");
 }
 

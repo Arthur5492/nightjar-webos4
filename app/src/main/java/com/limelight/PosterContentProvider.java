@@ -27,6 +27,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.List;
 
+/**
+ * Read-only {@link ContentProvider} serving cached box art and generated title posters for
+ * Android TV channels and launchers.
+ */
 public class PosterContentProvider extends ContentProvider {
 
 
@@ -45,7 +49,7 @@ public class PosterContentProvider extends ContentProvider {
 
     static {
         sUriMatcher = new UriMatcher(UriMatcher.NO_MATCH);
-        sUriMatcher.addURI(AUTHORITY, BOXART_PATH, BOXART_URI_ID);
+        sUriMatcher.addURI(AUTHORITY, BOXART_PATH + "/*/*", BOXART_URI_ID);
     }
 
     @Override
@@ -54,8 +58,7 @@ public class PosterContentProvider extends ContentProvider {
         if (match == BOXART_URI_ID) {
             return openBoxArtFile(uri, mode);
         }
-        return openBoxArtFile(uri, mode);
-
+        throw new FileNotFoundException("Unsupported URI: " + uri);
     }
 
     public ParcelFileDescriptor openBoxArtFile(Uri uri, String mode) throws FileNotFoundException {

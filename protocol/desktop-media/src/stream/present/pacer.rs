@@ -3,6 +3,7 @@
 //! for their turn.
 
 use super::*;
+use nightjar_policy::video_pacing;
 
 #[path = "skipped_picture.rs"]
 mod skipped_picture;
@@ -433,6 +434,9 @@ pub struct Pending {
     /// (so retrying a refused `skipped_picture` presents directly without re-uploading a
     /// consumed `GpuPlanes` `Lease` or `Picture::Taken`).
     pub uploaded: bool,
+    /// True once this picture's readiness was already fed to `stream::phase::Phase` so a
+    /// refused `skipped_picture` retry never double-samples the same frame.
+    pub phase_sampled: bool,
 }
 
 pub struct Pacer {
@@ -463,15 +467,16 @@ pub struct Pacer {
     clock_on_grid: bool,
     /// One frame of the stream (`frame_us`).
     frame_us: u64,
+    fps_millihz: i32,
     /// The FPS limit's last present slot.
     last_slot_us: Option<u64>,
-    /// Last time Balanced took a newest frame for presentation (paces faster displays when
-    /// fractional V-Sync hold is not already spacing turns).
-    last_balanced_take_us: Option<u64>,
+    /// Next stream tick, before rounding to the nearest display refresh. Zero starts a new grid.
+    next_balanced_ns: i64,
     /// Refreshes each V-Sync picture is held on the display (fractional V-Sync, 1 when off).
     held_refreshes: u32,
     /// Frames waiting in the decode queue as the next picture is accepted.
     decode_queue: usize,
+    decode_queue_observed: bool,
 }
 
 impl Pacer {
@@ -499,10 +504,12 @@ impl Pacer {
             min_interval_us,
             clock_on_grid: false,
             frame_us: frame_us(60),
+            fps_millihz: 60_000,
             last_slot_us: None,
-            last_balanced_take_us: None,
+            next_balanced_ns: 0,
             held_refreshes: 1,
             decode_queue: 0,
+            decode_queue_observed: false,
         }
     }
 
@@ -512,12 +519,22 @@ impl Pacer {
     /// (`PresentClock::schedule_queued`).
     pub fn set_decode_queue(&mut self, queued: usize) {
         self.decode_queue = queued;
+        self.decode_queue_observed = false;
+    }
+
+    /// Records one observation of the compressed decode queue for an entire drained render batch
+    /// so draining multiple pictures after a render-thread stall does not count one queue sample
+    /// multiple times toward `BEHIND_AFTER_FRAMES`.
+    pub fn observe_decode_queue(&mut self, queued: usize) {
+        self.decode_queue = queued;
+        self.decode_queue_observed = true;
+        self.clock.observe_decode_queue(queued);
     }
 
     /// The frame pacing setting and the stream's frame rate, for V-Sync.
     pub fn with_frame_pacing(mut self, frame_pacing: FramePacing, fps: u32) -> Self {
         self.frame_pacing = frame_pacing;
-        self.frame_us = frame_us(fps);
+        self.set_fps(fps);
         self
     }
 
@@ -594,6 +611,9 @@ impl Pacer {
 
     /// Updates the display's shortest refresh interval (µs) after a display change.
     pub fn set_min_interval_us(&mut self, min_interval_us: i64) {
+        if self.min_interval_us != min_interval_us {
+            self.next_balanced_ns = 0;
+        }
         self.min_interval_us = min_interval_us;
         self.clock.set_min_interval_us(min_interval_us);
     }
@@ -602,7 +622,7 @@ impl Pacer {
     pub fn set_held_refreshes(&mut self, refreshes: u32) {
         let clamped = refreshes.max(1);
         if clamped > 1 {
-            self.last_balanced_take_us = None;
+            self.next_balanced_ns = 0;
         }
         self.held_refreshes = clamped;
     }
@@ -622,23 +642,26 @@ impl Pacer {
         }
     }
 
-    /// Next cadence gate for Balanced pacing when the display refreshes faster than the stream and
-    /// fractional V-Sync (`held_refreshes > 1`) is not already spacing turns (e.g. 60 fps on 90/144
-    /// Hz, or when display flip timestamps are unavailable): holds early frames up to one stream
-    /// turn minus half a refresh while letting newer frames replace waiting ones.
-    fn balanced_due_at(&self) -> Option<u64> {
-        if !self.paced(FramePacing::Balanced)
-            || self.keeps_every_picture()
-            || self.held_refreshes > 1
-        {
-            return None;
-        }
+    /// Balanced uses the stream clock on faster displays when fractional V-Sync is not
+    /// already spacing turns (e.g. 60 fps on 90/144 Hz, or without flip timestamps).
+    fn balanced_on_clock(&self) -> bool {
         let refresh_us = self.min_interval_us.max(0) as u64;
-        if refresh_us == 0 || self.frame_us.saturating_mul(100) <= refresh_us.saturating_mul(102) {
+        self.paced(FramePacing::Balanced)
+            && !self.keeps_every_picture()
+            && self.held_refreshes == 1
+            && refresh_us > 0
+            && self.frame_us.saturating_mul(100) > refresh_us.saturating_mul(102)
+    }
+
+    fn balanced_due_at(&self) -> Option<u64> {
+        if self.next_balanced_ns == 0 || !self.balanced_on_clock() {
             return None;
         }
-        let step_us = self.frame_us.saturating_sub(refresh_us / 2);
-        self.last_balanced_take_us.map(|last| last.saturating_add(step_us))
+        let from = video_pacing::frame_due_from_ns(
+            self.next_balanced_ns,
+            self.min_interval_us.saturating_mul(1000),
+        );
+        Some(from.max(0) as u64 / 1000)
     }
 
     /// One frame of the stream.
@@ -648,7 +671,22 @@ impl Pacer {
 
     /// The stream's frame rate changed.
     pub fn set_fps(&mut self, fps: u32) {
-        self.frame_us = frame_us(fps);
+        self.set_fps_millihz(fps.saturating_mul(1000));
+    }
+
+    /// Keep a fractional rate across a live stream change, e.g. 59.94 fps.
+    pub fn set_fps_millihz(&mut self, fps_millihz: u32) {
+        let rate = fps_millihz.clamp(
+            video_pacing::MIN_FPS_MILLI_HZ as u32,
+            video_pacing::MAX_FPS_MILLI_HZ as u32,
+        ) as i32;
+        if self.fps_millihz != rate {
+            self.next_balanced_ns = 0;
+            self.last_slot_us = None;
+            self.fps_millihz = rate;
+            self.frame_us =
+                (1_000_000_000 / rate as u64).min(nightjar_policy::vsync::MAX_QUEUED_FRAME_US);
+        }
     }
 
     /// Whether the frame pacing setting shapes this stream's presents now.
@@ -674,12 +712,19 @@ impl Pacer {
             // round: the clock forgets the frames it saw (its clock sync stays).
             self.clock.reset();
             self.clock_on_grid = self.host_grid();
+            if self.decode_queue_observed {
+                self.clock.observe_decode_queue(self.decode_queue);
+            }
         }
         let (present_us, hold_us, late) = match self.mode {
             PacingMode::HostTimes => {
-                let s =
+                let s = if self.decode_queue_observed {
+                    let behind = self.clock.is_decoder_behind();
+                    self.clock.schedule_with_behind(decoded.rtp, decoded.ready_us, behind)
+                } else {
                     self.clock
-                        .schedule_queued(decoded.rtp, decoded.ready_us, self.decode_queue);
+                        .schedule_queued(decoded.rtp, decoded.ready_us, self.decode_queue)
+                };
                 (s.present_us, s.hold_us, s.late)
             }
             _ if self.host_grid() => self.schedule_on_grid(&decoded),
@@ -695,6 +740,7 @@ impl Pacer {
             hold_us,
             late,
             uploaded: false,
+            phase_sampled: false,
         });
     }
 
@@ -708,15 +754,24 @@ impl Pacer {
         let ready = decoded.ready_us + deadline;
         let (release_us, hold_us, late) = match self.grid {
             Some(grid) => {
-                let s =
+                let s = if self.decode_queue_observed {
+                    let behind = self.clock.is_decoder_behind();
                     self.clock
-                        .schedule_on_grid_queued(decoded.rtp, ready, grid, self.decode_queue);
+                        .schedule_on_grid_with_behind(decoded.rtp, ready, grid, behind)
+                } else {
+                    self.clock
+                        .schedule_on_grid_queued(decoded.rtp, ready, grid, self.decode_queue)
+                };
                 (s.release_us, s.hold_us, s.late)
             }
             None => {
-                let s = self
-                    .clock
-                    .schedule_queued(decoded.rtp, ready, self.decode_queue);
+                let s = if self.decode_queue_observed {
+                    let behind = self.clock.is_decoder_behind();
+                    self.clock.schedule_with_behind(decoded.rtp, ready, behind)
+                } else {
+                    self.clock
+                        .schedule_queued(decoded.rtp, ready, self.decode_queue)
+                };
                 (s.present_us, s.hold_us, s.late)
             }
         };
@@ -772,8 +827,14 @@ impl Pacer {
             chosen = pending.pop_front();
         }
         drop(pending);
-        if chosen.is_some() && self.paced(FramePacing::Balanced) {
-            self.last_balanced_take_us = Some(now_us);
+        if chosen.is_some() && self.balanced_on_clock() {
+            self.next_balanced_ns = video_pacing::next_frame_time_ns_for_vsync(
+                self.next_balanced_ns,
+                (now_us as i64).saturating_mul(1000),
+                self.min_interval_us.saturating_mul(1000),
+                self.fps_millihz,
+            )
+            .unwrap_or(0);
         }
         (chosen, dropped)
     }

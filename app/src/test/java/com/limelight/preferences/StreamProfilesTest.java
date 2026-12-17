@@ -263,4 +263,59 @@ public class StreamProfilesTest {
         assertEquals(5000, PreferenceConfiguration.mobileBitrateLimit("5000"));
         assertEquals(HostStreamProfile.MAX_BITRATE_KBPS, PreferenceConfiguration.mobileBitrateLimit("99999999"));
     }
+
+    @Test
+    public void switchingProfilesAndScreensAppliesVulkanRenderWithoutChangingGlobalDefault() {
+        PreferenceConfiguration.readPreferences(app);
+        SharedPreferences main = PreferenceManager.getDefaultSharedPreferences(app);
+        main.edit()
+                .putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false)
+                .putString(PreferenceConfiguration.UPSCALING_PREF_STRING, "fsr1")
+                .commit();
+        String tv = StreamProfiles.create(app, "TV", values("v2;vulkan_render=true;res=2560x1440;refresh=6000"));
+        String tablet = StreamProfiles.create(app, "Tablet", values("v2;bitrate=80000"));
+        StreamScreen tvScreen = StreamScreen.external("Xiaomi TV");
+        StreamProfiles.keepForScreen(app, tvScreen, tv);
+        StreamProfiles.keepForScreen(app, StreamScreen.builtIn(), tablet);
+
+        // Docked to TV: screen profile enables Vulkan without mutating global checkbox_vulkan_render.
+        PreferenceConfiguration docked = PreferenceConfiguration.readPreferences(app, "pc",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "game", 1,
+                StreamLayers.Network.HOME_WIFI, tvScreen);
+        assertTrue(docked.vulkanRender);
+        assertEquals("TV", docked.layers.profileName);
+        assertFalse(main.getBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false));
+
+        // Undocked to built-in tablet screen: Tablet profile leaves vulkan_render unset -> inherits global false.
+        PreferenceConfiguration undocked = PreferenceConfiguration.readPreferences(app, "pc",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "game", 1,
+                StreamLayers.Network.HOME_WIFI, StreamScreen.builtIn());
+        assertFalse(undocked.vulkanRender);
+        assertEquals("Tablet", undocked.layers.profileName);
+        assertEquals(com.limelight.binding.video.UpscalingPolicy.Mode.FSR1, undocked.upscalingMode);
+
+        // Switching active profile manually on an unknown screen switches vulkanRender cleanly too.
+        StreamProfiles.setActive(app, tv);
+        assertTrue(PreferenceConfiguration.readPreferences(app, "pc",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "game", 1,
+                StreamLayers.Network.HOME_WIFI, null).vulkanRender);
+        StreamProfiles.setActive(app, null);
+        assertFalse(PreferenceConfiguration.readPreferences(app, "pc",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "game", 1,
+                StreamLayers.Network.HOME_WIFI, null).vulkanRender);
+
+        // Crash safety reset clears vulkan_render across named profiles, crashed PC profile, and game overrides.
+        values("v2;vulkan_render=true;host_audio=true").save(app, "pc");
+        AppStreamSettings.save(app, "pc", "game", 1, values("v2;vulkan_render=true;host_audio=true"));
+        app.getSharedPreferences("DecoderTombstone", Context.MODE_PRIVATE).edit()
+                .putString("CrashHostUuid", "pc").commit();
+        PreferenceConfiguration.resetStreamingSettings(app);
+        assertNull("Named profile vulkan_render cleared on crash reset",
+                StreamProfiles.load(app).valuesOrEmpty(tv).vulkanRender);
+        assertNull("Crashed PC profile cleared on crash reset", HostStreamProfile.load(app, "pc"));
+        HostStreamProfile gameAfter = AppStreamSettings.load(app, "pc", "game", 1);
+        assertNull("Game vulkan_render cleared on crash reset", gameAfter.vulkanRender);
+        assertEquals("Non-video game override preserved", Boolean.TRUE, gameAfter.playHostAudio);
+        app.getSharedPreferences("DecoderTombstone", Context.MODE_PRIVATE).edit().clear().commit();
+    }
 }

@@ -115,6 +115,7 @@ fn thread(run: impl FnOnce() + Send + 'static) -> Result<(), String> {
     std::thread::Builder::new().name("link-channel".into()).spawn(run).map(|_| ()).map_err(|e| e.to_string())
 }
 
+// Linux and macOS (unix): single-instance deep-link IPC over Unix domain sockets (iOS stub returns None).
 #[cfg(unix)]
 mod os {
     use super::*;
@@ -131,7 +132,7 @@ mod os {
         Some(std::env::temp_dir().join(format!("nightjar-link-{}", unsafe { libc::geteuid() })))
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub fn address() -> Option<PathBuf> {
         None
     }
@@ -142,7 +143,7 @@ mod os {
     }
 
     /// The user at the other end, as the kernel knows it.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     fn peer_user(conn: &UnixStream) -> Option<u32> {
         let (mut uid, mut gid) = (0, 0);
         // getpeereid returns the effective credentials of the connected local peer.
@@ -694,6 +695,7 @@ mod tests {
         format!(r"\\.\pipe\nightjar-link-test-{}-{tag}", std::process::id())
     }
 
+    // Linux and macOS (unix): temporary Unix domain socket path for link-channel tests.
     #[cfg(unix)]
     fn test_address(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("nightjar-link-test-{}-{tag}", std::process::id()))

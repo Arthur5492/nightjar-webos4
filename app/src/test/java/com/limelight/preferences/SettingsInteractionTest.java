@@ -443,7 +443,7 @@ public class SettingsInteractionTest {
             android.view.ViewGroup content = screen.findViewById(android.R.id.content);
             assertTrue("the TV margin is there", content.getPaddingLeft() > 0);
             android.view.View sky = content.getChildAt(0);
-            assertTrue(sky instanceof com.limelight.ui.NightSkyView);
+            assertTrue(sky instanceof com.limelight.ui.StageView);
             assertEquals("the sky runs past the margin", 0, sky.getLeft());
             assertEquals(0, sky.getTop());
             assertEquals(content.getWidth(), sky.getRight());

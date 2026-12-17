@@ -19,6 +19,9 @@ thread_local! {
     static LAUNCHER_WAKE_EVENTS: Cell<u64> = const { Cell::new(0) };
     /// True once the launcher UI has rendered at least one visible frame.
     static LAUNCHER_DRAWN_ONCE: Cell<bool> = const { Cell::new(false) };
+    /// When the launcher last drew, for [`App::hold_full_rate`].
+    #[cfg(target_os = "ios")]
+    static LAUNCHER_DREW: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Inputs deciding whether the launcher should run egui layout/paint/present on this iteration
@@ -69,6 +72,83 @@ pub(crate) const fn should_run_launcher_ui(g: LauncherUiGate) -> bool {
     real_update || animation_tick
 }
 
+/// Whether the pass egui asked for, `wait` from now, belongs to this turn of the loop. iPhone Duo's
+/// turns come `once_per_refresh`, and each looks a moment earlier after the last pass than a whole
+/// `frame`: held to the full frame it would skip to the next turn at random, and a page coasting
+/// after a flick moved by one and two refreshes in turn, which shook. There less than half a frame
+/// early is now.
+fn repaint_is_due(wait: Duration, frame: Duration, once_per_refresh: bool) -> bool {
+    if once_per_refresh { wait < frame / 2 } else { wait.is_zero() }
+}
+
+/// Maps a launcher `SDL_EVENT_KEY_DOWN` keyboard payload to its launcher hotkey action,
+/// ignoring auto-repeated key-down events so holding F11 or F12 does not toggle repeatedly.
+pub(crate) fn launcher_hotkey_action(key: &SDL_KeyboardEvent) -> Option<Action> {
+    if key.repeat {
+        return None;
+    }
+    shortcuts_runtime::key_action(Scope::Launcher, key.scancode, key.r#mod)
+}
+
+/// Visible idle launcher wakeup cadence when waiting for non-animation housekeeping.
+pub(crate) const LAUNCHER_IDLE_VISIBLE_MS: i32 = 250;
+/// Minimized or hidden-to-tray launcher wakeup ceiling (clamped down by host/nav timers).
+pub(crate) const LAUNCHER_IDLE_HIDDEN_MS: i32 = 5_000;
+/// Active busy wakeup cadence.
+pub(crate) const LAUNCHER_ACTIVE_POLL_MS: i32 = 16;
+
+/// Inputs computing the launcher's `SDL_WaitEventTimeout` budget for one iteration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LauncherTimeoutInputs {
+    pub renderer_lost: bool,
+    pub state_changed: bool,
+    pub sc26_event: bool,
+    pub busy: bool,
+    pub seen: bool,
+    pub nav_repeat_in: Option<Duration>,
+    pub repaint_in: Option<Duration>,
+    pub next_host_poll: Option<Duration>,
+}
+
+/// Computes the launcher wait timeout in milliseconds, relaxing idle minimized/tray windows up to
+/// [`LAUNCHER_IDLE_HIDDEN_MS`] (clamped by scheduled timers) and waking immediately (`0`) when
+/// background work already queued a UI update before waiting.
+pub(crate) const fn launcher_idle_timeout_ms(i: LauncherTimeoutInputs) -> i32 {
+    if i.renderer_lost || i.state_changed || i.sc26_event {
+        return 0;
+    }
+    let mut timeout = if i.busy {
+        LAUNCHER_ACTIVE_POLL_MS
+    } else if i.seen {
+        LAUNCHER_IDLE_VISIBLE_MS
+    } else {
+        LAUNCHER_IDLE_HIDDEN_MS
+    };
+    if let Some(next) = i.nav_repeat_in {
+        let ms = next.as_millis();
+        let capped = if ms > 250 { 250 } else { ms as i32 };
+        let step = capped + 1;
+        if step < timeout {
+            timeout = step;
+        }
+    }
+    if let Some(wait) = i.repaint_in {
+        let ms = wait.as_nanos().div_ceil(1_000_000);
+        let clamped = if ms > i32::MAX as u128 { i32::MAX } else { ms as i32 };
+        if clamped < timeout {
+            timeout = clamped;
+        }
+    }
+    if let Some(wait) = i.next_host_poll {
+        let ms = wait.as_nanos().div_ceil(1_000_000);
+        let clamped = if ms > i32::MAX as u128 { i32::MAX } else { ms as i32 };
+        if clamped < timeout {
+            timeout = clamped;
+        }
+    }
+    timeout
+}
+
 /// SDL events that can change whether this window's display supports HDR (`nightjar#276`):
 /// HDR state changes, display/mode changes, display hotplug, or regaining window focus (after
 /// toggling OS HDR in another window).
@@ -85,6 +165,16 @@ pub(crate) fn refreshes_hdr_display(kind: SDL_EventType) -> bool {
 }
 
 impl App {
+    /// iPhone Duo: keeps the screen at its full refresh rate while a page is under a finger, coasts or
+    /// animates (the launcher drew within the last moment), and in a stream without a display link of
+    /// its own.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn hold_full_rate(&self) {
+        let moving = LAUNCHER_DREW.with(Cell::get).is_some_and(|drew| drew.elapsed() < Duration::from_millis(500));
+        let unasked = self.streaming.as_ref().is_some_and(|(streaming, _)| !streaming.asks_for_full_rate());
+        ios_bridge::hold_full_rate(unasked || moving);
+    }
+
     /// Refreshes `launcher.hdr_display` from the single-source-of-truth display HDR probe.
     pub(crate) fn refresh_hdr_display(&mut self) {
         let capable = sdl::display_hdr_capable(self.window, self.renderer);
@@ -143,7 +233,36 @@ impl App {
                                     };
                                 }
                                 if self.streaming.is_none() && !self.attempts.is_connecting() && self.probe.is_none() {
-                                    let mut commands = Vec::new();
+                                    // Resolve the current window display BEFORE drawing modals or emitting LUT commands so
+        // mutations never race across monitor moves, and clear unknown displays immediately.
+        match screen_of(self.window) {
+            Some(screen) => {
+                if self.launcher.current_display_id != screen.id
+                    || self.launcher.current_display_name != screen.name
+                {
+                    self.launcher.current_display_id = screen.id.clone();
+                    self.launcher.current_display_name = screen.name.clone();
+                    self.launcher.profiles.screen = Some(screen);
+                    #[cfg(target_os = "linux")]
+                    crate::startup::refresh_linux_vrr_support(self.window, &mut self.launcher);
+                    self.sync_color_lut_status();
+                }
+            }
+            None => {
+                if !self.launcher.current_display_id.is_empty()
+                    || !self.launcher.current_display_name.is_empty()
+                {
+                    self.launcher.current_display_id.clear();
+                    self.launcher.current_display_name.clear();
+                    self.launcher.profiles.screen = None;
+                    self.sync_color_lut_status();
+                }
+            }
+        }
+        if matches!(self.launcher.dialog, Dialog::ColorLut) {
+            self.sync_color_lut_status();
+        }
+        let mut commands = Vec::new();
                                     self.launcher.step_destination(&self.gui.ctx, action == Action::NextTab, &mut commands);
                                     for command in commands { self.command(command); }
                                 }
@@ -247,7 +366,7 @@ impl App {
         if launcher_event_wakes_frame(event, controller_test, self.stick_nav.any_held()) {
             LAUNCHER_WAKE_EVENTS.with(|n| n.set(n.get().wrapping_add(1)));
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.take_pairing_url(event) { return; }
         log_window_hdr(event);
         self.track_visibility(event);
@@ -272,12 +391,22 @@ impl App {
             self.launcher.system_light = sdl::system_light();
             self.window_changed = true;
         }
-        if !cfg!(target_os = "ios") && (kind == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || another_display(kind)) {
+        if !cfg!(any(target_os = "ios", target_os = "tvos"))
+            && (kind == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || another_display(kind))
+        {
             window_place::set_minimum_size(self.window);
         }
         if another_display(kind) {
             self.gui.set_refresh(display_of(self.window).refresh_hz);
             self.launcher.profiles.screen = screen_of(self.window);
+        }
+        // A phone that folds (iPhone Duo) changes screens as a resize of its window: the size
+        // Settings shows follows it.
+        #[cfg(target_os = "ios")]
+        if matches!(kind, SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
+            && startup::ios_phone_panel(self.window).is_some()
+        {
+            self.launcher.display = stream_display_of(self.window);
         }
         if refreshes_hdr_display(kind) {
             if kind != SDL_EVENT_WINDOW_FOCUS_GAINED {
@@ -334,10 +463,10 @@ impl App {
                 SDL_EVENT_AUDIO_DEVICE_ADDED | SDL_EVENT_AUDIO_DEVICE_REMOVED => {
                     stream::invalidate_audio_device_cache();
                 }
-                SDL_EVENT_KEY_DOWN if !event.key.repeat && shortcuts_runtime::key_action(Scope::Launcher, event.key.scancode, event.key.r#mod) == Some(Action::Screenshot) => {
+                SDL_EVENT_KEY_DOWN if launcher_hotkey_action(&event.key) == Some(Action::Screenshot) => {
                     self.screenshot_requested = true;
                 }
-                SDL_EVENT_KEY_DOWN if shortcuts_runtime::key_action(Scope::Launcher, event.key.scancode, event.key.r#mod) == Some(Action::Fullscreen) => {
+                SDL_EVENT_KEY_DOWN if launcher_hotkey_action(&event.key) == Some(Action::Fullscreen) => {
                     let fullscreen = SDL_GetWindowFlags(self.window) & SDL_WINDOW_FULLSCREEN != 0;
                     SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
                     SDL_SetWindowFullscreen(self.window, !fullscreen);
@@ -403,6 +532,8 @@ impl App {
         self.leave_hdr_after_stream();
         #[cfg(windows)]
         self.apply_graphics_card();
+        // Drain screenshot completions that arrived before wait so toasts render immediately.
+        state_changed |= self.drain_screenshot_results();
         // Wait for input or a worker; animate the spinner while something runs.
         let busy = self.attempts.is_connecting() || self.waking.host().is_some() || self.network_launch.is_some() || self.network_test.is_some()
             || self.probe.is_some()
@@ -410,38 +541,51 @@ impl App {
             || matches!(self.launcher.dialog, Dialog::Pairing { .. })
             || self.identity.is_some() || self.autostream.is_some()
             || self.launcher.pin.as_ref().is_some_and(pin_ui::PinLock::busy);
-        let frame = Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
         // SAFETY: a live window, read on the main thread.
-        let seen = animations_seen(unsafe { SDL_GetWindowFlags(self.window) });
-        let timeout = if busy || (seen && self.launcher.settings.controllers && self.pads.has_sc26()) {
-            16
-        } else {
-            250
-        };
-        // A held direction wakes the loop for its next step.
-        let timeout = self.nav_repeat.next(Instant::now()).map_or(timeout, |next| timeout.min(next.as_millis().min(250) as i32 + 1));
-        // So does egui while it animates or settles a layout, at most once per refresh: without
-        // this, a scroll, a hover fade or an opening list moved only when the next input came.
-        // Not while nobody can see it: minimized, hidden, covered or in the background, the loop
-        // keeps its own wake for workers and input.
-        let timeout = if self.is_renderer_lost() { 0 } else if seen { self.gui.repaint_in(frame).map_or(timeout, |wait| timeout.min(ceil_ms(wait))) } else { timeout };
+        let flags_before = unsafe { SDL_GetWindowFlags(self.window) };
+        let seen = animations_seen(flags_before);
+        let shown_before = window_shown(flags_before);
+        let repaint_in = seen.then(|| {
+            let frame =
+                Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
+            self.gui.repaint_in(frame)
+        }).flatten();
+        let now = Instant::now();
+        let next_host_poll = (!self.attempts.is_connecting())
+            .then(|| self.hosts.next_poll_in(now, shown_before, self.waking.host()))
+            .flatten();
+        // SC26 events and async screenshot encodes wake SDL directly via `self.waker`, so neither
+        // needs a 16 ms active-poll clamp when the launcher is otherwise idle.
+        let timeout = launcher_idle_timeout_ms(LauncherTimeoutInputs {
+            renderer_lost: self.is_renderer_lost(),
+            state_changed,
+            sc26_event,
+            busy,
+            seen,
+            nav_repeat_in: self.nav_repeat.next(now),
+            repaint_in,
+            next_host_poll,
+        });
         let wake_before = LAUNCHER_WAKE_EVENTS.with(Cell::get);
         self.wait_launcher_events(timeout, seen);
         let sdl_event = LAUNCHER_WAKE_EVENTS.with(Cell::get) != wake_before;
         if !self.running {
             return;
         }
+        // Drain screenshot completions finishing during wait BEFORE `should_run_launcher_ui` and
+        // `gui.run()` so completion toasts appear immediately on the very next drawn frame.
+        state_changed |= self.drain_screenshot_results();
         // Before a stream this frame may start, which holds the screen itself.
         self.screen_awake.apply(Instant::now());
         // Before anything this frame launches or draws: SDL lost its device (`recover_renderer`).
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.is_renderer_lost() {
             state_changed = true;
             self.recover_renderer();
         }
         state_changed |= self.repeat_navigation();
         let had_dialog = !matches!(self.launcher.dialog, Dialog::None);
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         if let Some(scanned) = ios_bridge::take_qr_scan_result() {
             self.links.put(scanned);
             state_changed = true;
@@ -531,6 +675,36 @@ impl App {
                     self.launcher.toast(tr("Could not save the latency CSV."));
                 }
                 Err(e) => self.launcher.message(tr("File dialog unavailable"), e),
+            }
+        }
+        if let Some(result) = self.color_lut_file.as_ref().and_then(|(_, _, _, receiver)| receiver.try_recv().ok())
+            && let Some((kind, display_id, display_name, _)) = self.color_lut_file.take()
+        {
+            state_changed = true;
+            match result {
+                Ok(None) => {}
+                Ok(Some(path)) => match self.store.import_color_lut(
+                    &display_id,
+                    &display_name,
+                    kind,
+                    &path,
+                    &mut self.launcher.color_lut_store,
+                ) {
+                    Ok(slot) => {
+                        self.launcher.color_lut_error = None;
+                        self.sync_color_lut_status();
+                        self.launcher.toast(trf(
+                            "Imported 3D LUT {} ({}×{}×{}).",
+                            &[&slot.label, &slot.size, &slot.size, &slot.size],
+                        ));
+                    }
+                    Err(err) => {
+                        self.launcher.color_lut_error = Some(err);
+                    }
+                },
+                Err(err) => {
+                    self.launcher.color_lut_error = Some(err);
+                }
             }
         }
         if let Some(offers) = self.power_probe.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
@@ -872,8 +1046,11 @@ impl App {
             }
             return;
         }
-        let repaint_due = animations_seen_now
-            && self.gui.repaint_in(frame).is_some_and(|wait| wait.is_zero());
+        let repaint_due = animations_seen_now && {
+            let frame =
+                Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
+            self.gui.repaint_in(frame).is_some_and(|wait| repaint_is_due(wait, frame, ios_bridge::known_foldable()))
+        };
         if !should_run_launcher_ui(LauncherUiGate {
             shown: shown_now,
             animations_seen: animations_seen_now,
@@ -890,6 +1067,8 @@ impl App {
             return;
         }
         LAUNCHER_DRAWN_ONCE.with(|drawn| drawn.set(true));
+        #[cfg(target_os = "ios")]
+        LAUNCHER_DREW.with(|drew| drew.set(Some(Instant::now())));
 
         let launch_notice = match (&self.steamos_vrr_overlay_note, &self.dock_vrr_note) {
             (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
@@ -953,6 +1132,35 @@ impl App {
             self.launcher.hdr_calibration_notice =
                 ui::calibration_notice(hdr_active, kms::active());
         }
+        // Resolve the current window display BEFORE drawing modals or emitting LUT commands so
+        // mutations never race across monitor moves, and clear unknown displays immediately.
+        match screen_of(self.window) {
+            Some(screen) => {
+                if self.launcher.current_display_id != screen.id
+                    || self.launcher.current_display_name != screen.name
+                {
+                    self.launcher.current_display_id = screen.id.clone();
+                    self.launcher.current_display_name = screen.name.clone();
+                    self.launcher.profiles.screen = Some(screen);
+                    #[cfg(target_os = "linux")]
+                    crate::startup::refresh_linux_vrr_support(self.window, &mut self.launcher);
+                    self.sync_color_lut_status();
+                }
+            }
+            None => {
+                if !self.launcher.current_display_id.is_empty()
+                    || !self.launcher.current_display_name.is_empty()
+                {
+                    self.launcher.current_display_id.clear();
+                    self.launcher.current_display_name.clear();
+                    self.launcher.profiles.screen = None;
+                    self.sync_color_lut_status();
+                }
+            }
+        }
+        if matches!(self.launcher.dialog, Dialog::ColorLut) {
+            self.sync_color_lut_status();
+        }
         let mut commands = Vec::new();
         let launcher = &mut self.launcher;
         let hosts_view = self.hosts.ui_view();
@@ -969,10 +1177,11 @@ impl App {
             self.gui.set_over_video(true);
         }
         let ui_renderer = kms_cal_renderer.unwrap_or(self.renderer);
-        ui::safe_area::set_mobile_context(
-            &self.gui.ctx,
-            startup::mobile_context(self.window, self.gui.ctx.zoom_factor()),
-        );
+        let mut mobile = startup::mobile_context(self.window, self.gui.ctx.zoom_factor(), launcher.settings.duo_rail_right);
+        if let Some(duo) = mobile.duo.as_mut() {
+            duo.finger = launcher.input_source == crate::input_source::InputSource::None;
+        }
+        ui::safe_area::set_mobile_context(&self.gui.ctx, mobile);
         ui::feedback_hook::set_sounds_enabled(&self.gui.ctx, launcher.settings.ui_sounds);
         let output = self.gui.run(self.window, ui_renderer, |ui| {
             #[cfg(feature = "demo-library")]
@@ -1004,13 +1213,6 @@ impl App {
         if self.launcher.screen == Screen::Settings && !self.hdr_probed_for_settings {
             self.refresh_hdr_display();
             self.hdr_probed_for_settings = true;
-        }
-        if let Some(screen) = screen_of(self.window)
-            && self.launcher.current_display_id != screen.id
-        {
-            self.launcher.current_display_id = screen.id.clone();
-            self.launcher.current_display_name = screen.name.clone();
-            self.launcher.profiles.screen = Some(screen);
         }
         let calibrating_after = self.launcher.screen == Screen::HdrCalibration;
         // Before the frame's commands, so a cover it asks for is sized for this window.
@@ -1061,7 +1263,7 @@ impl App {
             if drew && !self.is_renderer_lost() {
                 #[cfg(feature = "demo-library")]
                 self.demo_drew();
-                self.take_screenshot("launcher");
+                self.capture_pending_screenshot("launcher");
                 // SAFETY: a live renderer.
                 present_failed = !unsafe { SDL_RenderPresent(self.renderer) };
                 if !present_failed {
@@ -1095,6 +1297,68 @@ impl App {
         if swapchain_switched || was_calibrating != calibrating_after || was_calibrating != now_calibrating {
             self.window_changed = true;
             self.gui.ctx.request_repaint();
+        }
+    }
+
+    /// Refreshes the active display's missing-asset flags and renderer support note for the
+    /// Color LUT modal.
+    pub(crate) fn sync_color_lut_status(&mut self) {
+        let entry = self
+            .launcher
+            .color_lut_store
+            .resolve_display(&self.launcher.current_display_id)
+            .map(|(e, _, _)| e);
+        let sdr_missing = entry
+            .and_then(|e| e.sdr.as_ref())
+            .is_some_and(|slot| !self.store.color_lut_asset_exists(&slot.file_id));
+        let hdr_missing = entry
+            .and_then(|e| e.hdr.as_ref())
+            .is_some_and(|slot| !self.store.color_lut_asset_exists(&slot.file_id));
+        self.launcher.color_lut_missing_assets = (sdr_missing, hdr_missing);
+
+        #[cfg(target_os = "linux")]
+        {
+            let renderer_name = sdl::renderer_name(self.renderer);
+            self.launcher.color_lut_renderer_note = if self.launcher.settings.renderer
+                == config::Renderer::OpenGl
+            {
+                Some(
+                    tr("3D LUT color calibration requires the GPU renderer. Set Renderer to Automatic or GPU (Vulkan).")
+                        .to_owned(),
+                )
+            } else if kms::active() && !stream::lut::can_apply_lut_on_renderer(&renderer_name) {
+                Some(
+                    tr("3D LUT color calibration requires the GPU renderer and is unavailable on KMS video planes.")
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        {
+            self.launcher.color_lut_renderer_note =
+                if self.launcher.settings.upscaling == config::Upscaling::MetalFx {
+                    Some(
+                        tr("3D LUT color calibration requires the GPU renderer and is inactive while MetalFX upscaling is selected.")
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
+        }
+        #[cfg(windows)]
+        {
+            let renderer_name = sdl::renderer_name(self.renderer);
+            self.launcher.color_lut_renderer_note =
+                if stream::lut::can_apply_lut_on_renderer(&renderer_name) {
+                    None
+                } else {
+                    Some(
+                        tr("3D LUT color calibration requires the GPU or Direct3D 11 renderer.")
+                            .to_owned(),
+                    )
+                };
         }
     }
 }
@@ -1153,7 +1417,18 @@ pub(crate) fn finish_folder_pick(
 
 #[cfg(test)]
 mod idle_gate_tests {
-    use super::{LauncherUiGate, should_run_launcher_ui};
+    use super::{LauncherUiGate, repaint_is_due, should_run_launcher_ui};
+    use std::time::Duration;
+
+    #[test]
+    fn a_duo_draws_a_coasting_page_at_every_refresh() {
+        let frame = Duration::from_micros(8_333);
+        let early = Duration::from_micros(400);
+        assert!(repaint_is_due(early, frame, true));
+        assert!(repaint_is_due(Duration::ZERO, frame, true));
+        assert!(!repaint_is_due(Duration::from_millis(50), frame, true), "a later pass still waits");
+        assert!(!repaint_is_due(early, frame, false), "other devices keep their pace");
+    }
 
     const IDLE_FOCUSED: LauncherUiGate = LauncherUiGate {
         shown: true,
@@ -1224,6 +1499,75 @@ mod idle_gate_tests {
         assert!(!should_run_launcher_ui(LauncherUiGate { busy_or_animating: true, ..IDLE_UNFOCUSED }));
         assert!(!should_run_launcher_ui(LauncherUiGate { repaint_due: true, ..IDLE_UNFOCUSED }));
         assert!(!should_run_launcher_ui(LauncherUiGate { controller_test: true, ..IDLE_UNFOCUSED }));
+    }
+
+    #[test]
+    fn launcher_idle_timeout_relaxes_when_hidden_or_sc26_disabled_and_wakes_on_screenshot() {
+        use super::{
+            launcher_idle_timeout_ms, LauncherTimeoutInputs, LAUNCHER_ACTIVE_POLL_MS,
+            LAUNCHER_IDLE_HIDDEN_MS, LAUNCHER_IDLE_VISIBLE_MS,
+        };
+        use std::time::Duration;
+
+        let base = LauncherTimeoutInputs::default();
+        assert_eq!(launcher_idle_timeout_ms(base), LAUNCHER_IDLE_HIDDEN_MS);
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs { seen: true, ..base }),
+            LAUNCHER_IDLE_VISIBLE_MS
+        );
+        // Active work clamps to 16 ms; SC26 events and screenshot completions wake via waker -> 0 ms.
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                seen: true,
+                busy: true,
+                ..base
+            }),
+            LAUNCHER_ACTIVE_POLL_MS
+        );
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                seen: true,
+                sc26_event: true,
+                ..base
+            }),
+            0
+        );
+        // Host recheck/wake timer clamps the 5 s minimized budget.
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                next_host_poll: Some(Duration::from_millis(900)),
+                ..base
+            }),
+            900
+        );
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                state_changed: true,
+                ..base
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn screenshot_results_drain_before_draw_and_produce_toast_without_extra_interaction() {
+        use super::{launcher_idle_timeout_ms, LauncherTimeoutInputs};
+        let mut toasts = Vec::new();
+        let changed = super::helpers::apply_screenshot_results(
+            vec![Ok(std::path::PathBuf::from("/tmp/nightjar-test.png"))],
+            &mut |toast| toasts.push(toast),
+        );
+        assert!(changed);
+        assert_eq!(toasts.len(), 1);
+        assert!(toasts[0].contains("nightjar-test.png"));
+        // Draining completion sets `state_changed = true`, yielding immediate 0 ms draw timeout.
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                state_changed: changed,
+                ..LauncherTimeoutInputs::default()
+            }),
+            0
+        );
     }
 }
 

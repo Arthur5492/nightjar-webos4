@@ -16,9 +16,7 @@ import com.limelight.ui.StreamMessages;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Handles slot input fusion, packet dispatch, analog axis and controller touchpad events,
@@ -26,8 +24,11 @@ import java.util.Map;
  */
 final class ControllerGamepadRouter {
     private final ControllerHandler handler;
-    /** Last normalized touchpad position per (device, pointer), for release events (below). */
-    private final Map<Long, float[]> lastTouchPositions = new HashMap<>();
+    /** Last normalized touchpad position per (device, pointer), stored without boxing/array allocation. */
+    private long[] touchKeys = new long[16];
+    private float[] touchX = new float[16];
+    private float[] touchY = new float[16];
+    private int touchCount;
     private final int[] axisSetOut = new int[8];
     private int[] fuseScratch = new int[ControllerHandler.MAX_GAMEPADS * 6];
     private final int[] fuseOut = new int[7];
@@ -304,12 +305,14 @@ final class ControllerGamepadRouter {
                     leftStickX, leftStickY,
                     rightStickX, rightStickY);
         }
-        if (handler.conn.canSendControllerInput() && (activeControllerMask & (1 << controllerNumber)) != 0) {
+        if ((activeControllerMask & (1 << controllerNumber)) != 0) {
             if (controllerNumber >= 0 && controllerNumber < ControllerHandler.MAX_GAMEPADS) {
-                if (handler.controllerSlotsWithInput.compareAndSet(controllerNumber, 0, 1)) {
+                if (handler.controllerSlotsWithInput.get(controllerNumber) == 0
+                        && handler.conn.canSendControllerInput()
+                        && handler.controllerSlotsWithInput.compareAndSet(controllerNumber, 0, 1)) {
                     NightjarInputJni.markSlotHasInput(handler.slotStateHandle, controllerNumber);
                 }
-            } else {
+            } else if (handler.conn.canSendControllerInput()) {
                 NightjarInputJni.markSlotHasInput(handler.slotStateHandle, controllerNumber);
             }
         }
@@ -320,7 +323,7 @@ final class ControllerGamepadRouter {
         boolean hasLeftStick = context.leftStickXAxis != -1 && context.leftStickYAxis != -1;
         boolean hasRightStick = context.rightStickXAxis != -1 && context.rightStickYAxis != -1;
         boolean hasTriggers = context.leftTriggerAxis != -1 && context.rightTriggerAxis != -1;
-        NightjarInputJni.normalizeAxisSet(
+        StickMath.normalizeAxisSet(
                 lsX, lsY, rsX, rsY, lt, rt, hatX, hatY,
                 hasLeftStick,
                 hasRightStick,
@@ -387,13 +390,14 @@ final class ControllerGamepadRouter {
         long touchKey = ((long) event.getDeviceId() << 32) | (event.getPointerId(pointerIndex) & 0xffffffffL);
         if (touchType == MoonBridge.LI_TOUCH_EVENT_UP
                 || touchType == MoonBridge.LI_TOUCH_EVENT_CANCEL) {
-            float[] last = lastTouchPositions.remove(touchKey);
-            if (last != null) {
-                normalizedX = last[0];
-                normalizedY = last[1];
+            int idx = findTouchKey(touchKey);
+            if (idx >= 0) {
+                normalizedX = touchX[idx];
+                normalizedY = touchY[idx];
+                removeTouchAt(idx);
             }
         } else {
-            lastTouchPositions.put(touchKey, new float[] {normalizedX, normalizedY});
+            putTouchPosition(touchKey, normalizedX, normalizedY);
         }
 
         if (handler.steamControlsSession && context.controllerNumber == 0) handler.steamPadTouchX = normalizedX;
@@ -507,6 +511,7 @@ final class ControllerGamepadRouter {
             return true;
         }
         else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+            clearTouchDevice(event.getDeviceId());
             return handler.conn.sendControllerTouchEvent((byte) context.controllerNumber, MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL,
                     0, 0, 0, 0) != MoonBridge.LI_ERR_UNSUPPORTED;
         }
@@ -628,6 +633,52 @@ final class ControllerGamepadRouter {
     }
 
     private java.util.function.LongSupplier nanoClock = System::nanoTime;
+
+    private int findTouchKey(long touchKey) {
+        for (int i = 0; i < touchCount; i++) {
+            if (touchKeys[i] == touchKey) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private void putTouchPosition(long touchKey, float x, float y) {
+        int idx = findTouchKey(touchKey);
+        if (idx >= 0) {
+            touchX[idx] = x;
+            touchY[idx] = y;
+            return;
+        }
+        if (touchCount == touchKeys.length) {
+            int grown = touchKeys.length * 2;
+            touchKeys = java.util.Arrays.copyOf(touchKeys, grown);
+            touchX = java.util.Arrays.copyOf(touchX, grown);
+            touchY = java.util.Arrays.copyOf(touchY, grown);
+        }
+        touchKeys[touchCount] = touchKey;
+        touchX[touchCount] = x;
+        touchY[touchCount] = y;
+        touchCount++;
+    }
+
+    private void removeTouchAt(int idx) {
+        int last = touchCount - 1;
+        if (idx != last) {
+            touchKeys[idx] = touchKeys[last];
+            touchX[idx] = touchX[last];
+            touchY[idx] = touchY[last];
+        }
+        touchCount = last;
+    }
+
+    void clearTouchDevice(int deviceId) {
+        for (int i = touchCount - 1; i >= 0; i--) {
+            if ((int) (touchKeys[i] >> 32) == deviceId) {
+                removeTouchAt(i);
+            }
+        }
+    }
 
     void setNanoClockForTest(java.util.function.LongSupplier clock) {
         this.nanoClock = clock != null ? clock : System::nanoTime;

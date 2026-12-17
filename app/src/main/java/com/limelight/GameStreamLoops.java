@@ -203,6 +203,7 @@ final class GameStreamLoops {
                 }
             }
             @Override public void onDisplayChanged(int displayId) {
+                game.videoOutput.invalidateHdrCapabilitiesCache(displayId);
                 Display display = game.videoOutput.getVideoDisplay();
                 if (display.getDisplayId() == displayId) game.streamConnection.noteVideoDisplay(display, false);
                 if (game.conn != null && display.getDisplayId() == displayId) {
@@ -210,6 +211,9 @@ final class GameStreamLoops {
                     // Also fires when a foldable moves the stream to its other screen.
                     game.videoOutput.reportDisplayCaps();
                     game.videoOutput.onDisplayModesChanged();
+                    if (game.decoderRenderer != null) {
+                        game.decoderRenderer.onOutputDisplayChanged(display);
+                    }
                 }
             }
         };

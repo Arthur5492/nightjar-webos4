@@ -367,7 +367,7 @@
     <string name="upscaling_sharpness_value">%1$d%%</string>
     <string name="upscaling_direct">Desativado (saída direta)</string>
     <string name="title_vulkan_render">Renderizar com Vulkan</string>
-    <string name="summary_vulkan_render">Renderiza o vídeo da transmissão via Vulkan para sobreposições externas compatíveis de geração de quadros. Adiciona pequena latência e desativa upscaling.</string>
+    <string name="summary_vulkan_render">Use o Vulkan para sobreposições compatíveis de geração de quadros ou para testar o buffer frontal. Isso desativa o upscaling e pode aumentar a latência.</string>
     <string name="vulkan_render_fallback">A renderização com Vulkan não está sendo usada. %1$s</string>
     <string name="vulkan_reason_pyrowave">O vídeo PyroWave não o usa.</string>
     <string name="vulkan_reason_api">Requer Android 10 ou superior.</string>
@@ -737,4 +737,16 @@
     <string name="stream_battery_hint_title">A otimização de bateria está ativada</string>
     <string name="webui_load_failed_body">Verifique se o PC está ligado, se o app de streaming dele está em execução e se este dispositivo está na mesma rede. Em seguida, tente novamente.</string>
     <string name="webui_load_failed_title">Não foi possível carregar a interface web do PC</string>
+    <string name="title_decoder_cpu_warmup">Pré-aquecimento da CPU para decodificação</string>
+    <string name="summary_decoder_cpu_warmup">Tente “Leve” se a decodificação ficar mais lenta quando a CPU estiver ociosa. Níveis mais altos gastam mais bateria e geram mais calor, por isso o pré-aquecimento é pausado se o dispositivo esquentar muito ou a economia de bateria estiver ativada.</string>
+    <string name="decoder_cpu_warmup_off">Desativado</string>
+    <string name="decoder_cpu_warmup_light">Leve</string>
+    <string name="decoder_cpu_warmup_balanced">Equilibrado</string>
+    <string name="decoder_cpu_warmup_strong">Forte</string>
+    <string name="decoder_cpu_warmup_sustained">Contínuo (alto consumo de bateria)</string>
+    <string name="title_vulkan_front_buffer">Buffer frontal do Vulkan</string>
+    <string name="summary_vulkan_front_buffer">Em “Menor latência”, o PyroWave ou a opção “Renderizar com Vulkan” permitem desenhar diretamente na imagem exibida. Desative se notar cortes na imagem ou usar uma sobreposição de geração de quadros.</string>
+    <string name="vulkan_front_buffer_unavailable">Buffer frontal indisponível para esta transmissão. Usando a apresentação padrão do Vulkan.</string>
+    <string name="title_phase_lock">Bloqueio de fase da tela</string>
+    <string name="summary_phase_lock">Informa o tempo de atualização da tela a um PC compatível para os quadros chegarem logo antes da exibição, reduzindo latência e engasgos sem atraso extra. Deixe ativado, a menos que a atualização da tela seja instável.</string>
 </resources>

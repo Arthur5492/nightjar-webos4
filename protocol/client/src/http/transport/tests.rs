@@ -421,6 +421,53 @@ fn closing_an_upgraded_connection_ends_its_tls_cleanly_and_wakes_a_read() {
 }
 
 #[test]
+fn an_upgraded_connection_handles_small_reads_across_multi_record_chunks() {
+    let host_name = Host::parse("127.0.0.1").unwrap();
+    let payload: Vec<u8> = (0..40_000usize).map(|i| (i * 17 % 251) as u8).collect();
+    let expected = payload.clone();
+    let (port, config, server) = tls_host(move |mut tls| {
+        read_head_of(&mut tls);
+        tls.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test/1\r\n\r\n",
+        )
+        .unwrap();
+        tls.write_all(&payload).unwrap();
+        tls.flush().unwrap();
+        let mut echo = vec![0u8; payload.len()];
+        tls.read_exact(&mut echo).unwrap();
+        echo
+    });
+    let request = Request {
+        host: &host_name,
+        port,
+        target: "tunnel",
+        tls: Some(config),
+        timeouts: Timeouts {
+            connect: Duration::from_secs(1),
+            read: Some(Duration::from_secs(10)),
+        },
+        body_limit: 1024,
+    };
+    let Ok(Ok(upgraded)) = upgrade(&request, &Cancel::default(), "test/1", &[]) else {
+        panic!("no upgrade")
+    };
+    let mut got = Vec::with_capacity(expected.len());
+    let mut small = [0u8; 48];
+    while got.len() < expected.len() {
+        let max_read = (expected.len() - got.len()).min(small.len());
+        let n = upgraded.read(&mut small[..max_read]).unwrap();
+        assert!(n > 0);
+        got.extend_from_slice(&small[..n]);
+    }
+    assert_eq!(got, expected);
+    // Multiple small writes reuse the per-connection ciphertext buffer cleanly.
+    for chunk in expected.chunks(333) {
+        upgraded.write_all(chunk).unwrap();
+    }
+    assert_eq!(server.join().unwrap(), expected);
+}
+
+#[test]
 fn tls_server_name_falls_back_to_peer_ip_for_non_dns_lan_names() {
     let v4_peer: SocketAddr = "127.0.0.1:47984".parse().unwrap();
     let v6_peer: SocketAddr = "[::1]:47984".parse().unwrap();

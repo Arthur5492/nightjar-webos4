@@ -118,6 +118,16 @@ public final class HomeViewSheet {
         sheet.show();
     }
 
+    /** Dismisses an open View sheet without triggering a recreate when the activity is tearing down. */
+    void dismiss() {
+        ActionSheet sheet = viewSheet;
+        viewSheet = null;
+        if (sheet != null) {
+            sheet.setOnClosed(null);
+            if (sheet.isShowing()) sheet.dismiss();
+        }
+    }
+
     private static int groupIcon(HomeView.Group group) {
         return group == HomeView.Group.STORE ? R.drawable.ic_view_group_store
                 : group == HomeView.Group.TYPE ? R.drawable.ic_view_group_type

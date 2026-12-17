@@ -72,8 +72,8 @@ use ui::{Combo, Command, ConnectingView, Dialog, Launcher, Screen, View};
 struct App {
     window: *mut SDL_Window,
     renderer: *mut SDL_Renderer,
-    /// Windows: D3D11 device-loss recovery, remake guard, lost devices, and deferred reconnect.
-    #[cfg(windows)]
+    /// Windows/Linux: render device-loss recovery, remake guard, and deferred reconnect.
+    #[cfg(any(windows, target_os = "linux"))]
     recovery: render_device::Recovery,
     gui: Gui,
     /// The software renderer of a stream's overlay plane (`kms_scanout`) the gui's textures are
@@ -102,7 +102,10 @@ struct App {
     waking: wol::Wakes,
     away_wake: app::AwayWakeUi,
     wake_relay_worker: hosts::wake_relay_worker::WakeRelayController,
+    wake_relay_synced: Option<(bool, bool, Option<usize>)>,
+    wake_relay_dirty: bool,
     streaming: Option<(Streaming, TimerResolution)>,
+    loop_times: LoopTimes,
     /// Session-lock observer for the running stream (started in `begin_stream`); while
     /// the desktop is locked the pump mutes microphone and playback.
     session_lock: Option<stream::session_lock::SessionLock>,
@@ -131,6 +134,8 @@ struct App {
     shortcut_file: Option<(bool, sdl::FileChoice)>,
     /// Where Export latency CSV saves the last stream's measurements, being chosen.
     latency_csv_file: Option<sdl::FileChoice>,
+    /// Active `.cube` file picker request for importing a 3D LUT into `(kind, display_id, display_name)`.
+    color_lut_file: Option<(nightjar_policy::color_lut::LutKind, String, String, sdl::FileChoice)>,
     /// A folder to download into, or a file to upload, being chosen for the shared folder browser.
     folder_pick: Option<(FolderPick, sdl::FileChoice)>,
     /// The network read for a start, which waits for it.
@@ -256,11 +261,11 @@ struct App {
     /// A save failed this run and the player was told: the one notice a run gives for it.
     save_failed_told: bool,
     /// Events queued by iOS's `SDL_AppEvent` callback for the next `SDL_AppIterate` pass.
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pending_ios_events: Vec<SDL_Event>,
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 mod ios_main {
     use super::*;
     use std::cell::RefCell;
@@ -334,6 +339,8 @@ mod ios_main {
                 // SAFETY: `appstate` is owned by SDL until `app_quit` reclaims it.
                 unsafe {
                     *appstate = Box::into_raw(state).cast();
+                    #[cfg(target_os = "ios")]
+                    SDL_AddEventWatch(Some(ios_bridge::watch_finger), std::ptr::null_mut());
                 }
                 SDL_APP_CONTINUE
             }
@@ -455,6 +462,10 @@ mod ios_main {
             app.pending_ios_events.append(&mut q);
         }
         app.step();
+        #[cfg(target_os = "ios")]
+        if ios_bridge::known_foldable() {
+            app.hold_full_rate();
+        }
         let keep_running = app.running;
         drop(app);
         // Drain any background suspend deferred while `app.step()` held the `RefCell` borrow,
@@ -483,6 +494,12 @@ mod ios_main {
             // SAFETY: `appstate` was created with `Box::into_raw` in `app_init` and is freed once here.
             let state = unsafe { Box::from_raw(appstate as *mut IosState) };
             let mut app = state.app.into_inner();
+            #[cfg(target_os = "ios")]
+            // SAFETY: unregister the same callback and userdata installed by app_init.
+            unsafe {
+                SDL_RemoveEventWatch(Some(ios_bridge::watch_finger), std::ptr::null_mut())
+            };
+            ios_bridge::hold_full_rate(false);
             eprintln!("nightjar: leaving");
             app.shutdown();
         }
@@ -490,12 +507,12 @@ mod ios_main {
     }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn main() {
     ios_main::enter();
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn main() {
     // Before any thread starts and anything loads Vulkan: the loader sees the bundled driver only.
     #[cfg(target_os = "macos")]
@@ -665,7 +682,7 @@ fn main() {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn run(
     launch: Option<cli::Launch>,
     started: open_play::Started,
@@ -681,7 +698,7 @@ fn run(
     finish_app(*app)
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn init_app_or_restart(
     launch: Option<cli::Launch>,
     started: open_play::Started,
@@ -691,7 +708,7 @@ fn init_app_or_restart(
     init_app_inner(launch, started, link, cli_disable_ui_gamepad)
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn init_app(
     launch: Option<cli::Launch>,
     started: open_play::Started,
@@ -723,6 +740,7 @@ fn init_app_inner(
         nightjar_core::hosts::HostStore::open(store.dir()).with_read_only(store.is_read_only());
     let identity_store =
         nightjar_core::hosts::IdentityStore::open(store.dir()).with_read_only(store.is_read_only());
+    let new_install = cfg!(target_os = "ios") && store.is_new();
     let settings = store.settings();
     // Whole frames under VRR Automatic starts on Windows V-Sync for a monitor an earlier run found
     // not refreshing on present, and this run keeps the monitors it finds (`stream::scan_sync`).
@@ -798,20 +816,25 @@ fn init_app_inner(
     }
     startup::show_window(window, defer_fullscreen);
     theme::apply(&gui.ctx);
-    let display = display_of(window);
+    let display = stream_display_of(window);
     gui.set_refresh(display.refresh_hz);
     shortcuts::set_hotkeys(store.hotkeys());
     let mut launcher = Launcher::new(settings.clone(), profiles, store.shortcuts(), display);
     launcher.ios = cfg!(target_os = "ios");
+    // The Apple TV app draws the webOS app's TV interface: a remote or a controller, no touch.
+    launcher.tv = cfg!(target_os = "tvos");
     launcher.hdr_display = sdl::display_hdr_capable(window, renderer);
     launcher.profiles.screen = screen_of(window);
     launcher.hdr_calibration_store = store.hdr_calibrations();
+    launcher.color_lut_store = store.color_luts();
     if let Some(screen) = &launcher.profiles.screen {
         launcher.current_display_id = screen.id.clone();
         launcher.current_display_name = screen.name.clone();
     } else {
-        launcher.current_display_id = format!("display:{}x{}", display.width, display.height);
-        launcher.current_display_name = format!("{}x{}", display.width, display.height);
+        // Leave unknown displays unassigned rather than synthesizing a resolution-only ID that
+        // could accidentally share calibration across distinct monitors of the same resolution.
+        launcher.current_display_id.clear();
+        launcher.current_display_name.clear();
     }
     // SAFETY: a live window.
     launcher.fullscreen_modes = fullscreen_modes(unsafe { SDL_GetDisplayForWindow(window) });
@@ -869,6 +892,12 @@ fn init_app_inner(
         && let Err(e) = store.save_settings(&launcher.settings)
     {
         eprintln!("nightjar: saving settings failed: {e}");
+    }
+    if new_install && ios_bridge::known_foldable() {
+        launcher.settings.start_on_duo();
+        if let Err(e) = store.save_settings(&launcher.settings) {
+            eprintln!("nightjar: saving settings failed: {e}");
+        }
     }
     // The demo library looks for nobody, and the second screen streams from the first's PC.
     let mut hosts = if cfg!(feature = "demo-library") || second_screen::this_process() {
@@ -975,6 +1004,7 @@ fn init_app_inner(
     let mut pads = Gamepads::default();
     pads.mappings = mappings;
     pads.configure(&settings);
+    pads.set_sc26_waker(Some(waker.clone()));
     let updates = update_check::Updates::start(
         settings.check_updates
             && !cfg!(feature = "demo-library")
@@ -999,7 +1029,7 @@ fn init_app_inner(
     let mut app = App {
         window,
         renderer,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         recovery: render_device::Recovery::default(),
         gui,
         gui_overlay: std::ptr::null_mut(),
@@ -1024,7 +1054,10 @@ fn init_app_inner(
             store_read_only,
             waker.clone(),
         ),
+        wake_relay_synced: None,
+        wake_relay_dirty: true,
         streaming: None,
+        loop_times: LoopTimes::default(),
         session_lock: None,
         session_locked: false,
         lock_mic_was_muted: false,
@@ -1039,6 +1072,7 @@ fn init_app_inner(
         identity: None,
         shortcut_file: None,
         latency_csv_file: None,
+        color_lut_file: None,
         folder_pick: None,
         network_query: None,
         network_watch: network::Watch::start(waker.clone()),
@@ -1117,7 +1151,7 @@ fn init_app_inner(
         window_changed: true,
         hdr_probed_for_settings: false,
         save_failed_told,
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         pending_ios_events: Vec::new(),
     };
     match identity {
@@ -1168,7 +1202,7 @@ impl App {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn finish_app(mut app: App) -> Result<(), String> {
     eprintln!("nightjar: leaving");
     app.shutdown();

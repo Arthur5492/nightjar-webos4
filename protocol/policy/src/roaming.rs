@@ -32,8 +32,7 @@ pub struct RoamingTracker {
     stopped: bool,
     recheck: Option<u64>,
     recheck_metered: bool,
-    recheck_until: u64,
-    /// The absolute end of re-arming: the return the recheck belongs to, plus
+    /// The absolute end of rechecking: the return the recheck belongs to, plus
     /// [`MAX_REARM_TOTAL_MS`]. Zero when no recheck is armed.
     recheck_cap_until: u64,
     recheck_addresses: Option<String>,
@@ -48,7 +47,6 @@ impl RoamingTracker {
             stopped: false,
             recheck: None,
             recheck_metered: false,
-            recheck_until: 0,
             recheck_cap_until: 0,
             recheck_addresses: None,
             recheck_nat64: false,
@@ -90,15 +88,11 @@ impl RoamingTracker {
             return None;
         }
         if change == NETWORK_CARRIES_ON {
-            // The same address back, or no route yet: ask again when its addresses change.
-            // The recheck's absolute cap is anchored at this return; later re-arms may push
-            // the deadline out only up to it (see [`Self::rearm`]).
+            // The same address back, or no route yet: ask again when its addresses change,
+            // up to the absolute cap anchored at this return (`MAX_REARM_TOTAL_MS`).
             self.recheck = Some(network);
             self.recheck_metered = metered;
             self.recheck_cap_until = now_ms.saturating_add(MAX_REARM_TOTAL_MS);
-            self.recheck_until = now_ms
-                .saturating_add(RECHECK_MS)
-                .min(self.recheck_cap_until);
             self.recheck_addresses = None;
             self.recheck_nat64 = false;
         }
@@ -108,7 +102,6 @@ impl RoamingTracker {
     /// Ends any armed recheck and its absolute cap.
     fn clear_recheck(&mut self) {
         self.recheck = None;
-        self.recheck_until = 0;
         self.recheck_cap_until = 0;
     }
 
@@ -118,30 +111,14 @@ impl RoamingTracker {
         self.recheck_cap_until != 0 && now_ms > self.recheck_cap_until
     }
 
-    /// `now_ms` plus [`RECHECK_MS`], brought back to the absolute cap when one is set.
-    fn rearmed_until(&self, now_ms: u64) -> u64 {
-        let until = now_ms.saturating_add(RECHECK_MS);
-        if self.recheck_cap_until == 0 {
-            until
-        } else {
-            until.min(self.recheck_cap_until)
-        }
-    }
-
-    /// A hint for the network a return is being rechecked on pushes the recheck
-    /// deadline out by [`RECHECK_MS`], but never past the absolute cap counted from
-    /// the return ([`MAX_REARM_TOTAL_MS`]): the network is still settling, and its
-    /// addresses (or the route toward the host) may only become valid after the
-    /// first deadline passed. Past the cap the recheck expires for good.
-    fn rearm(&mut self, network: u64, now_ms: u64) {
+    /// Retires an armed recheck once `now_ms` has passed [`MAX_REARM_TOTAL_MS`].
+    fn expire_if_past_cap(&mut self, network: u64, now_ms: u64) {
         if self.stopped || self.current != Some(network) || self.recheck != Some(network) {
             return;
         }
         if self.past_cap(now_ms) {
             self.clear_recheck();
-            return;
         }
-        self.recheck_until = self.rearmed_until(now_ms);
     }
 
     pub fn capabilities(
@@ -153,7 +130,7 @@ impl RoamingTracker {
     ) -> Option<(i32, bool)> {
         match self.begin_capabilities(network, not_metered) {
             CapabilitiesStep::Ignore => {
-                self.rearm(network, now_ms);
+                self.expire_if_past_cap(network, now_ms);
                 None
             }
             CapabilitiesStep::Ask { metered, returned } => {
@@ -179,12 +156,6 @@ impl RoamingTracker {
             self.clear_recheck();
             return AddressesStep::Ignore;
         }
-        // Any link-properties hint for this network re-arms the recheck, even
-        // past the previous deadline: addresses arriving late (the route toward
-        // the host first becoming valid) are exactly what the recheck is for. The
-        // push stays bounded by the absolute cap from the return, so a network
-        // whose hints never stop cannot keep the recheck alive forever.
-        self.recheck_until = self.rearmed_until(now_ms);
         // A prefix found after the addresses is news too.
         let nat64_changed = nat64 != self.recheck_nat64;
         self.recheck_nat64 = nat64;

@@ -104,7 +104,10 @@ impl Streaming {
                 self.settings.auto_reconnect,
                 away,
                 self.connected_ms(),
-                self.retry_now,
+                // Only shorten the wait for an already retryable exit. A host refusal
+                // after resuming must still show its reason (Exit::retryable).
+                self.retry_now || (crate::ios_bridge::known_foldable()
+                    && self.mobile.resumed_at.is_some_and(|at| at.elapsed() < Duration::from_secs(10))),
                 self.video_started(),
             )?
         } else {
@@ -114,6 +117,10 @@ impl Streaming {
             plan
         };
         plan.microphone_muted = self.microphone_muted;
+        if crate::ios_bridge::known_foldable() {
+            // The touch mode the player picked during the stream holds after a reconnect.
+            plan.settings.touch_mode = self.settings.touch_mode;
+        }
         // The packets the running session negotiated: a resume of it asks for the same size and
         // probes nothing while the old one may still be live.
         plan.negotiated_packet_size =
@@ -189,7 +196,9 @@ impl Streaming {
     }
 
     pub fn controller_audio_available(&self) -> bool {
-        !cfg!(target_os = "ios") && self.sends_controllers() && self.settings.controller_audio
+        !cfg!(any(target_os = "ios", target_os = "tvos"))
+            && self.sends_controllers()
+            && self.settings.controller_audio
     }
 
     /// Whether this session tells the host about controllers: not with Controllers off, and never
@@ -246,7 +255,7 @@ impl Streaming {
         {
             self.microphone = None;
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let want_mic = permitted
                 && !self.microphone_muted
@@ -491,6 +500,53 @@ impl Streaming {
         }
     }
 
+    /// Whether the stream's own display link runs, which asks iOS for the full refresh rate.
+    #[cfg(target_os = "ios")]
+    pub fn asks_for_full_rate(&self) -> bool {
+        self.macos_display_link.is_some()
+    }
+
+    /// iPhone Duo, once a pass: moving to its other screen takes the focus for a moment, and the
+    /// stream drops every touch until it is back. Where the app stands in front and the focus did not
+    /// return by itself, the stream takes it again.
+    pub fn keep_focus_on_duo(&mut self, window: *mut SDL_Window) {
+        const PATIENCE: Duration = Duration::from_millis(300);
+        if !crate::ios_bridge::known_foldable() {
+            return;
+        }
+        // SAFETY: a live window.
+        let has = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+        if has && self.focused {
+            self.mobile.unfocused_since = None;
+            return;
+        }
+        let since = *self.mobile.unfocused_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < PATIENCE {
+            return;
+        }
+        self.mobile.unfocused_since = None;
+        if !has {
+            // SDL answers with the window's focus event, which the stream takes as any other.
+            if crate::ios_bridge::regain_key(crate::ios_bridge::uikit_window(window)) {
+                eprintln!("nightjar: the focus did not come back after a fold, taking it");
+            }
+            return;
+        }
+        eprintln!("nightjar: the stream missed the focus coming back, taking input again");
+        self.focused = true;
+        self.audio_follows_focus(true);
+        if self.captured && !self.menu_visible {
+            self.set_capture(window, true);
+        }
+        self.needs_redraw = true;
+    }
+
+    /// iPhone Duo: the fingers held as the app moved to its other screen are gone, whether or not
+    /// UIKit said so. One kept would make every later tap a second finger's.
+    pub fn forget_fingers(&mut self, pads: &Gamepads) {
+        self.raise_all_keys_with_pad_mask(pads.active_mask());
+    }
+
     /// Mouse capture: relative motion with a hidden, confined pointer.
     pub fn set_capture(&mut self, window: *mut SDL_Window, on: bool) {
         self.focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
@@ -529,6 +585,9 @@ impl Streaming {
             let grab = system_keys::keyboard_grab(on, self.system_keys());
             let sdl_grab = self.direct_motion.keyboard_grab(window, grab);
             system_keys::log_keyboard_grab_result(SDL_SetWindowKeyboardGrab(window, sdl_grab));
+            // The Mac's shortcuts are the session's: only while this window is in front.
+            #[cfg(target_os = "macos")]
+            self.direct_motion.set_mac_system_keys(window, grab && self.focused);
         }
         self.direct_motion.set_active(
             on && !self.absolute && self.focused,
@@ -592,6 +651,26 @@ impl Streaming {
         if let Some(auto) = self.mouse_auto.as_mut() {
             auto.policy.set_buttons_held(recovery::now_ms(), false);
         }
+    }
+
+    /// Drawing and hit testing use the same controller settings on both screens.
+    pub fn onscreen_pad_shown(&self, pads: &Gamepads) -> bool {
+        nightjar_policy::onscreen_pad::should_show_onscreen_pad(
+            self.settings.show_onscreen_controls,
+            self.settings.osc_auto_hide,
+            self.settings.osc_only_l3_r3,
+            pads.connected_count() > 0,
+        ) && self.sends_controllers()
+    }
+
+    pub fn toggle_onscreen_controls(&mut self, pads: &Gamepads) {
+        let on = !self.settings.show_onscreen_controls;
+        self.settings.show_onscreen_controls = on;
+        if !on {
+            self.release_virtual_pad(pads);
+            self.mobile.osc_was_active = false;
+        }
+        self.needs_redraw = true;
     }
 
     /// Clears and flushes the virtual on-screen gamepad while preserving any physical controller
@@ -788,6 +867,11 @@ impl Streaming {
         }
         self.menu_visible = !self.menu_visible;
         if self.menu_visible {
+            // iPhone Duo: its keyboard has no key that closes it, and it came back with the menu
+            // closed for as long as the PC's field had the focus (Start's search keeps it).
+            if crate::ios_bridge::known_foldable() {
+                self.text_field.put_away();
+            }
             pads.stop_rumble();
             self.refresh_host_audio();
         } else {
@@ -1037,9 +1121,27 @@ impl Streaming {
     pub fn device_removed(&self) -> bool {
         self.plan.device.is_removed()
     }
+    /// Shared atomic latch set by any decoder thread that observes `VK_ERROR_DEVICE_LOST` or
+    /// `Notice::RenderDeviceLost`; kept by `Recovery` across asynchronous teardown so late device
+    /// loss after `Streaming` drops still triggers renderer recovery.
+    pub fn loss_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.shared.render_device_lost.clone()
+    }
+    /// Whether this stream observed render-device loss independently of which `Exit` reason won
+    /// `self.exit` (covers native Vulkan `VK_ERROR_DEVICE_LOST`, SDL render-device events, and
+    /// Windows D3D11 device removal).
+    pub fn render_device_lost(&self) -> bool {
+        self.render_device_lost
+            || self.shared.render_device_lost.load(Ordering::Acquire)
+            || self.device_removed()
+    }
     pub fn note_render_device_lost(&mut self, reason: String) {
-        self.retry_now = true;
-        self.exit.get_or_insert(Exit::RenderDeviceLost(reason));
+        record_render_device_lost(
+            &mut self.render_device_lost,
+            &mut self.retry_now,
+            &mut self.exit,
+            reason,
+        );
     }
     pub fn check_render_device_lost(&mut self) -> bool {
         let lost = crate::render_device::event_pending() || self.device_removed();
@@ -1048,6 +1150,19 @@ impl Streaming {
         }
         lost
     }
+}
+
+/// Records render-device loss independently of `exit`: an earlier termination or decoder error
+/// keeps its user-facing `exit` reason while the device-loss latch still forces renderer recovery.
+fn record_render_device_lost(
+    render_device_lost: &mut bool,
+    retry_now: &mut bool,
+    exit: &mut Option<Exit>,
+    reason: String,
+) {
+    *render_device_lost = true;
+    *retry_now = true;
+    exit.get_or_insert(Exit::RenderDeviceLost(reason));
 }
 
 /// Validates a local clipboard read before sending it to the PC: empty text refuses the send so
@@ -1247,5 +1362,28 @@ mod direct_motion_raise_keys_tests {
 
         assert_eq!(key_up_vks(&mut queue), vec![VK_LWIN, VK_RWIN]);
         assert_eq!(keys_down, HashSet::from([0xA2u16, 0xA0u16]));
+    }
+
+    #[test]
+    fn render_device_loss_latches_even_when_termination_already_claimed_exit() {
+        let mut lost = false;
+        let mut retry_now = false;
+        let mut exit = Some(Exit::Terminated(-1));
+
+        record_render_device_lost(&mut lost, &mut retry_now, &mut exit, "device lost".into());
+
+        assert!(lost, "render_device_lost must latch even if exit was already set");
+        assert!(retry_now);
+        assert!(
+            matches!(exit, Some(Exit::Terminated(-1))),
+            "first exit reason stays intact while recovery latch is recorded separately"
+        );
+
+        let shared = pipeline::Shared::new(Arc::new(|| {}), 2);
+        assert!(!shared.render_device_lost.load(Ordering::Acquire));
+        shared.notify(Notice::Terminated(-1));
+        assert!(!shared.render_device_lost.load(Ordering::Acquire));
+        shared.notify(Notice::RenderDeviceLost("VK_ERROR_DEVICE_LOST".into()));
+        assert!(shared.render_device_lost.load(Ordering::Acquire));
     }
 }

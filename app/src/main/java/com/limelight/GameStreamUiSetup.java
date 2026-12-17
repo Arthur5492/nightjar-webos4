@@ -64,6 +64,7 @@ import com.limelight.preferences.EmulatedControllerPolicy;
 import com.limelight.preferences.HdrFormatChoice;
 import com.limelight.preferences.ControllersChoice;
 import com.limelight.preferences.GlPreferences;
+import com.limelight.preferences.AppStreamSettings;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.preferences.StreamLayers;
 import com.limelight.preferences.StreamScreen;
@@ -105,6 +106,7 @@ final class GameStreamUiSetup {
     }
 
     static boolean onCreate(Game game, GameConnection conn, Bundle savedInstanceState) {
+        game.grabbedInput = false;
         if (savedInstanceState != null) {
             LimeLog.info("Stream restored after process death");
             game.messages.alert(R.string.stream_restore_help, Toast.LENGTH_LONG);
@@ -131,10 +133,6 @@ final class GameStreamUiSetup {
         game.setVolumeControlStream(AudioManager.STREAM_MUSIC);
         game.setContentView(R.layout.activity_game);
         game.spinner = conn.showConnecting(game.getString(R.string.conn_establishing_msg));
-        // Warm the codec caches on a background thread now, so the renderer construction below
-        // (and the first stream after a shortcut launch that never saw PcView) does not stall
-        // the UI thread on MediaCodecList enumeration.
-        MediaCodecHelper.warmUpAsync(game, GlPreferences.readPreferences(game).glRenderer);
 
         StreamLayers.Network startNetwork = null;
         String seenNetwork = game.getIntent().getStringExtra(Game.EXTRA_STREAM_NETWORK);
@@ -142,11 +140,18 @@ final class GameStreamUiSetup {
             try { startNetwork = StreamLayers.Network.valueOf(seenNetwork); }
             catch (IllegalArgumentException ignored) {}
         }
+        game.appName = game.getIntent().getStringExtra(Game.EXTRA_APP_NAME);
+        int appId = game.getIntent().getIntExtra(Game.EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID);
+        boolean appSupportsHdr = game.getIntent().getBooleanExtra(Game.EXTRA_APP_HDR, false);
+        game.app = new NvApp(game.appName != null ? game.appName : "app", appId, appSupportsHdr);
+        game.app.setAppUuid(game.getIntent().getStringExtra(Game.EXTRA_APP_UUID));
+        game.app.setMonitorResume(game.getIntent().getBooleanExtra(Game.EXTRA_MONITOR_RESUME, false));
+        game.app.setSmallStreamInputOnly(game.getIntent().getBooleanExtra(Game.EXTRA_SMALL_STREAM_INPUT_ONLY, false));
+        HostCapabilities cachedCaps = HostCapabilityCache.load(game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID));
+        game.app.setHostCapabilities(cachedCaps);
         game.prefConfig = PreferenceConfiguration.readPreferences(
-                game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID),
-                HostCapabilityCache.load(game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID)),
-                game.getIntent().getStringExtra(Game.EXTRA_APP_UUID),
-                game.getIntent().getIntExtra(Game.EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID), startNetwork,
+                game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID), cachedCaps,
+                AppStreamSettings.profileUuid(game.app), AppStreamSettings.profileId(game.app), startNetwork,
                 startNetwork == null ? null : StreamScreen.from(game.getIntent()));
         if (DualScreen.isSecond(game.getIntent())) {
             DualScreen.configureSecond(game.prefConfig, game.getWindowManager().getDefaultDisplay());
@@ -161,19 +166,7 @@ final class GameStreamUiSetup {
         game.streamRecovery.restoreSessionBitrate();
         game.requestedFrameRate = game.prefConfig.fps;
         Display streamDisplay = game.videoOutput.getVideoDisplay();
-        game.panelMaxRefreshRate = DisplayFrameRatePolicy.maxRefreshRate(
-                streamDisplay, game.prefConfig.width, game.prefConfig.height);
-        boolean arrSupportedAtStart = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
-                streamDisplay.hasArrSupport();
-        game.useArr = DisplayFrameRatePolicy.useAdaptiveRefreshRate(
-                Build.VERSION.SDK_INT, game.prefConfig.vrr, arrSupportedAtStart);
-        game.vrrRefreshRate = DisplayFrameRatePolicy.vrrRefreshRate(game.prefConfig.vrr, game.useArr,
-                game.requestedFrameRate, game.panelMaxRefreshRate,
-                DisplayFrameRatePolicy.maxRefreshRate(streamDisplay), game.prefConfig.unlockFps);
-        if (game.prefConfig.vrr) {
-            game.prefConfig.fps = DisplayFrameRatePolicy.streamFrameRate(game.vrrRefreshRate);
-            game.prefConfig.launchRefreshRateX100 = Math.max(100, Math.min(100000, Math.round(game.vrrRefreshRate * 100)));
-        }
+        game.videoOutput.updateDisplayRefreshConfig(streamDisplay);
         RedactedLog.addSecret(game.getIntent().getStringExtra(Game.EXTRA_PC_NAME));
         RedactedLog.addSecret(game.getIntent().getStringExtra(Game.EXTRA_HOST));
         LimeLog.info(LaunchSource.describe(game.getIntent()));
@@ -241,7 +234,6 @@ final class GameStreamUiSetup {
                 .getString("performance_overlay_mode", PerformanceOverlay.MODE_COMPACT));
         game.overlayCorner = OverlayPlacement.Corner.parse(game.prefConfig.overlayPosition);
         game.overlays.bindPerformanceOverlay();
-        game.overlays.updatePerformanceOverlay();
         game.radialWheel.bindView(game.findViewById(R.id.radialQuickWheel));
 
         game.inputCaptureProvider = InputCaptureManager.getInputCaptureProvider(game);
@@ -255,22 +247,13 @@ final class GameStreamUiSetup {
             game.messages.alert(R.string.conn_metered, Toast.LENGTH_LONG);
         }
 
-        game.appName = game.getIntent().getStringExtra(Game.EXTRA_APP_NAME);
         game.pcName = game.getIntent().getStringExtra(Game.EXTRA_PC_NAME);
         String host = game.getIntent().getStringExtra(Game.EXTRA_HOST);
         int port = game.getIntent().getIntExtra(Game.EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
         int httpsPort = game.getIntent().getIntExtra(Game.EXTRA_HTTPS_PORT, 0);
-        int appId = game.getIntent().getIntExtra(Game.EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID);
         String uniqueId = game.getIntent().getStringExtra(Game.EXTRA_UNIQUEID);
-        boolean appSupportsHdr = game.getIntent().getBooleanExtra(Game.EXTRA_APP_HDR, false);
         byte[] derCertData = game.getIntent().getByteArrayExtra(Game.EXTRA_SERVER_CERT);
 
-        game.app = new NvApp(game.appName != null ? game.appName : "app", appId, appSupportsHdr);
-        game.app.setAppUuid(game.getIntent().getStringExtra(Game.EXTRA_APP_UUID));
-        game.app.setMonitorResume(game.getIntent().getBooleanExtra(Game.EXTRA_MONITOR_RESUME, false));
-        game.app.setSmallStreamInputOnly(game.getIntent().getBooleanExtra(Game.EXTRA_SMALL_STREAM_INPUT_ONLY, false));
-        HostCapabilities cachedCaps = HostCapabilityCache.load(game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID));
-        game.app.setHostCapabilities(cachedCaps);
         boolean mediaStream = game.app.getRole() != NvApp.Role.INPUT_ONLY && !game.app.isControlAction();
         game.videoOutput.startInWindowShape(cachedCaps, mediaStream);
 
@@ -326,7 +309,10 @@ final class GameStreamUiSetup {
             willStreamHdr = refusal == HdrPolicy.Refusal.NONE;
             if (!willStreamHdr) game.overlays.refuseHdr(refusal);
         }
-        if (mediaStream && game.prefConfig.enablePerfOverlay) game.performanceOverlayScroll.setVisibility(View.VISIBLE);
+        if (mediaStream && game.prefConfig.enablePerfOverlay) {
+            game.overlays.setPerformanceOverlayVisible(true);
+            game.overlays.updatePerformanceOverlay();
+        }
 
         game.decoderRenderer = new MediaCodecDecoderRenderer(
                 game, game.prefConfig, new CrashListener() {
@@ -532,7 +518,8 @@ final class GameStreamUiSetup {
                 @Override public void gamepad(int buttons, short lx, short ly, short rx, short ry, byte lt, byte rt) {
                     if (game.controllerHandler != null) game.controllerHandler.reportLayoutGamepadState(buttons, lx, ly, rx, ry, lt, rt);
                 }
-            }, () -> game.foreground && game.connected && game.grabbedInput && game.streamMenu == null && game.conn.canSendInput(),
+            }, () -> game.foreground && game.connected && game.grabbedInput && game.streamMenu == null
+                    && game.conn != null && game.conn.canSendInput(),
                     game.menuActions::showStreamDialog);
             game.gameTouchControls.setStreamTouchListener(game.touchInput::onTouchControlsPassthrough);
             game.gameTouchControls.setGestureCancelListener(game.touchInput::cancelTouchInput);
@@ -560,6 +547,11 @@ final class GameStreamUiSetup {
             });
             ((FrameLayout) game.streamView.getParent()).addView(game.micButton, game.micButton.layoutParams());
             game.touchInput.updateMicButton();
+            game.conn.setMicrophoneStateListener(() -> game.runOnUiThread(() -> {
+                if (!game.isFinishing() && !game.isDestroyed()) {
+                    game.touchInput.updateMicButton();
+                }
+            }));
         }
         if (MenuButton.offered(game)) {
             game.menuButton = new MenuButton(game, new MenuButton.Host() {
@@ -624,6 +616,7 @@ final class GameStreamUiSetup {
             return true;
         }
         game.renderView.getHolder().addCallback(game);
+        game.grabbedInput = true;
         return true;
     }
 
@@ -669,6 +662,7 @@ final class GameStreamUiSetup {
     }
 
     static void readCoverInto(Game game, GameConnection conn, ConnectingScreen screen) {
+        if (screen == null) return;
         if (conn.connectingCover != null) { screen.showCover(conn.connectingCover); return; }
         Intent intent = game.getIntent();
         String uuid = intent.getStringExtra(Game.EXTRA_PC_UUID);
@@ -682,9 +676,27 @@ final class GameStreamUiSetup {
             Bitmap cover = file.exists()
                     ? ConnectingScreen.readCover(file.getPath(), window.widthPixels, window.heightPixels) : null;
             if (cover == null) return;
-            if (conn.menuCover == null) conn.menuCover = menuCover(cover, menuWidth, menuHeight);
-            if (!game.connected) conn.connectingCover = cover;
-            screen.showCover(cover);
+            Bitmap scaledMenu = conn.menuCover == null ? menuCover(cover, menuWidth, menuHeight) : null;
+            game.runOnUiThread(() -> {
+                if (game.isFinishing() || game.isDestroyed()) {
+                    if (scaledMenu != null && scaledMenu != cover) scaledMenu.recycle();
+                    cover.recycle();
+                    return;
+                }
+                if (conn.menuCover == null && scaledMenu != null) {
+                    conn.menuCover = scaledMenu;
+                } else if (scaledMenu != null && scaledMenu != cover) {
+                    scaledMenu.recycle();
+                }
+                if (!game.connected && !screen.isDismissed()) {
+                    conn.connectingCover = cover;
+                }
+                if (!screen.isDismissed()) {
+                    screen.showCover(cover);
+                } else if (conn.menuCover != cover && conn.connectingCover != cover) {
+                    cover.recycle();
+                }
+            });
         }, "Connecting cover").start();
     }
 

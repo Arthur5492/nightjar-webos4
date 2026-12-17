@@ -22,6 +22,8 @@ use crate::logf;
 
 /// Disk budget for cached box-art thumbnails under `<data_dir>/covers/` (40 MiB).
 const COVER_DISK_BUDGET: u64 = 40 * 1024 * 1024;
+/// High-water mark above [`COVER_DISK_BUDGET`] before scanning the disk cache to prune.
+const COVER_DISK_HIGH_WATER: u64 = COVER_DISK_BUDGET + 4 * 1024 * 1024;
 
 const MDNS_SERVICE: &str = "_nvstream._tcp.local.";
 
@@ -70,6 +72,9 @@ impl Hosts {
         manager.set_listener(Some(Arc::new(move |_snapshot: &HostSnapshot| {
             send_event(&tx, Event::HostsChanged);
         })));
+        // Each poll is a fresh TLS handshake on a weak TV CPU: stretch the steady-state
+        // cadence, and pause polling entirely while streaming (see `App::sync_host_polling`).
+        manager.set_poll_cadence(5_000, 12_000);
         manager.start_polling();
         let covers = start_cover_worker(events.clone());
         let mut hosts = Self {
@@ -125,6 +130,12 @@ impl Hosts {
 
     pub fn address(&self, uuid: &str) -> Option<String> {
         self.reach(uuid).map(|r| r.address)
+    }
+
+    /// Parks or resumes the background serverinfo polls. Paused while a stream is
+    /// connecting or running; resuming forces one immediate pass per PC.
+    pub fn set_polling_paused(&self, paused: bool) {
+        self.manager.set_polling_paused(paused);
     }
 
     /// Reads a PC again on a worker: one that is off waits out its connection timeouts there,
@@ -368,16 +379,13 @@ impl Hosts {
         });
     }
 
+    /// Closing from the PC list must also finish before a reconnect starts.
     pub fn quit_app(&self, uuid: &str) {
         let events = self.events.clone();
         let uuid = uuid.to_owned();
         let client = self.client(&uuid);
-        std::thread::spawn(move || {
-            let result = client.and_then(|c| match c.cancel() {
-                Ok(true) => Ok(()),
-                Ok(false) => Err("The PC did not close the game.".to_owned()),
-                Err(e) => Err(e.to_string()),
-            });
+        crate::stream::spawn_host_teardown(move || {
+            let result = client.and_then(crate::quit::quit_app);
             send_event(&events, Event::Quit { uuid, result });
         });
     }
@@ -463,7 +471,7 @@ fn start_cover_worker(events: Sender<Event>) -> Sender<CoverJob> {
     let (tx, rx) = std::sync::mpsc::channel::<CoverJob>();
     let root = crate::paths::data_dir().join("covers");
     let _ = std::thread::Builder::new().name("covers".into()).spawn(move || {
-        prune_cover_disk_cache(&root, COVER_DISK_BUDGET);
+        let mut cache_bytes = prune_cover_disk_cache(&root, COVER_DISK_BUDGET);
         while let Ok(job) = rx.recv() {
             let dir = root.join(safe_name(&job.uuid));
             let _ = std::fs::create_dir_all(&dir);
@@ -486,7 +494,8 @@ fn start_cover_worker(events: Sender<Event>) -> Sender<CoverJob> {
                 Err(_) => match job.client.as_ref().map(|c| c.box_art(job.app_id)) {
                     Ok(Ok(bytes)) if nightjar_core::http::is_placeholder_box_art(&bytes) => {
                         if std::fs::write(&file, b"").is_ok() {
-                            remove_stale_cover_versions(&dir, job.app_id, &file);
+                            let freed = remove_stale_cover_versions(&dir, job.app_id, &file);
+                            cache_bytes = cache_bytes.saturating_sub(freed);
                             wrote_cache = true;
                         }
                         CoverOutcome::Missing
@@ -496,8 +505,12 @@ fn start_cover_worker(events: Sender<Event>) -> Sender<CoverJob> {
                             let part = file.with_extension("part");
                             match thumb.save_with_format(&part, image::ImageFormat::Png) {
                                 Ok(()) => {
+                                    let added = std::fs::metadata(&part).map_or(0, |m| m.len());
                                     if std::fs::rename(&part, &file).is_ok() {
-                                        remove_stale_cover_versions(&dir, job.app_id, &file);
+                                        let freed =
+                                            remove_stale_cover_versions(&dir, job.app_id, &file);
+                                        cache_bytes =
+                                            cache_bytes.saturating_sub(freed).saturating_add(added);
                                         wrote_cache = true;
                                     } else {
                                         let _ = std::fs::remove_file(&part);
@@ -522,8 +535,8 @@ fn start_cover_worker(events: Sender<Event>) -> Sender<CoverJob> {
                     }
                 },
             };
-            if wrote_cache {
-                prune_cover_disk_cache(&root, COVER_DISK_BUDGET);
+            if wrote_cache && cache_bytes > COVER_DISK_HIGH_WATER {
+                cache_bytes = prune_cover_disk_cache(&root, COVER_DISK_BUDGET);
             }
             let event = match cover {
                 CoverOutcome::Ready(cover) => {
@@ -561,12 +574,14 @@ fn start_cover_worker(events: Sender<Event>) -> Sender<CoverJob> {
     tx
 }
 
-/// Removes stale cached `{app_id}-*.png` files for `app_id` in `dir` other than `keep`.
-fn remove_stale_cover_versions(dir: &Path, app_id: i32, keep: &Path) {
+/// Removes stale cached `{app_id}-*.png` files for `app_id` in `dir` other than `keep`,
+/// returning the total bytes removed.
+fn remove_stale_cover_versions(dir: &Path, app_id: i32, keep: &Path) -> u64 {
     let prefix = format!("{app_id}-");
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return 0;
     };
+    let mut freed = 0u64;
     for entry in entries.flatten() {
         let path = entry.path();
         if path == keep {
@@ -576,16 +591,20 @@ fn remove_stale_cover_versions(dir: &Path, app_id: i32, keep: &Path) {
             continue;
         };
         if name.starts_with(&prefix) && name.ends_with(".png") {
-            let _ = std::fs::remove_file(&path);
+            let size = entry.metadata().map_or(0, |m| m.len());
+            if std::fs::remove_file(&path).is_ok() {
+                freed = freed.saturating_add(size);
+            }
         }
     }
+    freed
 }
 
 /// Prunes cached cover files under `root` oldest-mtime-first until total disk usage fits within
-/// `budget` bytes.
-fn prune_cover_disk_cache(root: &Path, budget: u64) {
+/// `budget` bytes, returning the remaining bytes on disk.
+fn prune_cover_disk_cache(root: &Path, budget: u64) -> u64 {
     let Ok(hosts) = std::fs::read_dir(root) else {
-        return;
+        return 0;
     };
     let mut files: Vec<(SystemTime, u64, std::path::PathBuf)> = Vec::new();
     let mut total: u64 = 0;
@@ -615,7 +634,7 @@ fn prune_cover_disk_cache(root: &Path, budget: u64) {
         }
     }
     if total <= budget {
-        return;
+        return total;
     }
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
     for (_, size, path) in files {
@@ -626,6 +645,7 @@ fn prune_cover_disk_cache(root: &Path, budget: u64) {
             total = total.saturating_sub(size);
         }
     }
+    total
 }
 
 /// A cover from the PC (PNG or JPEG) at a little over the size a tile draws it.
@@ -771,12 +791,29 @@ mod tests {
         std::fs::write(&f3, vec![3u8; 40]).expect("write f3");
 
         // Total is 120 bytes; budget 80 bytes must evict the oldest file (f1).
-        prune_cover_disk_cache(&root, 80);
+        let remaining = prune_cover_disk_cache(&root, 80);
+        assert_eq!(remaining, 80);
 
         assert!(!f1.exists(), "oldest cover should be evicted");
         assert!(f2.exists(), "newer cover f2 should stay");
         assert!(f3.exists(), "newest cover f3 should stay");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_stale_cover_versions_reports_freed_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "nightjar-webos-freed-covers-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let old = dir.join("7-v1.png");
+        let keep = dir.join("7-v2.png");
+        std::fs::write(&old, vec![0u8; 32]).expect("write old");
+        std::fs::write(&keep, vec![0u8; 48]).expect("write keep");
+        assert_eq!(remove_stale_cover_versions(&dir, 7, &keep), 32);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

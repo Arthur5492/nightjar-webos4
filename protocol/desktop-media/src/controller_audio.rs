@@ -241,6 +241,8 @@ pub fn inputs() -> Vec<(SDL_AudioDeviceID, String)> {
 
 fn devices(recording: bool) -> Vec<(SDL_AudioDeviceID, String)> {
     let mut result = Vec::new();
+    // SAFETY: SDL returns null or a heap array of `count` device IDs freed via `SDL_free` below;
+    // non-null device names are valid NUL-terminated strings borrowed from SDL during the call.
     unsafe {
         let mut count = 0;
         let devices = if recording { SDL_GetAudioRecordingDevices(&mut count) } else { SDL_GetAudioPlaybackDevices(&mut count) };
@@ -278,14 +280,21 @@ pub struct Audio {
     dirty: bool,
     waveform: bool,
     effect: [u8; 47],
+    last_hid_poll: Option<Instant>,
 }
+
+const HID_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 impl Audio {
     pub fn open(device: SDL_AudioDeviceID, pad: *mut SDL_Gamepad) -> Result<Self, String> {
         let playback = Arc::new(Mutex::new(Playback::default()));
         let spec = SDL_AudioSpec { format: SDL_AUDIO_S16, channels: 4, freq: 48000 };
+        // SAFETY: `spec` is valid for the call; `playback` is owned by `Audio` and stays alive
+        // until `Drop` destroys `stream` (draining any active `play` callbacks first).
         let stream = unsafe { SDL_OpenAudioDeviceStream(device, &spec, Some(play), Arc::as_ptr(&playback).cast_mut().cast()) };
         if stream.is_null() { return Err(crate::sdl::error()); }
+        // SAFETY: `pad` is either null (SDL returns null) or a live `SDL_Gamepad`;
+        // `SDL_hid_open_path` is only invoked when `path` is non-null.
         let hid = unsafe {
             let path = SDL_GetGamepadPath(pad);
             if path.is_null() { std::ptr::null_mut() } else { SDL_hid_open_path(path) }
@@ -293,8 +302,9 @@ impl Audio {
         let mut audio = Self { stream, playback, device, input: None, headphone_override: None,
             detected_headphones: None, hid, microphone: None, microphone_sequence: 0,
             negotiated: false, microphone_accepted: false, host_muted: false, muted: true,
-            dirty: true, waveform: false, effect: [0; 47] };
+            dirty: true, waveform: false, effect: [0; 47], last_hid_poll: None };
         audio.effect[4..8].copy_from_slice(&[80, 61, 64, 0x30]);
+        // SAFETY: `stream` is non-null and was just opened by `SDL_OpenAudioDeviceStream`.
         if !unsafe { SDL_ResumeAudioStreamDevice(stream) } { return Err(crate::sdl::error()); }
         Ok(audio)
     }
@@ -341,18 +351,35 @@ impl Audio {
     }
 
     pub fn removed(&mut self, device: SDL_AudioDeviceID) -> bool {
-        if self.input == Some(device) || self.microphone.as_ref().is_some_and(|m| unsafe { SDL_GetAudioStreamDevice(m.stream) } == device) {
+        if self.input == Some(device)
+            || self.microphone.as_ref().is_some_and(|m| {
+                // SAFETY: `m.stream` is a live `SDL_AudioStream` owned by `Microphone`.
+                unsafe { SDL_GetAudioStreamDevice(m.stream) == device }
+            })
+        {
             self.set_input(None);
         }
-        self.device == device || unsafe { SDL_GetAudioStreamDevice(self.stream) } == device
+        self.device == device
+            || {
+                // SAFETY: `self.stream` is a live `SDL_AudioStream` owned by `self`.
+                unsafe { SDL_GetAudioStreamDevice(self.stream) == device }
+            }
     }
 
     pub fn update(&mut self, pad: *mut SDL_Gamepad) {
-        if !self.hid.is_null() {
+        let now = Instant::now();
+        if !self.hid.is_null()
+            && self
+                .last_hid_poll
+                .is_none_or(|last| now.saturating_duration_since(last) >= HID_POLL_INTERVAL)
+        {
+            self.last_hid_poll = Some(now);
             let mut report = [0u8; 64];
             for _ in 0..64 {
+                // SAFETY: `self.hid` was checked non-null above and `report` is a writable 64-byte buffer.
                 let bytes = unsafe { SDL_hid_read_timeout(self.hid, report.as_mut_ptr(), report.len(), 0) };
                 if bytes < 0 {
+                    // SAFETY: `self.hid` is an open HID handle owned by `self` and cleared to null below.
                     unsafe { SDL_hid_close(self.hid) };
                     self.hid = std::ptr::null_mut();
                     self.detected_headphones = None;
@@ -363,17 +390,20 @@ impl Audio {
             }
         }
         let route = self.negotiated && self.headphones();
-        {
+        let active = {
             let mut playback = lock(&self.playback);
             if playback.routed != route {
                 playback.routed = route;
                 playback.headphones = Queue::default();
                 self.dirty = true;
             }
-        }
-        let active = self.active();
+            playback.haptics.active(now)
+        };
         if active != self.waveform {
-            if active { unsafe { SDL_RumbleGamepad(pad, 0, 0, 0) }; }
+            if active {
+                // SAFETY: `pad` is either null (no-op in SDL) or a live `SDL_Gamepad` on the main thread.
+                unsafe { SDL_RumbleGamepad(pad, 0, 0, 0) };
+            }
             self.waveform = active;
             self.dirty = true;
         }
@@ -387,6 +417,7 @@ impl Audio {
         effect[7] = (effect[7] & 0xcf) | if self.headphones() { 0 } else { 0x30 };
         if self.muted || self.host_muted { effect[8] = 1; effect[9] |= 0x10; }
         else { effect[8] = 0; effect[9] &= !0x10; }
+        // SAFETY: `pad` is either null (no-op in SDL) or a live `SDL_Gamepad`; `effect` is valid for its length.
         unsafe { SDL_SendGamepadEffect(pad, effect.as_ptr().cast(), effect.len() as i32) };
     }
 
@@ -408,6 +439,7 @@ impl Audio {
     pub fn reset(&self, pad: *mut SDL_Gamepad) {
         let mut effect = [0u8; 47];
         effect[0] = 3;
+        // SAFETY: `pad` is either null (no-op in SDL) or a live `SDL_Gamepad`; `effect` is valid for its length.
         unsafe { SDL_SendGamepadEffect(pad, effect.as_ptr().cast(), effect.len() as i32) };
     }
 }
@@ -416,9 +448,13 @@ impl Drop for Audio {
     fn drop(&mut self) {
         lock(&self.playback).routed = false;
         self.microphone = None;
-        // Destroy waits for callbacks before freeing their userdata.
+        // SAFETY: `self.stream` is owned by `self`; `SDL_DestroyAudioStream` waits for active
+        // callbacks to finish before `self.playback` is dropped.
         unsafe { SDL_DestroyAudioStream(self.stream) };
-        if !self.hid.is_null() { unsafe { SDL_hid_close(self.hid) }; }
+        if !self.hid.is_null() {
+            // SAFETY: `self.hid` is an open HID handle owned by `self` and closed once on drop.
+            unsafe { SDL_hid_close(self.hid) };
+        }
     }
 }
 
@@ -436,6 +472,7 @@ unsafe extern "C" fn record(userdata: *mut c_void, stream: *mut SDL_AudioStream,
     let bytes = std::mem::size_of_val(&samples) as i32;
     // SAFETY: `stream` is the live SDL audio stream passed to this callback.
     while unsafe { SDL_GetAudioStreamAvailable(stream) } >= bytes {
+        // SAFETY: `stream` is live and `samples` is a writable buffer of `bytes` bytes.
         if unsafe { SDL_GetAudioStreamData(stream, samples.as_mut_ptr().cast(), bytes) } != bytes {
             capture.failed = true;
             capture.shared.notify(Notice::MicrophoneFailed(format!("Controller microphone failed: {}", crate::sdl::error())));
@@ -458,16 +495,23 @@ impl Microphone {
         let (sender, packets) = sync_channel(4);
         let mut capture = Box::new(Capture { sender, shared, failed: false });
         let spec = SDL_AudioSpec { format: SDL_AUDIO_S16, channels: 2, freq: 48000 };
+        // SAFETY: `spec` is valid for the call; `capture` is heap-pinned in a `Box` owned by
+        // `Microphone` and kept alive until `Drop` destroys `stream` (which drains callbacks).
         let stream = unsafe { SDL_OpenAudioDeviceStream(device, &spec, Some(record), (&mut *capture as *mut Capture).cast()) };
         if stream.is_null() { return Err(format!("Could not open the controller microphone: {}", crate::sdl::error())); }
         let microphone = Self { stream, _capture: capture, packets };
+        // SAFETY: `stream` is non-null and was just opened by `SDL_OpenAudioDeviceStream`.
         if !unsafe { SDL_ResumeAudioStreamDevice(stream) } { return Err(format!("Could not start the controller microphone: {}", crate::sdl::error())); }
         Ok(microphone)
     }
 }
 
 impl Drop for Microphone {
-    fn drop(&mut self) { unsafe { SDL_DestroyAudioStream(self.stream) }; }
+    fn drop(&mut self) {
+        // SAFETY: `self.stream` is owned by `self`; destroying it waits for any active `record`
+        // callback to finish before `_capture` is dropped.
+        unsafe { SDL_DestroyAudioStream(self.stream) };
+    }
 }
 
 pub fn valid_control(p: &[u8]) -> bool {

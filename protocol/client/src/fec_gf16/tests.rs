@@ -10,7 +10,7 @@ use rubylight_protocol::fec_gf16::{
 /// Packets as the host frames them (`butterpollo_media_policy::fec_gf16`), plaintext: frame
 /// header and payload over `slice`-byte shards, `blocks` of at most `per_block` data shards,
 /// `percent` parity.
-fn frame_packets(
+pub(crate) fn frame_packets(
     frame: u32,
     payload: &[u8],
     slice: usize,
@@ -70,6 +70,22 @@ fn frame_packets(
 
 fn picture(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i * 13 + i / 501) as u8).collect()
+}
+
+/// Reorders a frame's packets so its final block arrives before every earlier block.
+fn final_block_first(packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut final_block = Vec::new();
+    let mut earlier = Vec::new();
+    for packet in packets {
+        let header = BlockHeader::decode(&packet[HEADER_OFFSET..]).unwrap();
+        if header.block_index + 1 == header.block_count {
+            final_block.push(packet);
+        } else {
+            earlier.push(packet);
+        }
+    }
+    final_block.extend(earlier);
+    final_block
 }
 
 fn assemble(packets: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Gf16Frame>, FecError> {
@@ -276,6 +292,162 @@ fn assembler_recycles_blocks_across_varying_frame_sizes_and_recovery() {
 }
 
 #[test]
+fn a_jumbo_frame_gives_its_memory_back_to_a_normal_stream() {
+    let mut assembler = Gf16FrameAssembler::default();
+    // A jumbo frame: 8160-byte shards, 512 of them in one block (some 4 MiB of shards).
+    let jumbo = picture(512 * 8160 - 8);
+    for packet in &frame_packets(1, &jumbo, 8160, 8192, 20) {
+        assembler.push(packet).unwrap();
+    }
+    let held = assembler.blocks[0].as_ref().unwrap().data.capacity();
+    assert!(held > 4_000_000, "the jumbo block holds {held} bytes");
+    // Back to a normal stream: 1368-byte shards, so the jumbo block's buffers are given back
+    // when the next frame starts.
+    let normal = picture(200 * 1368 - 8);
+    for packet in &frame_packets(2, &normal, 1368, 8192, 20) {
+        assembler.push(packet).unwrap();
+    }
+    let block = assembler.blocks[0].as_ref().unwrap();
+    let data_need = 200 * 1368;
+    let parity_need = 40 * 1368;
+    assert!(
+        block.data.capacity() <= data_need * RETAIN_FACTOR,
+        "the jumbo data buffer was given back: {} bytes",
+        block.data.capacity()
+    );
+    assert!(
+        block.parity_data.capacity() <= parity_need * RETAIN_FACTOR,
+        "the jumbo parity buffer was given back: {} bytes",
+        block.parity_data.capacity()
+    );
+    assert!(assembler.retained_bytes() <= MAX_RECYCLED_BYTES);
+}
+
+#[test]
+fn a_steady_stream_reuses_its_block_buffers_without_reallocating() {
+    let mut assembler = Gf16FrameAssembler::default();
+    let payload = picture(200 * 1368 - 8);
+    for packet in &frame_packets(1, &payload, 1368, 8192, 20) {
+        assembler.push(packet).unwrap();
+    }
+    let (data, parity) = {
+        let block = assembler.blocks[0].as_ref().unwrap();
+        (
+            (block.data.as_ptr(), block.data.capacity()),
+            (block.parity_data.as_ptr(), block.parity_data.capacity()),
+        )
+    };
+    // Frames of the same shape, one after the other, keep the block's buffers.
+    for frame in 2..=3 {
+        for packet in &frame_packets(frame, &payload, 1368, 8192, 20) {
+            assembler.push(packet).unwrap();
+        }
+        let block = assembler.blocks[0].as_ref().unwrap();
+        assert_eq!(
+            (block.data.as_ptr(), block.data.capacity()),
+            data,
+            "frame {frame} reuses the data buffer"
+        );
+        assert_eq!(
+            (block.parity_data.as_ptr(), block.parity_data.capacity()),
+            parity,
+            "frame {frame} reuses the parity buffer"
+        );
+    }
+}
+
+#[test]
+fn a_multiblock_frame_whose_small_final_block_arrives_first_reuses_block_buffers() {
+    let mut assembler = Gf16FrameAssembler::default();
+    // 9 data shards in blocks of 8: block 0 has 8, final block 1 has 1. All share 1000-byte
+    // shards, so block 0's buffer must survive block 1 arriving first for the next frame.
+    let payload = picture(9 * 1000 - 8);
+    let mut completed = false;
+    for packet in &frame_packets(1, &payload, 1000, 8, 20) {
+        completed |= assembler.push(packet).unwrap().is_some();
+    }
+    assert!(completed, "frame 1 assembled");
+    let buffers = |assembler: &Gf16FrameAssembler| {
+        assembler
+            .blocks
+            .iter()
+            .flatten()
+            .map(|block| {
+                (
+                    block.data.as_ptr(),
+                    block.data.capacity(),
+                    block.parity_data.as_ptr(),
+                    block.parity_data.capacity(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = buffers(&assembler);
+    assert_eq!(before.len(), 2);
+    assert!(
+        before[0].1 >= 8 * 1000,
+        "block 0 allocated room for 8 shards: {}",
+        before[0].1
+    );
+    let second = final_block_first(frame_packets(2, &payload, 1000, 8, 20));
+    let mut out = None;
+    for packet in &second {
+        if let Some(frame) = assembler.push(packet).unwrap() {
+            out = Some(frame);
+        }
+    }
+    assert_eq!(out.unwrap().frame_index, 2);
+    assert_eq!(
+        buffers(&assembler),
+        before,
+        "arriving final block first keeps both reused blocks' buffers intact"
+    );
+}
+
+#[test]
+fn alternating_frame_sizes_keep_recycled_block_capacities() {
+    let mut assembler = Gf16FrameAssembler::default();
+    let large = picture(9 * 1000 - 8); // blocks of 8 + 1 data shards
+    let small = picture(2 * 1000 - 8); // one block of 2 data shards
+    let push_frame = |assembler: &mut Gf16FrameAssembler, frame: u32, payload: &[u8]| {
+        let mut out = None;
+        for packet in &frame_packets(frame, payload, 1000, 8, 20) {
+            if let Some(done) = assembler.push(packet).unwrap() {
+                out = Some(done);
+            }
+        }
+        assert_eq!(out.unwrap().frame_index, frame);
+    };
+    push_frame(&mut assembler, 1, &large);
+    push_frame(&mut assembler, 2, &small);
+    assert!(
+        assembler
+            .recycled
+            .iter()
+            .any(|block| block.data.capacity() >= 8 * 1000),
+        "the small frame kept the recycled 8-shard buffer: {:?}",
+        assembler
+            .recycled
+            .iter()
+            .map(|block| block.data.capacity())
+            .collect::<Vec<_>>()
+    );
+    for frame in 3..=10 {
+        let payload = if frame % 2 == 0 { &small } else { &large };
+        push_frame(&mut assembler, frame, payload);
+        assert!(
+            assembler
+                .blocks
+                .iter()
+                .flatten()
+                .chain(assembler.recycled.iter())
+                .all(|block| block.data.capacity() >= 8 * 1000),
+            "every block keeps the large frame's capacity after frame {frame}"
+        );
+    }
+}
+
+#[test]
 fn push_into_reuses_buffer_and_rejects_finished_or_older_frames() {
     let mut assembler = Gf16FrameAssembler::default();
     let large: Vec<u8> = (0u8..=255).cycle().take(5000).collect();
@@ -316,4 +488,92 @@ fn push_into_reuses_buffer_and_rejects_finished_or_older_frames() {
     let block0 = assembler.blocks[0].as_ref().unwrap();
     assert!(block0.data.len() > block0.data_len);
     assert!(block0.parity_data.len() > block0.parity_len);
+}
+
+#[test]
+fn push_into_does_not_latch_finished_on_header_or_dimension_error() {
+    // 1) If `finish_frame` rejects a corrupted GF(2^16) frame header after `block.finish()`,
+    // `finished` must remain false so advancing to the next frame counts it as dropped.
+    let mut assembler = Gf16FrameAssembler::default();
+    let mut frame1 = frame_packets(1, &picture(900), 600, 100, 20);
+    // Data shards = 2 (bytes 0..8 = header + payload; corrupt `last_payload_len` > slice).
+    frame1[0][PAYLOAD_OFFSET + 4..PAYLOAD_OFFSET + 6].copy_from_slice(&(605u16).to_le_bytes());
+    assert!(matches!(assembler.push(&frame1[0]), Ok(None)));
+    assert!(assembler.push(&frame1[1]).is_err());
+    assert_eq!(assembler.current_frame(), Some(1));
+    assert_eq!(assembler.frames_dropped, 0);
+
+    let frame2_payload = picture(900);
+    let frame2 = frame_packets(2, &frame2_payload, 600, 100, 20);
+    let mut out = None;
+    for pkt in &frame2[..2] {
+        if let Some(f) = assembler.push(pkt).expect("frame 2 clean") {
+            out = Some(f);
+        }
+    }
+    let assembled2 = out.expect("frame 2 must assemble cleanly");
+    assert_eq!(assembled2.data, frame2_payload);
+    assert_eq!(
+        assembler.frames_dropped, 1,
+        "failed frame 1 must increment frames_dropped on frame transition"
+    );
+
+    // 2) Mismatched shard dimensions/payload sizes must return Err without mutating the active frame.
+    let frame3_payload = picture(900);
+    let frame3 = frame_packets(3, &frame3_payload, 600, 100, 20);
+    assert!(matches!(assembler.push(&frame3[0]), Ok(None)));
+    assert_eq!(assembler.current_frame(), Some(3));
+    assert_eq!(assembler.shard_counts(), (2, 1, 1, 0));
+
+    let mut wrong_len = frame3[1].clone();
+    wrong_len.truncate(wrong_len.len() - 8);
+    assert!(assembler.push(&wrong_len).is_err());
+    assert_eq!(assembler.current_frame(), Some(3));
+    assert_eq!(assembler.shard_counts(), (2, 1, 1, 0));
+
+    let mut wrong_count = frame3[1].clone();
+    let bad_hdr = BlockHeader {
+        shard_index: 1,
+        data_shards: 3,
+        parity_shards: 1,
+        block_index: 0,
+        block_count: 1,
+    };
+    wrong_count[HEADER_OFFSET..PAYLOAD_OFFSET].copy_from_slice(&bad_hdr.encode());
+    assert!(assembler.push(&wrong_count).is_err());
+    assert_eq!(assembler.current_frame(), Some(3));
+    assert_eq!(assembler.shard_counts(), (2, 1, 1, 0));
+
+    // Real shard 1 still completes frame 3 cleanly.
+    let assembled3 = assembler
+        .push(&frame3[1])
+        .expect("real shard 1 succeeds")
+        .expect("frame 3 completes");
+    assert_eq!(assembled3.data, frame3_payload);
+
+    // 3) An undersized single-shard frame must fail before switching current_frame.
+    let frame4_payload = picture(900);
+    let frame4 = frame_packets(4, &frame4_payload, 600, 100, 20);
+    assert!(matches!(assembler.push(&frame4[0]), Ok(None)));
+    let mut bad_single = vec![0u8; PAYLOAD_OFFSET + 4];
+    bad_single[0] = 0x90;
+    bad_single[20..24].copy_from_slice(&5u32.to_le_bytes());
+    bad_single[MULTI_FEC_FLAGS_OFFSET] = 0x10 | MULTI_FEC_FLAG_GF16;
+    bad_single[HEADER_OFFSET..PAYLOAD_OFFSET].copy_from_slice(
+        &BlockHeader {
+            shard_index: 0,
+            data_shards: 1,
+            parity_shards: 0,
+            block_index: 0,
+            block_count: 1,
+        }
+        .encode(),
+    );
+    assert!(assembler.push(&bad_single).is_err());
+    assert_eq!(assembler.current_frame(), Some(4));
+    let assembled4 = assembler
+        .push(&frame4[1])
+        .expect("frame 4 unaffected")
+        .expect("frame 4 completes");
+    assert_eq!(assembled4.data, frame4_payload);
 }

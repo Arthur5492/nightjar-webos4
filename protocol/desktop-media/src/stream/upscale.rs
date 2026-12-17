@@ -1,3 +1,5 @@
+//! GPU post-processing shader passes and FSR/SGSR frame upscaling pipeline.
+
 use std::ptr;
 
 use sdl3_sys::everything::*;
@@ -45,6 +47,40 @@ impl Pass {
         { self.native.is_some() }
         #[cfg(not(windows))]
         { false }
+    }
+
+    /// A render state for this pass with `parameters` written once and never changed: callers
+    /// drawing the same uniforms every frame (`pyrowave_gpu`'s 11 reconstruction steps) bind it
+    /// instead of reallocating and copying the uniform buffer on every draw.
+    pub(super) unsafe fn new_state(&self, renderer: *mut SDL_Renderer, parameters: &[u32; 8]) -> *mut SDL_GPURenderState {
+        // SAFETY: caller guarantees `renderer` is live and `self.shader` belongs to its device.
+        unsafe {
+            if self.shader.is_null() { return ptr::null_mut(); }
+            let state = SDL_CreateGPURenderState(renderer, &SDL_GPURenderStateCreateInfo { fragment_shader: self.shader, ..Default::default() });
+            if state.is_null() { return ptr::null_mut(); }
+            if !SDL_SetGPURenderStateFragmentUniforms(state, 0, parameters.as_ptr().cast(), 32) {
+                SDL_DestroyGPURenderState(state);
+                return ptr::null_mut();
+            }
+            state
+        }
+    }
+
+    /// Draws the pass with an immutable prebuilt render state, flushing afterwards.
+    pub(super) unsafe fn draw_state_flushed(&self, renderer: *mut SDL_Renderer, input: *mut SDL_Texture, output: *mut SDL_Texture, state: *mut SDL_GPURenderState, area: Option<(u32, u32)>) -> bool {
+        // SAFETY: caller guarantees `renderer`, `input`, `output`, and `state` are live on this
+        // thread, and the pass is not a native D3D11 filter.
+        unsafe {
+            let previous = SDL_GetRenderTarget(renderer);
+            if !SDL_SetRenderTarget(renderer, output) { return false; }
+            let area = area.map(|(width, height)| SDL_FRect { x: 0.0, y: 0.0, w: width as f32, h: height as f32 });
+            let area = area.as_ref().map_or(ptr::null(), |area| area as *const _);
+            let mut ok = SDL_SetGPURenderState(renderer, state) && SDL_RenderTexture(renderer, input, ptr::null(), area);
+            if ok { ok = SDL_FlushRenderer(renderer); }
+            SDL_SetGPURenderState(renderer, ptr::null_mut());
+            SDL_SetRenderTarget(renderer, previous);
+            ok
+        }
     }
 
     /// Draws the pass assuming the caller already flushed SDL's command queue, flushing afterwards

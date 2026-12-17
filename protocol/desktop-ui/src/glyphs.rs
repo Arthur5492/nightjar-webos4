@@ -275,6 +275,24 @@ pub fn width(ui: &Ui, pieces: &[Piece]) -> f32 {
     pieces.iter().map(|p| measure(ui, p).0).sum()
 }
 
+/// Where to draw `g` so it sits in the middle of a cap centred on `at`. A text box keeps room for
+/// accents above and descenders below, so ○ × □ △, capitals and digits centred by their box sit
+/// high in a round or square cap: those are centred on their ink instead (across too, for one
+/// glyph). Text with lowercase letters keeps its box, so a descender does not lift the word.
+pub fn centred_on_ink(g: &egui::Galley, at: Pos2) -> Pos2 {
+    let ink = g.mesh_bounds;
+    let box_pos = at - g.size() / 2.0;
+    if !ink.is_finite() || ink.height() <= 0.0 || g.text().chars().any(char::is_lowercase) {
+        return box_pos;
+    }
+    let x = if g.text().chars().count() == 1 {
+        at.x - ink.center().x
+    } else {
+        box_pos.x
+    };
+    pos2(x, at.y - ink.center().y)
+}
+
 /// Draws `pieces` left to right from `left`, centred on its height.
 pub fn paint(ui: &Ui, left: Pos2, pieces: &[Piece]) {
     paint_measured(ui, left, pieces, pieces.iter().map(|p| measure(ui, p)));
@@ -291,7 +309,7 @@ fn paint_measured(
     let mid = left.y;
     for (piece, (w, g)) in pieces.iter().zip(measured) {
         let rect = Rect::from_min_size(pos2(x, mid - HEIGHT / 2.0), vec2(w, HEIGHT));
-        let centred = |g: &std::sync::Arc<egui::Galley>, at: Pos2| at - g.size() / 2.0;
+        let centred = |g: &std::sync::Arc<egui::Galley>, at: Pos2| centred_on_ink(g, at);
         match piece {
             Piece::Key(_) => {
                 // A keycap: a darker edge under a raised top.
@@ -341,6 +359,15 @@ pub fn show(ui: &mut Ui, pieces: &[Piece]) -> Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(total_w, HEIGHT), egui::Sense::hover());
     paint_measured(ui, rect.left_center(), pieces, measured);
     rect
+}
+
+/// [`show`] in a wrapped row: it may go on to the next line after an "or", so a long shortcut never
+/// makes a narrow page wider.
+pub fn show_wrapped(ui: &mut Ui, pieces: &[Piece]) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    for way in pieces.split_inclusive(|piece| matches!(piece, Piece::Or)) {
+        show(ui, way);
+    }
 }
 
 /// Line icons for the stream controls and the Help page, drawn with the painter (Figtree has no

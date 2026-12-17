@@ -2,6 +2,10 @@ package com.limelight;
 
 import java.util.logging.Logger;
 
+/**
+ * Application logging facade writing to {@link Logger} while retaining a redacted ring buffer
+ * for problem reports.
+ */
 public class LimeLog {
     private static final Logger LOGGER = Logger.getLogger(LimeLog.class.getName());
     private static final com.limelight.utils.RedactedLog REPORT_LOG = new com.limelight.utils.RedactedLog(System::currentTimeMillis);

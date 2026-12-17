@@ -480,11 +480,7 @@ impl DeckImuShared {
         if !self.sending.load(Ordering::Acquire) || self.refused.load(Ordering::Acquire) {
             return None;
         }
-        let mapping = self
-            .mapping
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let mapping = self.mapping.lock().unwrap_or_else(|p| p.into_inner());
         if !self.allows_input(&mapping) {
             return None;
         }
@@ -494,6 +490,7 @@ impl DeckImuShared {
         let gyro = gyro_gate
             .should_emit(now_us, self.gyro_rate_hz.load(Ordering::Acquire))
             .then(|| mapping.map_gyro(sample.gyro_dps));
+        drop(mapping);
         (accel.is_some() || gyro.is_some())
             .then(|| (self.sent_as.load(Ordering::Acquire), accel, gyro))
     }
@@ -511,13 +508,17 @@ impl DeckImuShared {
         let sample = parse_deck_hid_report(report)?;
         let active =
             self.sending.load(Ordering::Acquire) && !self.refused.load(Ordering::Acquire);
-        let mapping = self
-            .mapping
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let allowed = active && self.allows_input(&mapping);
-        let touch_allowed = active && self.allows_touchpads(&mapping);
+        let (allowed, touch_allowed, mapped_gyro) = {
+            let mapping = self.mapping.lock().unwrap_or_else(|p| p.into_inner());
+            let allowed = active && self.allows_input(&mapping);
+            let touch_allowed = active && self.allows_touchpads(&mapping);
+            let accel_wanted = allowed
+                && accel_gate.should_emit(now_us, self.accel_rate_hz.load(Ordering::Acquire));
+            let gyro = (allowed
+                && gyro_gate.should_emit(now_us, self.gyro_rate_hz.load(Ordering::Acquire)))
+            .then(|| mapping.map_gyro(sample.gyro_dps));
+            (allowed, touch_allowed, (accel_wanted, gyro))
+        };
         let extra = if allowed {
             if touch_allowed {
                 sample.extra_buttons
@@ -532,13 +533,10 @@ impl DeckImuShared {
         self.active_touches
             .store(touches.active_mask(), Ordering::Release);
         let (accel, gyro) = if allowed {
-            let accel = accel_gate
-                .should_emit(now_us, self.accel_rate_hz.load(Ordering::Acquire))
-                .then_some(sample.accel_ms2);
-            let gyro = gyro_gate
-                .should_emit(now_us, self.gyro_rate_hz.load(Ordering::Acquire))
-                .then(|| mapping.map_gyro(sample.gyro_dps));
-            (accel, gyro)
+            (
+                mapped_gyro.0.then_some(sample.accel_ms2),
+                mapped_gyro.1,
+            )
         } else {
             (None, None)
         };

@@ -207,10 +207,12 @@ final class MediaCodecSession {
             if (r.upscalingPolicy.getReason() != UpscalingPolicy.Reason.NONE) r.vulkanHelper.closeUpscaler();
         }
         if (r.wantVulkan && r.vulkanRenderer == null) {
-            r.vulkanRenderer = r.vulkanHelper.createVulkanRenderer();
+            VulkanRendererBridge created = r.vulkanHelper.createVulkanRenderer();
+            r.reconfigure.publishVulkanRenderer(created);
             if (r.vulkanRenderer != null) {
                 // Vulkan paces its own frames; stop any Choreographer thread started before a mid-stream switch.
                 r.vsyncPacer.quitChoreographerThread();
+                r.colorLut.applyToActivePresenter();
             } else {
                 r.wantVulkan = false;
                 String detail = VulkanRendererBridge.getLastError();
@@ -224,6 +226,7 @@ final class MediaCodecSession {
                 if (r.fullRangeFallbackAttempted) {
                     r.vulkanHelper.notifyFullRange(R.string.full_range_vulkan_unavailable);
                 }
+                r.colorLut.onPresenterHandedBackToDirect();
             }
         }
         Surface surface = r.vulkanRenderer != null ? r.vulkanRenderer.getDecoderSurface() :
@@ -667,8 +670,11 @@ final class MediaCodecSession {
             r.streamStartMs = System.currentTimeMillis();
             r.streamStartUptimeMs = SystemClock.uptimeMillis();
         }
-        r.streamFrameRateMilliHz = FramePacingPolicy.negotiatedFrameRateMilliHz(
-                r.streamFrameRateMilliHz, redrawRate);
+        synchronized (r.reconfigure.vulkanRateLock) {
+            r.streamFrameRateMilliHz = FramePacingPolicy.negotiatedFrameRateMilliHz(
+                    r.streamFrameRateMilliHz, redrawRate);
+            r.reconfigure.syncVulkanFrameRateLocked(r.vulkanRenderer);
+        }
         long refreshNs;
         synchronized (r.vsyncMonitor) {
             refreshNs = r.vsyncIntervalNs;

@@ -148,6 +148,18 @@ pub(super) fn hardware_answer(result: &Result<HardwareMetrics, HostApiError>) ->
     }
 }
 
+/// Local enqueue-to-input wait is useful decoder telemetry. Desktop has
+/// no measurement of network queueing above a recent minimum.
+fn decoder_stats(timing: &pipeline::DecodeWindow, decode_ms: Option<f32>) -> Stats {
+    Stats {
+        decode_ms,
+        decoder_queue_ms: (timing.samples > 0)
+            .then(|| (timing.decoder_queue_us as f64 / f64::from(timing.samples) / 1000.0) as f32),
+        queue_ms: None,
+        ..Default::default()
+    }
+}
+
 impl Streaming {
     /// Recomputes the overlay text once a second. Returns whether it changed.
     pub fn update_overlay(&mut self) -> bool {
@@ -161,11 +173,12 @@ impl Streaming {
         // Its own handle: the counters are read on after a toast below borrows the stream.
         let shared = Arc::clone(&self.shared);
         let c = &shared.counters;
+        let (decode_us_total, now_samples) = c.decode_totals();
         let now = (
             // The frames that arrived for the decoder: the ones it skipped for a newer frame too.
             stats.frames_submitted + stats.frames_skipped,
             c.decoded.load(Ordering::Relaxed),
-            c.decode_us_total.load(Ordering::Relaxed),
+            decode_us_total,
             c.decode_errors.load(Ordering::Relaxed),
             c.audio_dropped.load(Ordering::Relaxed),
             c.audio_underruns.load(Ordering::Relaxed),
@@ -173,10 +186,15 @@ impl Streaming {
         );
         let last = self.last_counters;
         self.last_counters = now;
+        let decode_samples = now_samples.saturating_sub(self.last_decode_samples);
+        self.last_decode_samples = now_samples;
         let received = now.0 - last.0;
         let decoded = now.1 - last.1;
-        let decode_ms = if decoded > 0 {
-            (now.2 - last.2) as f64 / decoded as f64 / 1000.0
+        // Every decoder path records `(us, 1)` atomically via `Counters::record_decode_us`,
+        // keeping average decode time exact across decoder transitions and AV1 multi-picture AUs
+        // without affecting `decoded_fps`.
+        let decode_ms = if decode_samples > 0 {
+            now.2.saturating_sub(last.2) as f64 / decode_samples as f64 / 1000.0
         } else {
             0.0
         };
@@ -301,7 +319,7 @@ impl Streaming {
             pacing.push_str(&format!(", {} replaced", w.dropped_pacing));
         }
         lines.push(("Pacing".into(), pacing));
-        if self.facts.phase_lock && self.pacer.mode == PacingMode::Vsync {
+        if self.phase_lock_enabled() {
             // The phase lock, named as Android's overlay names it.
             lines.push(("Timed to your screen".into(), self.phase.lead_us.map_or_else(|| "Waiting for display timing".into(),
                 |lead| format!("ready {:.2} ms before its refresh", f64::from(lead) / 1000.0))));
@@ -376,7 +394,7 @@ impl Streaming {
             variance_ms: stats.rtt.map(|(_, var)| (var.as_secs_f64() * 1000.0) as f32),
             host_ms: (w.host_latency_n > 0).then(|| (avg(w.host_latency as f64, w.host_latency_n) / 10.0) as f32),
             host_to_network_ms: (w.timing_n > 0).then(|| (avg(w.timing_host_us as f64, w.timing_n) / 1000.0) as f32),
-            decode_ms: (decoded > 0).then_some(decode_ms as f32),
+            decode_ms: (decode_samples > 0).then_some(decode_ms as f32),
             render_ms: (w.shown > 0).then(|| (avg(w.render_us as f64, w.shown) / 1000.0) as f32),
             decoder_drops: (decoder_drops > 0).then_some(decoder_drops),
         };
@@ -416,13 +434,11 @@ impl Streaming {
             poor_connection: stats.connection_status == Some(nightjar_core::control::ConnectionStatus::Poor),
             fps: self.facts.fps.max(0) as u32,
             loss_percent: (completed + drops > 0).then_some(loss as f32),
-            decode_ms: (decoded > 0).then_some(decode_ms as f32),
             jitter_ms: (self.jitter_ms >= 0.0).then_some(self.jitter_ms as f32),
-            queue_ms: (timing.samples > 0).then(|| (timing.queue_us as f64 / f64::from(timing.samples) / 1000.0) as f32),
             received_fps: Some((received as f64 / secs) as f32),
             released_fps: Some((decoded as f64 / secs) as f32),
             shown_fps: Some((f64::from(w.shown) / secs) as f32),
-            ..Default::default()
+            ..decoder_stats(&timing, (decode_samples > 0).then_some(decode_ms as f32))
         };
         self.doctor.timings(&mut tick, now_us);
         let client = self.host_abr.is_some().then(|| lock(&self.shared.host_client).clone()).flatten();
@@ -550,6 +566,58 @@ pub(super) fn fell_behind(behind: &mut Behind, skipped: u64, received: u64) -> b
         return true;
     }
     false
+}
+
+#[test]
+fn decoder_backlog_neither_cuts_bitrate_nor_holds_a_clean_links_recovery() {
+    use nightjar_policy::{bitrate::AdaptiveBitrateController, client_hint::Bitrate};
+    for (fps, wait) in [(120, 21), (60, 35)] {
+        let timing = pipeline::DecodeWindow {
+            decoder_queue_us: u64::from(fps) * wait * 1000,
+            samples: fps,
+            ..Default::default()
+        };
+        let local = decoder_stats(&timing, Some(2.0));
+        assert_eq!(local.decoder_queue_ms, Some(wait as f32));
+        assert_eq!(local.queue_ms, None);
+        let clean = |second: u64| Stats {
+            now_ms: second * 1000,
+            fps,
+            recent_video: true,
+            loss_percent: Some(0.0),
+            jitter_ms: Some(1.0),
+            ..local
+        };
+        let congested = |second| Stats {
+            queue_ms: Some(wait as f32),
+            ..clean(second)
+        };
+        let mut rate = AdaptiveBitrateController::new(100_000, 100_000, fps, 0);
+        for second in 1..=10 {
+            assert_eq!(rate.sample(&clean(second)), None);
+        }
+        assert_eq!(
+            (11..=15).find_map(|s| rate.sample(&congested(s))),
+            Some(80_000)
+        );
+
+        let mut hint = Bitrate::new(100_000, 0, 0);
+        let cut = hint
+            .sample(&Stats {
+                loss_percent: Some(8.0),
+                ..clean(3)
+            })
+            .unwrap();
+        hint.applied(cut, 3000);
+        for second in 5..=10 {
+            assert_eq!(hint.sample(&congested(second)), None);
+        }
+        assert!(
+            (11..=15)
+                .find_map(|s| hint.sample(&clean(s)))
+                .is_some_and(|kbps| kbps > cut)
+        );
+    }
 }
 
 #[cfg(test)]

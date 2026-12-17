@@ -21,7 +21,9 @@ const SPINNER_R: f32 = 9.0;
 /// Between the panel's two buttons: room for the focus ring of the one beside the other.
 const BUTTON_GAP: f32 = space::L;
 /// Each of the panel's buttons: two of them fill its column.
-const BUTTON_W: f32 = (WIDTH - BUTTON_GAP) / 2.0;
+fn button_w(ui: &Ui) -> f32 {
+    (ui.available_width() - BUTTON_GAP) / 2.0
+}
 
 /// The larger and the smaller gap between the panel's parts: closer in a short window.
 fn gaps(ui: &Ui) -> (f32, f32) {
@@ -98,7 +100,7 @@ fn waiting_line(ui: &mut Ui, words: &str) {
 /// The panel while the PC is waited for: its PIN, where to type it, and Cancel, which it returns.
 /// A pairing with no PIN to show (a one-time PIN was typed here) waits with its name alone.
 pub(super) fn waiting(ui: &mut Ui, name: &str, pin: &str) -> Response {
-    ui.set_width(WIDTH);
+    dialog_width(ui, WIDTH);
     let (large, small) = gaps(ui);
     mark(ui, |out, ctx, well| display_well(out, ctx, well, *ON_SURFACE));
     heading(ui, &trf("Pair with {}", &[&name]));
@@ -113,7 +115,8 @@ pub(super) fn waiting(ui: &mut Ui, name: &str, pin: &str) -> Response {
     ui.add_space(small);
     waiting_line(ui, tr("Waiting for the PC…"));
     ui.add_space(large);
-    ui.vertical_centered(|ui| button_at_least(ui, None, None, tr("Cancel"), None, Tone::Quiet, Size::CONTROL, BUTTON_W)).inner
+    let wide = button_w(ui);
+    ui.vertical_centered(|ui| button_at_least(ui, None, None, tr("Cancel"), None, Tone::Quiet, Size::CONTROL, wide)).inner
 }
 
 /// What the failed panel's two buttons are.
@@ -125,7 +128,7 @@ pub(super) struct Failed {
 /// The panel when pairing failed: `why` is the app's own message, shown whole in the error colour
 /// under a mark in it, then Try again (amber, the first in the focus order) beside Close.
 pub(super) fn failed(ui: &mut Ui, name: &str, why: &str) -> Failed {
-    ui.set_width(WIDTH);
+    dialog_width(ui, WIDTH);
     let (large, small) = gaps(ui);
     mark(ui, |out, ctx, well| {
         well_under(out, ctx, well);
@@ -135,10 +138,11 @@ pub(super) fn failed(ui: &mut Ui, name: &str, why: &str) -> Failed {
     ui.add_space(small);
     ui.vertical_centered(|ui| ui.label(RichText::new(why).color(ERROR)));
     ui.add_space(large);
-    ui.allocate_ui_with_layout(vec2(WIDTH, Size::CONTROL.height), Layout::right_to_left(Align::Center), |ui| {
+    let wide = button_w(ui);
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), Size::CONTROL.height), Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = BUTTON_GAP;
-        let retry = button_at_least(ui, None, None, tr("Try again"), None, Tone::Primary, Size::CONTROL, BUTTON_W);
-        let close = button_at_least(ui, None, None, tr("Close"), None, Tone::Quiet, Size::CONTROL, BUTTON_W);
+        let retry = button_at_least(ui, None, None, tr("Try again"), None, Tone::Primary, Size::CONTROL, wide);
+        let close = button_at_least(ui, None, None, tr("Close"), None, Tone::Quiet, Size::CONTROL, wide);
         Failed { retry, close }
     })
     .inner

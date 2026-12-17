@@ -11,6 +11,10 @@ import com.limelight.nvstream.jni.MoonBridge;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
+/**
+ * Userspace USB driver for Xbox One and Series controllers handling model-specific init
+ * sequences, input parsing, and main/trigger rumble motors.
+ */
 public class XboxOneController extends AbstractXboxController {
 
     private static final int XB1_IFACE_SUBCLASS = 71;

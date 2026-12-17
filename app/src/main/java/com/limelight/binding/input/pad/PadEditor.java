@@ -83,8 +83,24 @@ final class PadEditor extends FrameLayout {
     private PadLayout.Control carried;
     private float carriedX, carriedY, carriedWide, carriedHigh;
     private final float[] carryBox = new float[4];
+    private static final class HistoryEntry {
+        final PadLayout layout;
+        String serialized;
+
+        HistoryEntry(PadLayout layout) {
+            this.layout = layout;
+        }
+
+        String serialized() {
+            if (serialized == null) {
+                serialized = layout.serialize();
+            }
+            return serialized;
+        }
+    }
+
     /** The layout before each change, the latest last, for {@link #undo}. */
-    private final ArrayDeque<PadLayout> history = new ArrayDeque<>();
+    private final ArrayDeque<HistoryEntry> history = new ArrayDeque<>();
     /** What the latest step in {@link #history} was a run of, or null ({@link #checkpoint}). */
     private Object run;
 
@@ -244,6 +260,14 @@ final class PadEditor extends FrameLayout {
         changed();
     }
 
+    void setSelectedControlDragAim(boolean dragAim) {
+        if (selected == null || !selected.supportsDragAim()) return;
+        if (draft.spec(selected).dragAim == dragAim) return;
+        checkpoint(null);
+        draft.setDragAim(selected, dragAim);
+        changed();
+    }
+
     /** Whether Done keeps the layout for the connected controller alone (#154). */
     boolean forController() {
         return forController && controllerName != null;
@@ -315,14 +339,29 @@ final class PadEditor extends FrameLayout {
         if (run != null && run == this.run) return;
         this.run = run;
         if (history.size() == UNDO_STEPS) history.removeFirst();
-        history.addLast(draft.copy());
+        history.addLast(new HistoryEntry(draft.copy()));
     }
 
     /** Whether {@link #undo} has a change to take back; a step that changed nothing in the end does not count. */
     boolean canUndo() {
-        String now = draft.serialize();
-        while (!history.isEmpty() && history.peekLast().serialize().equals(now)) history.removeLast();
-        return !history.isEmpty();
+        String now = null;
+        while (!history.isEmpty()) {
+            HistoryEntry top = history.peekLast();
+            PadLayoutCodec.WireMatch match = PadLayoutCodec.compareWire(draft, top.layout);
+            if (match == PadLayoutCodec.WireMatch.SAME) {
+                history.removeLast();
+                continue;
+            }
+            if (match == PadLayoutCodec.WireMatch.MAYBE) {
+                if (now == null) now = draft.serialize();
+                if (top.serialized().equals(now)) {
+                    history.removeLast();
+                    continue;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     /** Whether closing with Cancel would discard either layout edits or a staged game-preset binding change. */
@@ -333,7 +372,7 @@ final class PadEditor extends FrameLayout {
     /** Takes the latest change back, a control and the twin it carried together. */
     void undo() {
         if (!canUndo()) return;
-        draft.copyFrom(history.removeLast());
+        draft.copyFrom(history.removeLast().layout);
         run = null;
         carried = null;
         painter.setGlyph(draft.glyph());

@@ -40,7 +40,7 @@ final class AppViewMenu {
     private static final int OPEN_ON_START_ID = 8;
 
     private final AppView view;
-    private ActionSheet appMenu;
+    private ActionSheet activeSheet;
     private com.limelight.computers.NeuralSheet neuralSheet;
 
     AppViewMenu(AppView view) {
@@ -48,7 +48,10 @@ final class AppViewMenu {
     }
 
     void dismiss() {
-        if (appMenu != null) appMenu.dismiss();
+        ActionSheet sheet = activeSheet;
+        activeSheet = null;
+        view.suspendGridUpdates = false;
+        if (sheet != null && sheet.isShowing()) sheet.dismiss();
         if (neuralSheet != null) {
             neuralSheet.dismiss();
             neuralSheet = null;
@@ -56,9 +59,9 @@ final class AppViewMenu {
     }
 
     void showAppMenu(AppView.AppObject selectedApp, View selectedView) {
-        if (appMenu != null) return;
+        if (activeSheet != null) return;
         ActionSheet sheet = new ActionSheet(view, selectedApp.app.getAppName());
-        appMenu = sheet;
+        activeSheet = sheet;
         view.suspendGridUpdates = true;
         boolean canLaunch = view.computer.hasPermission(ComputerDetails.PERMISSION_LAUNCH);
         if (selectedApp.app.getControl() != NvApp.Control.NONE) {
@@ -98,6 +101,9 @@ final class AppViewMenu {
         if (selectedApp.app.getControl() == NvApp.Control.NONE) {
             addGameSettingsAction(sheet, selectedApp);
             addNeuralAction(sheet, selectedApp);
+        } else if (selectedApp.app.getControl() == NvApp.Control.MONITOR ||
+                (selectedApp.app.getControl() == NvApp.Control.RESUME && selectedApp.app.getRole() == NvApp.Role.REMOTE_MONITOR)) {
+            addGameSettingsAction(sheet, selectedApp);
         }
         addControllerEditorAction(sheet);
         if (selectedApp.app.getRole() != NvApp.Role.REMOTE_MONITOR) {
@@ -125,9 +131,11 @@ final class AppViewMenu {
         addAppAction(sheet, selectedApp, selectedView, VIEW_DETAILS_ID,
                 R.drawable.ic_info, view.getString(R.string.applist_menu_details));
         sheet.setOnDismissListener(dialog -> {
-            appMenu = null;
-            view.suspendGridUpdates = false;
-            if (view.inForeground) view.pollLibraryNow();
+            if (activeSheet == sheet) {
+                activeSheet = null;
+                view.suspendGridUpdates = false;
+                if (view.inForeground) view.pollLibraryNow();
+            }
         });
         sheet.show();
     }
@@ -226,15 +234,16 @@ final class AppViewMenu {
 
     /** Opens this game's own stream values; the note says whether it has any. */
     private void addGameSettingsAction(ActionSheet sheet, AppView.AppObject app) {
-        String appUuid = app.app.getAppUuid();
-        int appId = app.app.getAppId();
+        boolean monitor = app.app.getRole() == NvApp.Role.REMOTE_MONITOR;
+        String appUuid = AppStreamSettings.profileUuid(app.app);
+        int appId = AppStreamSettings.profileId(app.app);
         int own = AppStreamSettings.load(view, view.uuidString, appUuid, appId).count();
-        sheet.addAction(R.drawable.ic_tune, view.getString(R.string.game_settings_action), own == 0 ?
+        sheet.addAction(R.drawable.ic_tune, view.getString(monitor ? R.string.console_detail_profile : R.string.game_settings_action), own == 0 ?
                 view.getString(R.string.game_settings_note_none) :
                 view.getResources().getQuantityString(R.plurals.game_settings_note_own, own, own)).setOnClickListener(v -> {
             sheet.dismiss();
             HostStreamSettings.showGame(view, view.uuidString, view.getIntent().getStringExtra(AppView.NAME_EXTRA), appUuid, appId,
-                    app.app.getAppName());
+                    monitor ? view.getString(R.string.stream_monitor_title) : app.app.getAppName());
         });
     }
 
@@ -264,10 +273,14 @@ final class AppViewMenu {
     private void showProfilePicker() {
         ActionSheet picker = com.limelight.preferences.StreamProfilePicker.chooser(view, null);
         if (picker == null) return;
+        activeSheet = picker;
         view.suspendGridUpdates = true;
         picker.setOnDismissListener(dialog -> {
-            view.suspendGridUpdates = false;
-            if (view.inForeground) view.pollLibraryNow();
+            if (activeSheet == picker) {
+                activeSheet = null;
+                view.suspendGridUpdates = false;
+                if (view.inForeground) view.pollLibraryNow();
+            }
         });
         picker.show();
     }

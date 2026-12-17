@@ -2,7 +2,7 @@
 //! (`com.limelight.console.LibraryOrder` through a JSON call). A PC sends each game's title, when it
 //! was last played and how long it was played; this says which comes first.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 
 use serde::{Deserialize, Serialize};
 
@@ -45,25 +45,33 @@ pub struct Facts {
 /// The places of `games` in the order `key` and `direction` give. A game no PC says anything about
 /// counts as never played, so it sits with them; equal games go by title, A to Z, then by place.
 pub fn order(games: &[Facts], key: SortKey, direction: Direction) -> Vec<usize> {
-    let titles: Vec<String> = games.iter().map(|game| game.title.to_lowercase()).collect();
-    let mut places: Vec<usize> = (0..games.len()).collect();
-    places.sort_by(|&a, &b| {
-        let by_key = match key {
-            SortKey::Title => titles[a].cmp(&titles[b]),
-            SortKey::LastPlayed => games[a].last_played.unwrap_or(0).cmp(&games[b].last_played.unwrap_or(0)),
-            SortKey::Playtime => games[a].playtime_minutes.unwrap_or(0).cmp(&games[b].playtime_minutes.unwrap_or(0)),
-            SortKey::HostOrder => games[a]
-                .host_order
-                .unwrap_or(u64::MAX)
-                .cmp(&games[b].host_order.unwrap_or(u64::MAX)),
-        };
-        let by_key = match direction {
-            Direction::Ascending => by_key,
-            Direction::Descending => by_key.reverse(),
-        };
-        by_key.then_with(|| if key == SortKey::Title { Ordering::Equal } else { titles[a].cmp(&titles[b]) })
+    let mut places: Vec<_> = (0..games.len()).collect();
+    sort_items(&mut places, key, direction, |i| games[i].title.to_lowercase(), |i| match key {
+        SortKey::LastPlayed => games[i].last_played,
+        SortKey::Playtime => games[i].playtime_minutes,
+        SortKey::HostOrder => games[i].host_order,
+        SortKey::Title => None,
     });
     places
+}
+
+/// Sort places or borrowed entries directly. Compute only the requested metric, once per
+/// item, and keep titles ascending on numeric ties even for descending lists.
+pub(crate) fn sort_items<T: Copy, K: Ord>(
+    items: &mut [T],
+    key: SortKey,
+    direction: Direction,
+    title: impl Fn(T) -> K,
+    metric: impl Fn(T) -> Option<u64>,
+) {
+    let missing = if key == SortKey::HostOrder { u64::MAX } else { 0 };
+    let value = |item| metric(item).unwrap_or(missing);
+    match (key, direction) {
+        (SortKey::Title, Direction::Ascending) => items.sort_by_cached_key(|&item| title(item)),
+        (SortKey::Title, Direction::Descending) => items.sort_by_cached_key(|&item| Reverse(title(item))),
+        (_, Direction::Ascending) => items.sort_by_cached_key(|&item| (value(item), title(item))),
+        (_, Direction::Descending) => items.sort_by_cached_key(|&item| (Reverse(value(item)), title(item))),
+    }
 }
 
 /// The places of one PC's own list of apps, given in the PC's order, under the sort chosen for Home.

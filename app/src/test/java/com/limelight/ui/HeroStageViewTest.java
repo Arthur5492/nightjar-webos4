@@ -2,6 +2,7 @@ package com.limelight.ui;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -266,6 +267,23 @@ public class HeroStageViewTest {
             Bitmap picture = drawn(stage, 0xFF000000);
             assertEquals(0xFF000000, picture.getPixel(820, 110));
             assertEquals(0xFF000000, picture.getPixel(100, 100));
+        }
+    }
+
+    @Test
+    public void artSuppressedShowsNoArtWithoutEnablingHighContrast() {
+        try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup()) {
+            assertFalse(AppTheme.isHighContrast(controller.get()));
+            HeroStageView stage = stage(controller.get(), 960, 540, 0.56f);
+            stage.setCanvasColor(NIGHT_CANVAS);
+            stage.setArtSuppressed(true);
+            stage.show(plain(0xFFFF0000), true);
+            assertFalse(stage.isChanging());
+            assertNull(stage.art());
+            Bitmap hidden = drawn(stage, NIGHT_CANVAS);
+            assertEquals(NIGHT_CANVAS, hidden.getPixel(820, 110));
+            stage.setArtSuppressed(false);
+            assertNotNull("re-enabling restores the requested hero art", stage.art());
         }
     }
 

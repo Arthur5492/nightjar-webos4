@@ -212,7 +212,13 @@ impl Launcher {
     /// Scrolls an item into view, clear of the chrome content passes beneath.
     pub(super) fn reveal(&self, response: &Response) {
         let mut clear = response.clone();
-        clear.rect = clear.rect.with_min_y(clear.rect.top() - self.scroll_inset);
+        // Clear of the screen's bottom safe area too (a TV's overscan), as `gui::follow_focus`.
+        let below = super::safe_area::safe_area(&response.ctx).bottom;
+        let below = if below > 0.0 { below + 16.0 } else { 0.0 };
+        clear.rect = clear
+            .rect
+            .with_min_y(clear.rect.top() - self.scroll_inset)
+            .with_max_y(clear.rect.bottom() + below);
         clear.scroll_to_me(None);
     }
 

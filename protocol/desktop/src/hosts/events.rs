@@ -21,6 +21,14 @@ impl Hosts {
         while let Ok(event) = self.events.try_recv() {
             drained_any = true;
             match event {
+                Event::LanMiss { id, seq } => {
+                    // A miss must not supersede a slower full poll's answer.
+                    if self.poll_landed(id, seq) {
+                        self.start_poll(id, Lane::Asked);
+                    } else if let Some(host) = self.get_mut(id).filter(|h| h.poll_seq == seq) {
+                        host.polling = false;
+                    }
+                }
                 Event::Info {
                     id,
                     seq,
@@ -424,39 +432,56 @@ impl Hosts {
                     out.push(Event::Action { id, result });
                 }
                 Event::HubSync { id, epoch, seq, engine, cover_etags, updated_covers } => {
+                    if !updated_covers.is_empty() {
+                        if let Some(host) = self
+                            .get_mut(id)
+                            .filter(|h| h.native_epoch == epoch && h.record.server_certificate.is_some())
+                        {
+                            for app_id in &updated_covers {
+                                let in_snapshot = host
+                                    .hub_engine
+                                    .snapshot
+                                    .as_ref()
+                                    .is_some_and(|s| s.covers.iter().any(|c| c.app_id == *app_id));
+                                if in_snapshot
+                                    && let Some(etag) = cover_etags.get(app_id)
+                                {
+                                    host.hub_cover_etags.insert(*app_id, etag.clone());
+                                }
+                            }
+                            invalidate_host_cover_textures(host, &updated_covers);
+                        }
+                        continue;
+                    }
                     let mut resync = false;
+                    let mut trigger_covers = false;
                     let mut conflict_out = None;
                     if let Some(host) = self.get_mut(id).filter(|h| h.native_epoch == epoch) {
                         host.hub_inflight = false;
                         resync = std::mem::take(&mut host.hub_resync_pending);
                         if host.hub_seq == seq && host.record.server_certificate.is_some() {
                             let conflict_appeared = host.hub_engine.conflict.is_none() && engine.conflict.is_some();
+                            let prev_etags = std::mem::take(&mut host.hub_cover_etags);
                             host.hub_engine = *engine;
                             host.hub_cover_etags = cover_etags;
-                            host.refresh_native_hub_view();
-                            if !updated_covers.is_empty() {
-                                let art = Arc::make_mut(&mut host.art);
-                                let hero_art = Arc::make_mut(&mut host.hero_art);
-                                let versions = Arc::make_mut(&mut host.art_versions);
-                                let hero_versions = Arc::make_mut(&mut host.hero_art_versions);
-                                let ambient = Arc::make_mut(&mut host.ambient);
-                                let glow = Arc::make_mut(&mut host.ambient_glow);
-                                let sized = Arc::make_mut(&mut host.art_sized);
-                                let retry = Arc::make_mut(&mut host.art_retry);
-                                let hero_retry = Arc::make_mut(&mut host.hero_art_retry);
-                                for app in &updated_covers {
-                                    let app = *app as i32;
-                                    art.remove(&app);
-                                    hero_art.remove(&app);
-                                    versions.remove(&app);
-                                    hero_versions.remove(&app);
-                                    ambient.remove(&app);
-                                    glow.remove(&app);
-                                    sized.remove(&app);
-                                    retry.remove(&app);
-                                    hero_retry.remove(&app);
+                            if let Some(snap) = host.hub_engine.snapshot.as_ref() {
+                                for (app_id, prev_etag) in prev_etags {
+                                    if snap
+                                        .covers
+                                        .iter()
+                                        .any(|c| c.app_id == app_id && c.etag == prev_etag)
+                                    {
+                                        host.hub_cover_etags.insert(app_id, prev_etag);
+                                    }
                                 }
                             }
+                            host.refresh_native_hub_view();
+                            trigger_covers = !resync
+                                && !matches!(
+                                    host.hub_engine.status,
+                                    nightjar_policy::hub_sync::SyncStatus::OfflineDegraded
+                                        | nightjar_policy::hub_sync::SyncStatus::PermissionDenied
+                                );
                             if conflict_appeared {
                                 conflict_out = Some(Event::HubSync {
                                     id,
@@ -476,6 +501,8 @@ impl Hosts {
                     }
                     if resync {
                         self.sync_hub(id);
+                    } else if trigger_covers {
+                        self.sync_hub_covers(id);
                     }
                 }
                 Event::Unpaired { id, result } => {
@@ -585,6 +612,17 @@ impl Hosts {
         let Some(index) = self.list.iter().position(|h| h.id == id) else {
             return false;
         };
+        // The user can pin a different endpoint while a poll is in flight.
+        // Its old result cannot identify, merge or update the newly pinned PC.
+        let accepts = |h: &Host| {
+            h.record
+                .pinned_address
+                .as_deref()
+                .is_none_or(|a| a == address)
+        };
+        if !accepts(&self.list[index]) {
+            return false;
+        }
         // A newly found address may belong to a host already listed under another one.
         if let Ok(info) = &result {
             if let Some(certificate) = self.link_claims.get(&id)
@@ -680,7 +718,9 @@ impl Hosts {
                 self.drop_workers(gone);
                 changed = true;
                 let index = self.list.iter().position(|h| h.id == keep_id).unwrap_or(0);
-                changed |= self.store_info(index, address, path, result);
+                if accepts(&self.list[index]) {
+                    changed |= self.store_info(index, address, path, result);
+                }
                 // The sighting's poll is over with it: the kept PC is asked over pinned HTTPS now.
                 if keep_id != id && self.get_mut(keep_id).is_some_and(|h| std::mem::take(&mut h.pinned_check)) {
                     self.poll_one(keep_id);
@@ -720,6 +760,7 @@ impl Hosts {
                 host.via_remote = (remote && host.record.address != address && host.record.pinned_address.is_none())
                     .then(|| address.clone());
                 if !remote {
+                    host.announced.clear();
                     changed |= move_to(&mut host.record, &address);
                 }
                 if host.record.unique_id != info.unique_id {
@@ -729,6 +770,9 @@ impl Hosts {
                         clear_hub_id = Some(host.record.unique_id.clone());
                         host.record.notices.clear();
                         host.record.other_http_ports.clear();
+                        host.record.mac = None;
+                        host.record.wake_macs.clear();
+                        host.record.wake_broadcasts.clear();
                         host.record.full_chroma = Default::default();
                     }
                     host.native = Native::default();
@@ -746,10 +790,10 @@ impl Hosts {
                     host.record.https_port = info.https_port;
                     changed = true;
                 }
-                if host.record.mac.is_none() && info.mac_address.is_some() {
-                    host.record.mac = info.mac_address.clone();
-                    changed = true;
-                }
+                changed |= nightjar_policy::wol::remember_mac(
+                    &mut host.record.mac,
+                    info.mac_address.as_deref(),
+                );
                 // The PC's own ExternalIP replaces a STUN answer (Moonlight V+ PC's NvComputer).
                 if let Some(external) = info.external_ip.as_deref().and_then(public_ipv4)
                     && host.record.remote_address.as_deref() != Some(external.as_str()) {
@@ -826,8 +870,6 @@ impl Hosts {
                 host.record.name = name;
                 crate::logfile::add_secrets(&host.record);
             }
-            // Seen on this network: its own address reaches it again, not the router's.
-            host.via_remote = None;
             let record = &mut host.record;
             if record.pinned_address.is_none() && record.remote_address.as_ref() == Some(&record.address)
                 && let Some(at) = record.other_addresses.iter().position(|a| texts.contains(a)) {
@@ -835,8 +877,30 @@ impl Hosts {
                     let port = http_port(record.http_port);
                     record.set_primary_endpoint(&promoted, port);
                     record.address = promoted;
+                    host.via_remote = None;
                     return true;
                 }
+            // A stable IPv6 address can identify an existing card while DHCP
+            // has changed its IPv4 address. Try the announcement before the
+            // stale addresses, but only a verified reply can change the card.
+            if record.pinned_address.is_none()
+                && http_port(record.http_port) == port
+                && (host.reach != Reach::Online
+                    || host.via_remote.is_some()
+                    || !texts.contains(&record.address))
+            {
+                for address in &texts {
+                    nightjar_core::report::redact::add_secret(address);
+                }
+                let fresh = host.announced != texts;
+                host.announced = texts;
+                let id = host.id;
+                if host.asked_poll.is_none()
+                    && (fresh || host.last_poll.is_none_or(|t| t.elapsed() >= POLL_INTERVAL))
+                {
+                    self.check_lan(id);
+                }
+            }
             return false;
         }
         let id = self.insert(HostRecord {
@@ -851,6 +915,66 @@ impl Hosts {
         }
         self.poll_one(id);
         false
+    }
+
+    /// Duration until the next host in [`Hosts::due`] or [`Hosts::check_waking_lan`] is due to be
+    /// polled (`Some(Duration::ZERO)` when due immediately; `None` when nothing is eligible to
+    /// poll in this visibility/wake state).
+    pub(crate) fn next_poll_in(
+        &self,
+        now: Instant,
+        shown: bool,
+        waking: Option<u64>,
+    ) -> Option<Duration> {
+        if cfg!(feature = "demo-library") || self.identity.is_none() {
+            return None;
+        }
+        let mut earliest: Option<Duration> = None;
+        for h in &self.list {
+            let candidate = if (shown
+                || Some(h.id) == waking
+                || h.recheck_until.is_some_and(|until| now < until))
+                && !h.polling
+                && h.background_poll.is_none()
+            {
+                match h.last_poll {
+                    None => Some(Duration::ZERO),
+                    Some(last) => {
+                        let wait = h
+                            .poll_interval(now)
+                            .saturating_sub(now.saturating_duration_since(last));
+                        if !shown
+                            && Some(h.id) != waking
+                            && h.recheck_until
+                                .is_some_and(|until| wait >= until.saturating_duration_since(now))
+                        {
+                            None
+                        } else {
+                            Some(wait)
+                        }
+                    }
+                }
+            } else if Some(h.id) == waking
+                && h.reach != Reach::Online
+                && h.background_poll.is_some()
+                && h.asked_poll.is_none()
+            {
+                Some(match h.last_poll {
+                    None => Duration::ZERO,
+                    Some(last) => super::POLL_INTERVAL
+                        .saturating_sub(now.saturating_duration_since(last)),
+                })
+            } else {
+                None
+            };
+            if let Some(wait) = candidate {
+                earliest = Some(match earliest {
+                    Some(best) => best.min(wait),
+                    None => wait,
+                });
+            }
+        }
+        earliest
     }
 
     /// Takes a STUN answer as the PC's remote address. The PC's own ExternalIP, once it has
@@ -869,6 +993,31 @@ impl Hosts {
         host.record.sync_slots_from_shared();
         crate::logfile::add_secrets(&host.record);
         true
+    }
+}
+
+/// Clears cached art textures and retries for updated cover IDs so the next paint reloads them.
+fn invalidate_host_cover_textures(host: &mut Host, updated_covers: &[u32]) {
+    let art = Arc::make_mut(&mut host.art);
+    let hero_art = Arc::make_mut(&mut host.hero_art);
+    let versions = Arc::make_mut(&mut host.art_versions);
+    let hero_versions = Arc::make_mut(&mut host.hero_art_versions);
+    let ambient = Arc::make_mut(&mut host.ambient);
+    let glow = Arc::make_mut(&mut host.ambient_glow);
+    let sized = Arc::make_mut(&mut host.art_sized);
+    let retry = Arc::make_mut(&mut host.art_retry);
+    let hero_retry = Arc::make_mut(&mut host.hero_art_retry);
+    for app in updated_covers {
+        let app = *app as i32;
+        art.remove(&app);
+        hero_art.remove(&app);
+        versions.remove(&app);
+        hero_versions.remove(&app);
+        ambient.remove(&app);
+        glow.remove(&app);
+        sized.remove(&app);
+        retry.remove(&app);
+        hero_retry.remove(&app);
     }
 }
 
@@ -956,5 +1105,153 @@ mod drain_tracked_tests {
         // Next drain with empty channel reports drained_any == false again.
         let (_, _, drained_any) = hosts.drain_tracked(&ctx);
         assert!(!drained_any);
+    }
+
+    #[test]
+    fn next_poll_in_returns_none_when_minimized_idle_and_honors_recheck_or_waking() {
+        let mut hosts = Hosts::without_discovery(
+            vec![HostRecord {
+                unique_id: "uid-poll".into(),
+                name: "TestPC".into(),
+                address: "127.0.0.1".into(),
+                http_port: 47989,
+                ..Default::default()
+            }],
+            Arc::new(|| {}),
+        );
+        // Without identity, never schedules polls.
+        let now = Instant::now();
+        assert_eq!(hosts.next_poll_in(now, true, None), None);
+
+        hosts.identity = Some(Arc::new(
+            nightjar_core::http::ClientIdentity::generate().unwrap(),
+        ));
+        let id = hosts.list[0].id;
+        hosts.list[0].last_poll = Some(now);
+
+        // Minimized/hidden with no waking host and no active recheck window -> None (no 250 ms timer).
+        assert_eq!(hosts.next_poll_in(now, false, None), None);
+        // Visible window -> POLL_INTERVAL remaining.
+        assert_eq!(
+            hosts.next_poll_in(now, true, None),
+            Some(super::POLL_INTERVAL)
+        );
+        // Hidden while waking that host -> POLL_INTERVAL remaining.
+        assert_eq!(
+            hosts.next_poll_in(now, false, Some(id)),
+            Some(super::POLL_INTERVAL)
+        );
+        // Hidden with active post-exit recheck window -> RECHECK_INTERVAL remaining.
+        hosts.list[0].recheck_until = Some(now + Duration::from_secs(5));
+        assert_eq!(
+            hosts.next_poll_in(now, false, None),
+            Some(super::RECHECK_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn hub_sync_cover_batch_preserves_inflight_and_etags_and_invalidates_updated_art() {
+        use nightjar_core::http::native_api::hub::{CoverEntry, HubSnapshot};
+        use nightjar_policy::hub_sync::SyncEngine;
+        use std::collections::BTreeMap;
+
+        let cover = |app_id: u32, etag: &str| CoverEntry {
+            app_id,
+            app_uuid: format!("app-{app_id}"),
+            etag: etag.into(),
+            bytes: 128,
+            width: 600,
+            height: 900,
+            mime: "image/png".into(),
+            updated_unix_ms: 0,
+        };
+
+        let ctx = egui::Context::default();
+        let mut record = HostRecord {
+            unique_id: "uid-covers".into(),
+            name: "TestPC".into(),
+            address: "127.0.0.1".into(),
+            http_port: 47989,
+            ..Default::default()
+        };
+        record.server_certificate =
+            Some("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".into());
+        let mut hosts = Hosts::without_discovery(vec![record], Arc::new(|| {}));
+        let id = hosts.list[0].id;
+        let epoch = hosts.list[0].native_epoch;
+        let snap = HubSnapshot {
+            snapshot_revision: 3,
+            covers: vec![
+                cover(10, "sha256:new10"),
+                cover(20, "sha256:keep20"),
+            ],
+            ..Default::default()
+        };
+        let mut engine = SyncEngine::default();
+        engine.apply_snapshot_200(snap, Some("\"rev:3\"".into()));
+        hosts.list[0].hub_engine = engine.clone();
+        hosts.list[0].hub_inflight = true;
+        hosts.list[0]
+            .hub_cover_etags
+            .insert(20, "sha256:keep20".into());
+        Arc::make_mut(&mut hosts.list[0].art_retry).insert(10, Instant::now());
+        Arc::make_mut(&mut hosts.list[0].art_retry).insert(20, Instant::now());
+
+        // Async cover-worker batch (`updated_covers = [10]`) arrives while `hub_inflight == true`.
+        let mut batch_etags = BTreeMap::new();
+        batch_etags.insert(10, "sha256:new10".into());
+        batch_etags.insert(99, "sha256:not-in-snap".into());
+        hosts
+            .sender
+            .send(Event::HubSync {
+                id,
+                epoch,
+                seq: 999, // cover worker leaves hub_seq check untouched
+                engine: Box::new(SyncEngine::default()),
+                cover_etags: batch_etags,
+                updated_covers: vec![10],
+            })
+            .unwrap();
+        let _ = hosts.drain_tracked(&ctx);
+
+        let h = &hosts.list[0];
+        assert!(h.hub_inflight, "cover batch must not clear main sync hub_inflight");
+        assert_eq!(
+            h.hub_cover_etags.get(&10).map(String::as_str),
+            Some("sha256:new10")
+        );
+        assert!(
+            !h.hub_cover_etags.contains_key(&99),
+            "apps outside snapshot must not be inserted"
+        );
+        assert!(!h.art_retry.contains_key(&10), "updated cover 10 invalidated");
+        assert!(h.art_retry.contains_key(&20), "untouched cover 20 retained");
+
+        // Later main sync_hub_cycle completion (`updated_covers = []`) must preserve concurrently
+        // completed app 10 ETag while picking up snapshot changes.
+        let mut cycle_etags = BTreeMap::new();
+        cycle_etags.insert(20, "sha256:keep20".into());
+        hosts
+            .sender
+            .send(Event::HubSync {
+                id,
+                epoch,
+                seq: h.hub_seq,
+                engine: Box::new(engine),
+                cover_etags: cycle_etags,
+                updated_covers: Vec::new(),
+            })
+            .unwrap();
+        let _ = hosts.drain_tracked(&ctx);
+        let h = &hosts.list[0];
+        assert!(!h.hub_inflight);
+        assert_eq!(
+            h.hub_cover_etags.get(&10).map(String::as_str),
+            Some("sha256:new10")
+        );
+        assert_eq!(
+            h.hub_cover_etags.get(&20).map(String::as_str),
+            Some("sha256:keep20")
+        );
     }
 }

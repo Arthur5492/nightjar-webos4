@@ -431,9 +431,17 @@ pub fn diagnose(
             host_key.unwrap_or(KeyNumber::None),
         )
     } else if has(Finding::Decoder) || has(Finding::Heat) {
-        let key = KeyNumber::DecodeMs {
-            ms: report.worst_decode_ms,
-            budget_ms: budget,
+        let key = if report.worst_decode_ms.is_finite()
+            && report.worst_decode_ms >= 0.0
+            && budget.is_finite()
+            && budget > 0.0
+        {
+            KeyNumber::DecodeMs {
+                ms: report.worst_decode_ms,
+                budget_ms: budget,
+            }
+        } else {
+            KeyNumber::None
         };
         (RootCause::DecodePressure, Stage::Decode, key)
     } else if network || host_stage == Some(Stage::HostSend) {
@@ -461,15 +469,31 @@ pub fn diagnose(
         (RootCause::NetworkJitter, stage, key)
     } else if has(Finding::Host) {
         // The host's present-to-sent time was long, but it sent no stage report to name one.
-        let key = KeyNumber::HostP95 {
-            ms: report.worst_host_p95_ms,
-            budget_ms: budget,
+        let key = if report.worst_host_p95_ms.is_finite()
+            && report.worst_host_p95_ms >= 0.0
+            && budget.is_finite()
+            && budget > 0.0
+        {
+            KeyNumber::HostP95 {
+                ms: report.worst_host_p95_ms,
+                budget_ms: budget,
+            }
+        } else {
+            KeyNumber::None
         };
         (RootCause::HostOverload, Stage::HostEncode, key)
     } else if has(Finding::Presentation) {
-        let key = KeyNumber::DisplayP95 {
-            ms: report.worst_display_p95_ms,
-            budget_ms: budget,
+        let key = if report.worst_display_p95_ms.is_finite()
+            && report.worst_display_p95_ms >= 0.0
+            && budget.is_finite()
+            && budget > 0.0
+        {
+            KeyNumber::DisplayP95 {
+                ms: report.worst_display_p95_ms,
+                budget_ms: budget,
+            }
+        } else {
+            KeyNumber::None
         };
         (RootCause::DisplayPacing, Stage::Present, key)
     } else {
@@ -482,11 +506,13 @@ pub fn diagnose(
             .iter()
             .any(|r| r.id == RemedyId::BitrateStepdown && r.configurable)
     });
-    let bitrate = (can.bitrate && can.live_kbps > 0).then(|| Remedy::BitrateStepdown {
-        target_kbps: rubylight_native_api::doctor::TRIAL_FLOOR_KBPS
-            .max((u64::from(can.live_kbps) * 4 / 5) as u32),
-        on_host,
-    });
+    let bitrate = (can.bitrate
+        && can.live_kbps > rubylight_native_api::doctor::TRIAL_FLOOR_KBPS)
+        .then(|| Remedy::BitrateStepdown {
+            target_kbps: rubylight_native_api::doctor::TRIAL_FLOOR_KBPS
+                .max((u64::from(can.live_kbps) * 4 / 5) as u32),
+            on_host,
+        });
     let resize = |upscaler| {
         step_down(stream)
             .filter(|_| can.resize)

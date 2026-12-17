@@ -28,10 +28,13 @@ impl Launcher {
                         .map(|o| MenuRow {
                             icon: o.icon(),
                             label: o.label(),
-                            hint: (*o == enter).then_some(en("Enter")),
+                            // The key that does it from the card, where a keyboard is in hand.
+                            hint: (*o == enter && self.input_source.names_keys())
+                                .then_some(en("Enter")),
                             destructive: o.destructive(),
                             blocked: match o {
                                 HostOption::Sleep => host.sleep_option().and_then(Result::err),
+                                HostOption::HibernatePc => host.pc_power_option(PcPower::Hibernate).and_then(Result::err),
                                 HostOption::RestartPc => host.pc_power_option(PcPower::Restart).and_then(Result::err),
                                 HostOption::ShutDownPc => host.pc_power_option(PcPower::ShutDown).and_then(Result::err),
                                 HostOption::PairAnother => host.pair_another_option().and_then(Result::err),
@@ -78,10 +81,24 @@ impl Launcher {
                 match view.hosts.get(id).and_then(|host| game_menu(host, game, &self.favourites, &self.hidden_games, show_library).map(|menu| (host, menu))) {
                     Some((host, (title, mut actions))) => {
                         actions.extend(open_on_start_action(host, game, &self.favourites, self.open_game.as_ref()));
+                        // The keys that do the same from the card, where a keyboard is in hand.
+                        let keys = self.input_source.names_keys();
                         let rows: Vec<MenuRow> = actions
                             .iter()
                             .enumerate()
-                            .map(|(n, a)| a.row(n == 0 && *a != GameAction::Library, *a == GameAction::Unstar && matches!(game, GameTarget::Library { favourite: true, .. })))
+                            .map(|(n, a)| {
+                                a.row(
+                                    keys && n == 0 && *a != GameAction::Library,
+                                    keys && *a == GameAction::Unstar
+                                        && matches!(
+                                            game,
+                                            GameTarget::Library {
+                                                favourite: true,
+                                                ..
+                                            }
+                                        ),
+                                )
+                            })
                             .collect();
                         let on = trf("On {}", &[&host.display_name()]);
                         let (outcome, took) = popover(ctx, "game-menu", self.menu_anchor, &title, Some((on, *ON_SURFACE_VARIANT)), &rows, None, focus_first);
@@ -210,7 +227,7 @@ impl Launcher {
                 let id = *host;
                 let own = view.hosts.get(id).map_or(String::new(), |h| h.record.name.clone());
                 modal(ctx, "rename", |ui| {
-                    ui.set_width(420.0);
+                    dialog_width(ui, 420.0);
                     let title = ui.label(RichText::new(tr("Rename PC")).font(semibold(text::SECTION)));
                     ui.add_space(8.0);
                     // Left empty, the PC goes by the name the placeholder shows.
@@ -248,7 +265,7 @@ impl Launcher {
             Dialog::WakeAddresses { host, text, invalid } => {
                 let id = *host;
                 modal(ctx, "wake-addresses", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     let title = ui.label(RichText::new(tr("Other wake addresses")).font(semibold(text::SECTION)));
                     ui.label(RichText::new(tr("Wake-on-LAN packets also go to these MAC addresses, for a network adapter that can wake the PC when the one used for streaming cannot. One per line, for example 00:11:22:33:44:55.")).color(ON_SURFACE_VARIANT));
                     ui.add_space(8.0);
@@ -293,7 +310,7 @@ impl Launcher {
             Dialog::ConfirmNeural { host, game } => {
                 let (host, game) = (*host, *game);
                 modal(ctx, "confirm-neural", |ui| {
-                    ui.set_width(480.0);
+                    dialog_width(ui, 480.0);
                     ui.label(
                         RichText::new(tr("Install a third-party game mod?"))
                             .font(semibold(text::SECTION)),
@@ -320,7 +337,7 @@ impl Launcher {
                 let id = *host;
                 let paired = view.hosts.get(id).is_some_and(|h| h.paired());
                 modal(ctx, "confirm-remove", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(trf("Remove {}?", &[&name])).font(semibold(text::SECTION)));
                     let body = if paired {
                         tr("This deletes the PC, its settings and its saved library from this device. The PC still lists this device as paired until you unpair it.")
@@ -355,7 +372,7 @@ impl Launcher {
                 let shown: &str = if name.is_empty() { tr("the PC") } else { &name };
                 let title = trf("Pair with {}", &[&shown]);
                 modal(ctx, "confirm-link", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(title).font(semibold(text::SECTION)));
                     ui.label(RichText::new(trf("Address: {}", &[&link.shown_address()])).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
@@ -391,7 +408,7 @@ impl Launcher {
                     .map_or(0, |d| d.as_secs());
                 let expired = link.expired(unix);
                 modal(ctx, "confirm-invite", |ui| {
-                    ui.set_width(460.0);
+                    dialog_width(ui, 460.0);
                     ui.label(
                         RichText::new(trf("Join {} over the internet?", &[&shown]))
                             .font(semibold(text::SECTION)),
@@ -440,7 +457,7 @@ impl Launcher {
             }
             Dialog::Inviting { name } => {
                 modal(ctx, "inviting", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(
                         RichText::new(trf("Connecting to {} over the internet…", &[name]))
                             .font(semibold(text::SECTION)),
@@ -465,7 +482,7 @@ impl Launcher {
             Dialog::ConfirmUnpair { host, name } => {
                 let id = *host;
                 modal(ctx, "confirm-unpair", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(trf("Unpair {}?", &[&name])).font(semibold(text::SECTION)));
                     ui.label(
                         RichText::new(tr("The PC drops this device and its saved library is forgotten. It stays in the list; pair again to stream."))
@@ -490,7 +507,7 @@ impl Launcher {
             Dialog::ConfirmLeave { to } => {
                 let to = *to;
                 modal(ctx, "confirm-leave", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(tr("Cancel the transfers?")).font(semibold(text::SECTION)));
                     ui.label(RichText::new(tr("Leaving this page cancels the transfers that have not finished.")).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
@@ -511,7 +528,7 @@ impl Launcher {
             }
             Dialog::OpenPlay { game, pc, left } => {
                 modal(ctx, "open-play", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(game.as_str()).font(semibold(text::SECTION)));
                     let line = if *left == 0 { trf("Starting on {}", &[&pc]) } else { trf("Starting on {} in {}", &[&pc, &left]) };
                     ui.label(RichText::new(line).color(ON_SURFACE_VARIANT));
@@ -530,7 +547,7 @@ impl Launcher {
             }
             Dialog::ConfirmExit => {
                 modal(ctx, "confirm-exit", |ui| {
-                    ui.set_width(if self.power.is_empty() { 440.0 } else { 640.0 });
+                    dialog_width(ui, if self.power.is_empty() { 440.0 } else { 640.0 });
                     ui.label(RichText::new(tr("Close Nightjar?")).font(semibold(text::SECTION)));
                     dialog_buttons(ui, |ui| {
                         // Close Nightjar is the default, one press of A: with a controller it is the
@@ -565,7 +582,7 @@ impl Launcher {
             Dialog::ConfirmPreset(preset) => {
                 let preset = *preset;
                 modal(ctx, "confirm-preset", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(tr(preset_label(preset))).font(semibold(text::SECTION)));
                     ui.label(RichText::new(tr("This replaces resolution, frame rate, bitrate, frame pacing, upscaling, VRR and performance settings with this preset’s values. Codec and HDR choices stay as they are.")).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
@@ -590,7 +607,7 @@ impl Launcher {
                 let offer = *offer;
                 let action = offer.action;
                 modal(ctx, "confirm-power", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(tr(action.question())).font(semibold(text::SECTION)));
                     dialog_buttons(ui, |ui| {
                         if primary_button(ui, action.label()).clicked() {

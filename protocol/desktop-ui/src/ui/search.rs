@@ -98,6 +98,30 @@ pub(super) fn backdrop_shapes(screen: Rect) -> Vec<Shape> {
     vec![Shape::mesh(mesh)]
 }
 
+/// Dissolves the right end of a line of chips into [`backdrop_shapes`]'s sky, the colour it has there.
+pub(super) fn dissolve_right(screen: Rect, rect: Rect) -> Vec<Shape> {
+    let mut sky = backdrop_shapes(screen);
+    let color = match sky.pop() {
+        Some(Shape::Mesh(mesh)) => mesh
+            .vertices
+            .iter()
+            .min_by(|a, b| a.pos.distance_sq(rect.right_center()).total_cmp(&b.pos.distance_sq(rect.right_center())))
+            .map_or(Color32::TRANSPARENT, |vertex| vertex.color),
+        _ => *crate::theme::NIGHT,
+    };
+    let mut mesh = Mesh::with_texture(egui::TextureId::default());
+    for (pos, color) in [
+        (rect.left_top(), Color32::TRANSPARENT),
+        (rect.right_top(), color),
+        (rect.right_bottom(), color),
+        (rect.left_bottom(), Color32::TRANSPARENT),
+    ] {
+        mesh.vertices.push(Vertex { pos, uv: WHITE_UV, color });
+    }
+    mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+    vec![Shape::mesh(mesh)]
+}
+
 /// Renders the circular close pill, bold `"Search"` title, live count, and ONE dramatic `58 pt`
 /// luminous liquid-glass search capsule.
 #[allow(clippy::too_many_arguments)]

@@ -62,6 +62,7 @@
     "continue_here": "unsupported",
     "pc_restart": "unsupported",
     "pc_shutdown": "unsupported",
+    "pc_hibernate": "unsupported",
     "host_update": "unsupported",
     "pairing_approve": "unsupported",
     "quick_suspend": "unsupported",

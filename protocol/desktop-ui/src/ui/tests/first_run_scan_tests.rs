@@ -116,6 +116,23 @@ fn a_found_pc_takes_the_pulses_place_and_the_page_rests() {
     assert!(!shows(&f, "Pair"), "{:?}", f.drawn);
 }
 
+/// Standing scan rings schedule zero animation repaints; on macOS, an active empty search
+/// still schedules only the ~10 s Local Network TCC settle timer.
+fn assert_standing_repaints(asked: &Mutex<Vec<Duration>>) {
+    let delays = asked.lock().unwrap();
+    if cfg!(target_os = "macos") {
+        assert!(!delays.is_empty(), "macOS empty search schedules the settle timer");
+        assert!(
+            delays
+                .iter()
+                .all(|d| *d >= Duration::from_secs(5) && *d <= Duration::from_secs(11)),
+            "expected only ~10 s macOS settle repaints, got {delays:?}"
+        );
+    } else {
+        assert!(delays.is_empty(), "{delays:?}");
+    }
+}
+
 #[test]
 fn with_reduced_motion_three_rings_stand_and_ask_for_nothing() {
     let mut f = first_run_frames(Vec::new());
@@ -129,7 +146,7 @@ fn with_reduced_motion_three_rings_stand_and_ask_for_nothing() {
     for _ in 0..4 {
         f.frame(Vec::new());
     }
-    assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock().unwrap());
+    assert_standing_repaints(&asked);
     assert_eq!(rings(&f), standing);
 }
 
@@ -146,7 +163,7 @@ fn high_contrast_shows_one_plain_ring_that_stands() {
     for _ in 0..4 {
         f.frame(Vec::new());
     }
-    assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock().unwrap());
+    assert_standing_repaints(&asked);
     assert_eq!(rings(&f), ring);
 }
 

@@ -285,12 +285,13 @@ impl Gamepads {
         });
     }
 
-    /// Whether USB forwarding changed since [`Self::arbitrate`] last ran: an atomic load or two.
-    /// Calling it each loop tells claims that the gamepads look ([`usb_arbitration::Registry::watch`]).
+    /// Whether USB forwarding changed since [`Self::arbitrate`] last ran or an SC26 worker ACK is
+    /// still pending: atomic loads only. Calling it each loop tells claims that the gamepads look
+    /// ([`usb_arbitration::Registry::watch`]).
     pub fn arbitration_due(&self) -> bool {
         self.sync_attached_usb_ids();
         self.arbitration.watch();
-        self.arbitration.generation() != self.arbitrated
+        self.arbitration.generation() != self.arbitrated || self.sc26.has_pending_arbitration()
     }
 
     /// Pauses the open controllers that are now forwarded over USB and reopens the paused ones
@@ -310,7 +311,12 @@ impl Gamepads {
 
     fn arbitrate_inner(&mut self, mut sink: QueueSink<'_>, audio: bool) -> Vec<NotOpened> {
         let generation = self.arbitration.generation();
-        if generation == self.arbitrated { return Vec::new(); }
+        if generation == self.arbitrated {
+            if self.sc26.poll_arbitration_applied() {
+                self.arbitration.applied(generation);
+            }
+            return Vec::new();
+        }
         self.arbitrated = generation;
         let forwarded = self.arbitration.forwarded();
         let open = self.open_identities();
@@ -390,7 +396,9 @@ impl Gamepads {
         if opening && !self.sdl_suspended {
             self.suspend_for_usb_open(&mut sink);
         }
-        self.arbitration.applied(generation);
+        if self.sc26.poll_arbitration_applied() {
+            self.arbitration.applied(generation);
+        }
         failed
     }
 
@@ -569,7 +577,7 @@ impl Gamepads {
         if self.motion {
             for (id, rates) in restore_motion {
                 let Some(pad) = self.pads.iter().find(|p| p.id == id) else { continue };
-                if pad.refused || !pad.exposes_motion() {
+                if pad.refused || !pad.exposes_motion_for(self.forced_ctype) {
                     continue;
                 }
                 for (slot, sensor, rate) in [

@@ -352,49 +352,107 @@ impl Launcher {
                 // On the live tier the card's glass blurs what is under it: the cover's ambient.
                 let band = Rect::from_x_y_ranges(middle.x - width / 2.0..=middle.x + width / 2.0, screen.y_range());
                 glass::boundary(ui.painter(), vec![band]);
-                Frame::new().inner_margin(Margin::same(DIALOG_MARGIN as i8)).show(ui, |ui| {
-                    glass_behind(ui, glass::Material::Panel, t::RADIUS_PANEL, DIALOG_MARGIN, |ui| {
-                        ui.set_width(width - DIALOG_MARGIN * 2.0);
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        heading(ui, launch);
-                        ui.add_space(space::M);
-                        ui.label(RichText::new(body).font(regular(text::BODY)).color(*ON_SURFACE));
-                        ui.add_space(space::L);
-                        let retry = button_at_least(ui, Some(Id::unique("launch-retry")), None, tr("Try again"), None, Tone::Primary, Size::CONTROL, ui.available_width());
-                        if first {
-                            retry.request_focus();
-                        }
-                        if retry.clicked() {
-                            commands.push(Command::RetryLaunch);
-                            close = true;
-                        }
-                        ui.add_space(space::M);
-                        let running = matches!(test, Some(None));
-                        let result = test.flatten().map(test_words);
-                        let rows: Vec<(Id, &str, Option<&str>, bool)> = settings
-                            .map(|line| (Id::unique("launch-settings"), tr("Stream settings"), Some(line), false))
-                            .into_iter()
-                            .chain(std::iter::once((Id::unique("launch-test"), tr("Test the network"), result, running)))
-                            .collect();
-                        let pressed = card_rows(ui, &rows);
-                        match pressed {
-                            Some(id) if id == Id::unique("launch-settings") => {
-                                close = true;
-                                open_settings = true;
-                            }
-                            // A second press while it runs does nothing: the row stays where it is
-                            // so the focus does too.
-                            Some(_) if !running => commands.push(Command::TestConnection),
-                            _ => {}
-                        }
-                        ui.add_space(space::L);
-                        ui.vertical_centered(|ui| {
-                            if button_at_least(ui, Some(Id::unique("launch-back")), None, tr("Back"), None, Tone::Quiet, Size::CONTROL, 140.0).clicked() {
-                                close = true;
-                            }
-                        });
+                Frame::new()
+                    .inner_margin(Margin::same(DIALOG_MARGIN as i8))
+                    .show(ui, |ui| {
+                        glass_behind(
+                            ui,
+                            glass::Material::Panel,
+                            t::RADIUS_PANEL,
+                            DIALOG_MARGIN,
+                            |ui| {
+                                ui.set_width(width - DIALOG_MARGIN * 2.0);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                heading(ui, launch);
+                                ui.add_space(space::M);
+                                ui.label(
+                                    RichText::new(body)
+                                        .font(regular(text::BODY))
+                                        .color(*ON_SURFACE),
+                                );
+                                ui.add_space(space::L);
+                                // The game it would resume has gone: what is left is to choose another, from
+                                // the PC's apps under the card. Another try and a network test change nothing.
+                                let gone = body == nightjar_policy::continue_here::APP_GONE
+                                    || body == tr(nightjar_policy::continue_here::APP_GONE);
+                                let (label, id) = if gone {
+                                    (tr("Choose an app"), "launch-choose")
+                                } else {
+                                    (tr("Try again"), "launch-retry")
+                                };
+                                let retry = button_at_least(
+                                    ui,
+                                    Some(Id::unique(id)),
+                                    None,
+                                    label,
+                                    None,
+                                    Tone::Primary,
+                                    Size::CONTROL,
+                                    ui.available_width(),
+                                );
+                                if first {
+                                    retry.request_focus();
+                                }
+                                if retry.clicked() {
+                                    if !gone {
+                                        commands.push(Command::RetryLaunch);
+                                    }
+                                    close = true;
+                                }
+                                if gone {
+                                    return;
+                                }
+                                ui.add_space(space::M);
+                                let running = matches!(test, Some(None));
+                                let result = test.flatten().map(test_words);
+                                let rows: Vec<(Id, &str, Option<&str>, bool)> = settings
+                                    .map(|line| {
+                                        (
+                                            Id::unique("launch-settings"),
+                                            tr("Stream settings"),
+                                            Some(line),
+                                            false,
+                                        )
+                                    })
+                                    .into_iter()
+                                    .chain(std::iter::once((
+                                        Id::unique("launch-test"),
+                                        tr("Test the network"),
+                                        result,
+                                        running,
+                                    )))
+                                    .collect();
+                                let pressed = card_rows(ui, &rows);
+                                match pressed {
+                                    Some(id) if id == Id::unique("launch-settings") => {
+                                        close = true;
+                                        open_settings = true;
+                                    }
+                                    // A second press while it runs does nothing: the row stays where it is
+                                    // so the focus does too.
+                                    Some(_) if !running => commands.push(Command::TestConnection),
+                                    _ => {}
+                                }
+                                ui.add_space(space::L);
+                                ui.vertical_centered(|ui| {
+                                    if button_at_least(
+                                        ui,
+                                        Some(Id::unique("launch-back")),
+                                        None,
+                                        tr("Back"),
+                                        None,
+                                        Tone::Quiet,
+                                        Size::CONTROL,
+                                        140.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                });
+                            },
+                        );
                     });
-                });
             });
         if close {
             self.close_dialog();

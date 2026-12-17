@@ -31,6 +31,10 @@ mod decoder_io;
 mod frame;
 mod hardware;
 mod sw_av1;
+#[cfg(not(target_os = "tvos"))]
+mod sw_h264;
+#[cfg(target_os = "tvos")]
+#[path = "media/sw_h264_tvos.rs"]
 mod sw_h264;
 mod sw_hevc;
 pub(crate) mod wavelet_pool;

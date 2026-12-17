@@ -317,6 +317,167 @@ pub(super) fn sight(hosts: &mut Hosts, name: &str, address: &str, port: u16) -> 
     hosts.apply_discovery(name.into(), vec![address.parse().unwrap()], port)
 }
 
+#[test]
+fn wake_rechecks_stay_on_the_lan_and_respect_the_pin() {
+    let mut record = HostRecord {
+        address: "127.0.0.2".into(),
+        other_addresses: vec![
+            "desk.local".into(),
+            "pc.example".into(),
+            "93.184.216.34".into(),
+        ],
+        remote_address: Some("192.0.2.5".into()),
+        ..Default::default()
+    };
+    let new = ["127.0.0.3".to_owned()];
+    assert_eq!(
+        poll::lan_check_addresses(&record, &[]),
+        ["127.0.0.2", "desk.local"]
+    );
+    assert_eq!(
+        poll::lan_check_addresses(&record, &new),
+        ["127.0.0.3", "127.0.0.2", "desk.local"]
+    );
+    let partial = ["::1".into(), "desk.local".into(), "::1".into(), "pc.example".into()];
+    assert_eq!(
+        poll::lan_check_addresses(&record, &partial),
+        ["::1", "desk.local", "127.0.0.2"]
+    );
+    record.pinned_address = Some("desk.local".into());
+    assert_eq!(poll::lan_check_addresses(&record, &new), ["desk.local"]);
+    record.pinned_address = Some("pc.example".into());
+    assert!(poll::lan_check_addresses(&record, &new).is_empty());
+}
+
+#[test]
+fn a_missed_lan_recheck_leaves_the_full_polls_answer_eligible() {
+    let mut hosts = Hosts::without_discovery(vec![paired_record("uid")], Arc::new(|| {}));
+    let host = &mut hosts.list[0];
+    let id = host.id;
+    host.background_poll = Some(1);
+    host.asked_poll = Some(2);
+    host.poll_seq = 2;
+    host.polling = true;
+    send(&mut hosts, Event::LanMiss { id, seq: 2 });
+    assert!(hosts.list[0].asked_poll.is_none());
+    assert_eq!(hosts.list[0].background_poll, Some(1));
+    send(
+        &mut hosts,
+        Event::Info {
+            id,
+            seq: 1,
+            address: "192.0.2.1".into(),
+            path: InfoPath::Pinned,
+            result: Ok(Box::new(native_info())),
+        },
+    );
+    assert!(hosts.list[0].background_poll.is_none());
+    assert_eq!(hosts.list[0].reach, Reach::Online);
+}
+
+#[test]
+fn rediscovery_checks_a_changed_lease_beside_a_slow_poll_before_saving_it() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let (wake, ready) = channel();
+    let mut hosts = Hosts::without_discovery(
+        vec![HostRecord {
+            unique_id: "uid".into(),
+            address: "127.0.0.2".into(),
+            other_addresses: vec!["::1".into()],
+            http_port: port,
+            ..Default::default()
+        }],
+        Arc::new(move || {
+            let _ = wake.send(());
+        }),
+    );
+    hosts.set_identity(Arc::new(ClientIdentity::generate().unwrap()));
+    let id = hosts.list[0].id;
+    hosts.list[0].reach = Reach::Offline;
+    hosts.list[0].poll_seq = 1;
+    hosts.list[0].background_poll = Some(1);
+    hosts.list[0].polling = true;
+    let server = std::thread::spawn(move || {
+        for uuid in ["other", "uid", "uid"] {
+            let (mut client, _) = socket.accept().unwrap();
+            let mut reader = BufReader::new(&client);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && !line.ends_with("\r\n\r\n") {}
+            let body = format!(
+                r#"<root status_code="200"><uniqueid>{uuid}</uniqueid><PairStatus>0</PairStatus><state>MJ_SERVER_FREE</state></root>"#
+            );
+            write!(
+                client,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    // Same IPv6, new IPv4. A sighting is a hint, even when it overlaps a known PC.
+    let addresses = vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()];
+    assert!(!hosts.apply_discovery("PC".into(), addresses, port));
+    assert_eq!(hosts.list.len(), 1);
+    assert_eq!(hosts.list[0].record.address, "127.0.0.2");
+    ready
+        .recv_timeout(Duration::from_secs(10))
+        .expect("sighting checked immediately");
+    hosts.drain(&egui::Context::default());
+    assert_eq!(hosts.list[0].record.unique_id, "uid");
+    assert_eq!(hosts.list[0].record.address, "127.0.0.2");
+    assert_eq!(hosts.list[0].reach, Reach::Offline);
+
+    // A wake retries locally even while a pre-wake internet lookup is still outstanding.
+    hosts.list[0].last_poll = Some(Instant::now() - POLL_INTERVAL);
+    assert!(hosts.poll_tracked(false, Some(id)));
+    assert!(
+        !hosts.poll_tracked(false, Some(id)),
+        "no duplicate in-flight probe"
+    );
+    ready
+        .recv_timeout(Duration::from_secs(10))
+        .expect("wake checked the LAN again");
+    assert!(hosts.drain(&egui::Context::default()).1);
+    assert_eq!(hosts.list[0].record.address, "127.0.0.1");
+    assert!(
+        hosts.list[0]
+            .record
+            .other_addresses
+            .contains(&"127.0.0.2".into())
+    );
+    send(
+        &mut hosts,
+        Event::Info {
+            id,
+            seq: 1,
+            address: "127.0.0.2".into(),
+            path: InfoPath::Plain,
+            result: Err("old poll".into()),
+        },
+    );
+    assert_eq!(hosts.list[0].reach, Reach::Online);
+    assert!(hosts.list[0].background_poll.is_none());
+
+    // On the next wake mDNS only returns the stale IPv6 route. The last
+    // verified IPv4 address still answers beside an outstanding full poll.
+    let host = &mut hosts.list[0];
+    host.reach = Reach::Offline;
+    host.poll_seq += 1;
+    host.background_poll = Some(host.poll_seq);
+    host.polling = true;
+    assert!(!sight(&mut hosts, "PC", "::1", port));
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    hosts.drain(&egui::Context::default());
+    assert_eq!(hosts.list.len(), 1);
+    assert_eq!(hosts.list[0].reach, Reach::Online);
+    assert_eq!(hosts.list[0].record.address, "127.0.0.1");
+    server.join().unwrap();
+}
+
 // Nightjar #7: two hosts on one machine share an address, so a sighting is a listed PC only
 // at its port too. Either side may write the default port as 0.
 #[test]
@@ -560,6 +721,31 @@ pub(super) fn full_read(session: Session) -> Box<NativeRead> {
 }
 
 #[test]
+fn wake_uses_the_last_real_mac_across_pairing_polls_and_restart() {
+    let mut record = paired_record("uid");
+    // Older versions saved the placeholder from the first unpaired HTTP reply.
+    record.mac = Some("00:00:00:00:00:00".into());
+    let mut hosts = Hosts::without_discovery(vec![record], Arc::new(|| {}));
+    let id = hosts.list[0].id;
+    for (reported, expected) in [
+        ("02:AA:BB:CC:DD:01", "02:AA:BB:CC:DD:01"),
+        ("00-00-00-00-00-00", "02:AA:BB:CC:DD:01"),
+        ("unknown", "02:AA:BB:CC:DD:01"),
+        ("02:AA:BB:CC:DD:02", "02:AA:BB:CC:DD:02"),
+    ] {
+        let mut info = native_info();
+        info.mac_address = Some(reported.into());
+        info_lands(&mut hosts, id, info);
+        assert_eq!(hosts.list[0].record.mac.as_deref(), Some(expected));
+    }
+    let saved = serde_json::to_string(&hosts.records()).unwrap();
+    let restored = Hosts::without_discovery(serde_json::from_str(&saved).unwrap(), Arc::new(|| {}));
+    let record = &restored.list[0].record;
+    assert!(record.can_wake());
+    assert_eq!(record.mac.as_deref(), Some("02:AA:BB:CC:DD:02"));
+}
+
+#[test]
 fn wake_targets_follow_the_pc_and_stay_when_they_could_not_be_read() {
     let mut hosts = Hosts::without_discovery(vec![paired_record("uid")], Arc::new(|| {}));
     let id = hosts.list[0].id;
@@ -708,4 +894,42 @@ fn pin_move_external_ip_and_stun_keep_typed_endpoints_in_sync() {
     assert_eq!(hosts.list[0].record.local_endpoint, EndpointSlot::new("10.220.41.55", 47989));
     assert_eq!(hosts.list[0].record.remote_address.as_deref(), Some("9.9.9.9"));
     assert_eq!(hosts.list[0].record.remote_endpoint, EndpointSlot::new("9.9.9.9", 47989));
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+#[test]
+fn set_identity_launches_unicast_probe_once_per_generation_and_probe_batch_joins_all_workers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // When Hosts::new runs before set_identity, discovery starts with `discovery_gen = Some(g)`
+    // and `spawned_gen = None`. `set_identity` triggers the probe for generation `g` once.
+    assert_eq!(poll::should_launch_unicast_probe(false, true, true, false, Some(1), None), None);
+    assert_eq!(poll::should_launch_unicast_probe(true, false, true, false, Some(1), None), None);
+    assert_eq!(poll::should_launch_unicast_probe(true, true, false, false, Some(1), None), None);
+    assert_eq!(poll::should_launch_unicast_probe(true, true, true, true, Some(1), None), None);
+    assert_eq!(poll::should_launch_unicast_probe(true, true, true, false, Some(1), Some(1)), None);
+    assert_eq!(poll::should_launch_unicast_probe(true, true, true, false, Some(1), None), Some(1));
+    assert_eq!(poll::should_launch_unicast_probe(true, true, true, false, Some(2), Some(1)), Some(2));
+
+    // probe_batch_with must return the first answering IP in batch order AND join every worker
+    // thread even when an early IP finishes before slower siblings.
+    let batch = [
+        Ipv4Addr::new(192, 0, 2, 10),
+        Ipv4Addr::new(192, 0, 2, 11),
+        Ipv4Addr::new(192, 0, 2, 12),
+    ];
+    let finished = AtomicUsize::new(0);
+    let found = poll::probe_batch_with(&batch, |ip| {
+        if ip != Ipv4Addr::new(192, 0, 2, 10) {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        finished.fetch_add(1, Ordering::SeqCst);
+        match ip.octets()[3] {
+            10 => Some("FirstHost".into()),
+            12 => Some("LaterHost".into()),
+            _ => None,
+        }
+    });
+    assert_eq!(found, Some((Ipv4Addr::new(192, 0, 2, 10), "FirstHost".into())));
+    assert_eq!(finished.load(Ordering::SeqCst), 3, "every worker in the batch must finish before return");
 }

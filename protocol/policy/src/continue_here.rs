@@ -44,6 +44,11 @@ pub fn joins_after_read(too: bool, same_game: bool, press_failed: bool) -> bool 
     }
 }
 
+/// What a client says when the game it would resume no longer runs on the PC: the start that failed
+/// then offers the PC's apps, not another try.
+pub const APP_GONE: &str =
+    "The original app is no longer running on the PC. Choose an app to start a new stream.";
+
 /// What a PC's refusal of a `/resume` means, where the user gets a sentence of ours for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeRefusal {

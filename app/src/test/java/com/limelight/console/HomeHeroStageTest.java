@@ -617,4 +617,68 @@ public class HomeHeroStageTest {
             controller.pause().stop().destroy();
         }
     }
+
+    @Test
+    public void disablingHomeArtworkHidesPhoneHeroBannerAndKeepsTileCoversAndGamePageStage() throws Exception {
+        PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication())
+                .edit().putBoolean(com.limelight.ui.AppTheme.HOME_ARTWORK, false).commit();
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        try {
+            Home home = controller.get();
+            assertFalse("overall contrast is unchanged", com.limelight.ui.AppTheme.isHighContrast(home));
+            RecyclerView list = show(home, true);
+            View item = list.getLayoutManager().findViewByPosition(0);
+            View spacer = item.findViewById(R.id.hero_art_spacer);
+            assertEquals("phone collapses hero wallpaper spacer when Home artwork is off", View.GONE, spacer.getVisibility());
+            HeroStageView homeStage = stage(home);
+            assertEquals(View.INVISIBLE, homeStage.getVisibility());
+            assertFalse("Home does not load hero stage art when disabled", homeStage.hasArt());
+
+            ViewGroup shelf = list.getLayoutManager().findViewByPosition(1).findViewById(R.id.shelf_cards);
+            ImageView shelfArt = shelf.getChildAt(0).findViewById(R.id.console_cover);
+            assertNotNull("tile covers on shelves stay visible", shelfArt.getDrawable());
+
+            // A standalone HeroStageView (as on Game Detail) is unaffected by Home artwork being off.
+            HeroStageView gamePageStage = new HeroStageView(home);
+            gamePageStage.setWorker(Runnable::run);
+            Bitmap wide = Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888);
+            gamePageStage.show(wide, false);
+            assertTrue("Game Detail stage keeps showing hero art", gamePageStage.hasArt());
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-night-xhdpi")
+    public void disablingHomeArtworkHidesTvWallpaperWithoutHidingHeroTextOrCovers() throws Exception {
+        PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication())
+                .edit().putBoolean(com.limelight.ui.AppTheme.HOME_ARTWORK, false).commit();
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        try {
+            Home home = controller.get();
+            assertFalse("overall contrast is unchanged", com.limelight.ui.AppTheme.isHighContrast(home));
+            RecyclerView list = show(home, true);
+            ArrayList<Runnable> queued = new ArrayList<>();
+            covers.heroArt().setTestHooks(queued::add, null);
+
+            Object root = ReflectionHelpers.callInstanceMethod(home.getWindow().getDecorView(), "getViewRootImpl");
+            ReflectionHelpers.callInstanceMethod(root, "ensureTouchMode", ReflectionHelpers.ClassParameter.from(boolean.class, false));
+            ViewGroup row = (ViewGroup) list.getChildAt(0);
+            RecyclerView cards = row.findViewById(R.id.shelf_cards);
+            assertTrue(cards.getChildAt(0).requestFocus());
+            settle(home);
+
+            HeroStageView homeStage = stage(home);
+            assertEquals(View.INVISIBLE, homeStage.getVisibility());
+            assertFalse("TV Home suppresses hero stage art", homeStage.hasArt());
+            assertTrue("TV Home skips hero artwork fetches when disabled", queued.isEmpty());
+            TextView title = home.findViewById(R.id.home_hero_title);
+            assertTrue("TV hero text still names the focused game", title.getText().length() > 0);
+            ImageView tileCover = cards.getChildAt(0).findViewById(R.id.console_cover);
+            assertNotNull("TV tile covers stay visible", tileCover.getDrawable());
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
 }

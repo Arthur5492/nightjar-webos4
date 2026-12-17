@@ -162,7 +162,7 @@ int nj_frame_dump(const nj_decoder *d, const char *path) {
     for (int plane = 0; plane < 3 && frame->data[plane]; plane++) {
         int w = plane ? AV_CEIL_RSHIFT(frame->width, desc->log2_chroma_w) : frame->width;
         int h = plane ? AV_CEIL_RSHIFT(frame->height, desc->log2_chroma_h) : frame->height;
-        int step = (desc->flags & AV_PIX_FMT_FLAG_PLANAR) || plane == 0 ? 1 : 2;
+        int step = (plane != 0 && desc->nb_components >= 3 && desc->comp[1].plane == desc->comp[2].plane) ? 2 : 1;
         for (int y = 0; y < h; y++) fwrite(frame->data[plane] + (size_t)y * frame->linesize[plane], 1, (size_t)w * bytes * step, file);
     }
     fclose(file);

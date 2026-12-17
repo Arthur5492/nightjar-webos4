@@ -32,6 +32,93 @@ fn amber_controls(f: &Frames) -> usize {
     found.len()
 }
 
+fn demo_with_cover_only(size: Vec2) -> Frames {
+    let mut f = demo_frames(size);
+    Arc::make_mut(&mut f.hosts.list[0].hero_art).remove(&HERO_APP);
+    f.settle();
+    f
+}
+
+#[test]
+fn home_uses_the_portrait_cover_when_no_wide_art_is_available() {
+    let f = demo_with_cover_only(vec2(1280.0, 800.0));
+    let Art::Ready(cover) = &f.hosts.list[0].art[&HERO_APP] else { panic!("demo cover") };
+    let at = stage(&f);
+    assert!(meshes_drawn(&f).iter().any(|(mesh, _)| {
+        let bounds = mesh.calc_bounds();
+        mesh.texture_id == cover.id() && at.stage.contains_rect(bounds)
+            && bounds.left() > at.words.max && bounds.height() > bounds.width()
+    }), "the featured game needs visible artwork above the shelves");
+}
+
+#[test]
+fn home_artwork_off_hides_home_hero_and_ambient_while_keeping_tiles_and_game_page() {
+    let mut f = demo_frames(vec2(1280.0, 800.0));
+    let host_id = f.hosts.list[0].id;
+    let Art::Ready(hero_tex) = f.hosts.list[0].hero_art[&HERO_APP].clone() else { panic!("demo wide hero") };
+    let shelf_cover_ids: Vec<_> = f.hosts.list[0]
+        .art
+        .iter()
+        .filter(|(id, _)| **id != HERO_APP)
+        .filter_map(|(_, art)| match art {
+            Art::Ready(tex) => Some(tex.id()),
+            _ => None,
+        })
+        .collect();
+    assert!(!shelf_cover_ids.is_empty(), "demo shelves have cover art");
+    assert!(f.l.settings.home_artwork, "Home artwork defaults on");
+    assert_eq!(hero_stage::art_drawn(&f.ctx), Some(false));
+    assert!(f.l.ambient.shows_art());
+
+    // Disable Home artwork: Home drops hero wallpaper and ambient without switching to High contrast.
+    f.l.settings.home_artwork = false;
+    f.settle();
+    assert!(!crate::theme::high_contrast(), "overall contrast is unchanged");
+    assert_eq!(hero_stage::art_drawn(&f.ctx), None, "no hero artwork on Home");
+    assert!(!f.l.ambient.shows_art(), "Home uses the plain theme stage instead of game ambient");
+    assert!(
+        !meshes_drawn(&f).iter().any(|(mesh, _)| mesh.texture_id == hero_tex.id()),
+        "featured game wide wallpaper is not drawn on Home"
+    );
+    assert!(
+        meshes_drawn(&f).iter().any(|(mesh, _)| shelf_cover_ids.contains(&mesh.texture_id)),
+        "tile covers on shelves stay visible"
+    );
+
+    // Portrait cover fallback is also suppressed on Home when off, and restored when turned back on.
+    let mut cover_only = demo_with_cover_only(vec2(1280.0, 800.0));
+    let Art::Ready(cover) = cover_only.hosts.list[0].art[&HERO_APP].clone() else { panic!("demo cover") };
+    cover_only.l.settings.home_artwork = false;
+    cover_only.settle();
+    let at_off = stage(&cover_only);
+    assert!(
+        !meshes_drawn(&cover_only).iter().any(|(mesh, _)| {
+            mesh.texture_id == cover.id() && at_off.stage.contains_rect(mesh.calc_bounds())
+        }),
+        "portrait poster fallback is suppressed when Home artwork is off"
+    );
+    cover_only.l.settings.home_artwork = true;
+    cover_only.settle();
+    let at_on = stage(&cover_only);
+    assert!(
+        meshes_drawn(&cover_only).iter().any(|(mesh, _)| {
+            let bounds = mesh.calc_bounds();
+            mesh.texture_id == cover.id() && at_on.stage.contains_rect(bounds)
+                && bounds.left() > at_on.words.max && bounds.height() > bounds.width()
+        }),
+        "re-enabling Home artwork restores the portrait poster fallback"
+    );
+
+    // Game detail page keeps its own hero banner and ambient even while Home artwork is off.
+    f.l.open(Screen::Game { host: host_id, app: HERO_APP as u32 });
+    f.settle();
+    assert!(f.l.ambient.shows_art(), "Game page keeps its ambient backdrop");
+    assert!(
+        meshes_drawn(&f).iter().any(|(mesh, _)| mesh.texture_id == hero_tex.id()),
+        "Game page keeps its hero banner artwork"
+    );
+}
+
 /// The demo with its hero's cover gone: the PC has no art for it.
 fn demo_without_art(size: Vec2) -> Frames {
     let mut f = demo_frames(size);
@@ -406,13 +493,13 @@ fn hero_stage_screenshots() {
                 let name = format!("hero-{state}-{look_name}-{window_name}");
                 only.is_empty() || only.split(',').any(|p| name.contains(p))
             };
-            if !["art", "no-art", "no-games"].into_iter().any(want) {
+            if !["art", "cover", "no-art", "no-games"].into_iter().any(want) {
                 continue;
             }
             let size = Vec2::from(size);
             let mut empty = home_with_stores(&[]);
             empty.size = size;
-            for (state, mut f) in [("art", demo_frames(size)), ("no-art", demo_without_art(size)), ("no-games", empty)] {
+            for (state, mut f) in [("art", demo_frames(size)), ("cover", demo_with_cover_only(size)), ("no-art", demo_without_art(size)), ("no-games", empty)] {
                 if !want(state) {
                     continue;
                 }

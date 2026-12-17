@@ -23,9 +23,12 @@ import com.limelight.ui.Motion;
 import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * Search on Home's own page: the field takes the top row's place, the covers narrow as you type and Back goes back to where
@@ -34,6 +37,26 @@ import java.util.function.Supplier;
 final class HomeSearch {
     private static final int FADE_MS = 150;
     private static final String SHELF = "search";
+    private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{M}+");
+    private static final int FOLDED_CACHE_MAX = 4096;
+    private static final Map<String, String> FOLDED_CACHE = new LinkedHashMap<String, String>(256, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+            return size() > FOLDED_CACHE_MAX;
+        }
+    };
+
+    private static final class MatchEntry {
+        final HomeModel.GameCard card;
+        final String foldedTitle;
+        final int rank;
+
+        MatchEntry(HomeModel.GameCard card, String foldedTitle, int rank) {
+            this.card = card;
+            this.foldedTitle = foldedTitle;
+            this.rank = rank;
+        }
+    }
 
     private final ComponentActivity activity;
     private final ShelfAdapter.Env env;
@@ -355,30 +378,58 @@ final class HomeSearch {
      * those with a word that starts with it, each alphabetically. An empty search has them all.
      */
     static List<HomeModel.GameCard> matches(List<HomeModel.GameCard> games, String query) {
-        String wanted = folded(query.trim());
+        String wanted = folded(query == null ? "" : query.trim());
         String[] words = wanted.isEmpty() ? new String[0] : wanted.split("\\s+");
-        List<HomeModel.GameCard> found = new ArrayList<>();
+        String wordPrefix = wanted.isEmpty() ? null : " " + wanted;
+        List<MatchEntry> entries = new ArrayList<>(games.size());
         for (HomeModel.GameCard card : games) {
             String title = folded(card.title);
             boolean all = true;
-            for (String word : words) all &= title.contains(word);
-            if (all) found.add(card);
+            for (String word : words) {
+                if (!title.contains(word)) {
+                    all = false;
+                    break;
+                }
+            }
+            if (all) {
+                int rank = wanted.isEmpty() || title.startsWith(wanted) ? 0
+                        : title.contains(wordPrefix) ? 1 : 2;
+                entries.add(new MatchEntry(card, title, rank));
+            }
         }
-        Collections.sort(found, (a, b) -> {
-            int rank = rank(a.title, wanted) - rank(b.title, wanted);
-            return rank != 0 ? rank : folded(a.title).compareTo(folded(b.title));
+        Collections.sort(entries, (a, b) -> {
+            int rank = Integer.compare(a.rank, b.rank);
+            return rank != 0 ? rank : a.foldedTitle.compareTo(b.foldedTitle);
         });
+        List<HomeModel.GameCard> found = new ArrayList<>(entries.size());
+        for (MatchEntry entry : entries) {
+            found.add(entry.card);
+        }
         return found;
-    }
-
-    private static int rank(String title, String wanted) {
-        String folded = folded(title);
-        if (wanted.isEmpty() || folded.startsWith(wanted)) return 0;
-        return folded.contains(" " + wanted) ? 1 : 2;
     }
 
     /** Lower case without accents, so "pokemon" finds "Pokémon". */
     static String folded(String text) {
-        return Normalizer.normalize(text, Normalizer.Form.NFD).replaceAll("\\p{M}+", "").toLowerCase(Locale.ROOT);
+        if (text == null || text.isEmpty()) return "";
+        synchronized (FOLDED_CACHE) {
+            String cached = FOLDED_CACHE.get(text);
+            if (cached != null) return cached;
+        }
+        boolean ascii = true;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) >= 0x80) {
+                ascii = false;
+                break;
+            }
+        }
+        String result = ascii
+                ? text.toLowerCase(Locale.ROOT)
+                : COMBINING_MARKS.matcher(Normalizer.normalize(text, Normalizer.Form.NFD))
+                        .replaceAll("")
+                        .toLowerCase(Locale.ROOT);
+        synchronized (FOLDED_CACHE) {
+            FOLDED_CACHE.put(text, result);
+        }
+        return result;
     }
 }

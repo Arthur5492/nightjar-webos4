@@ -145,6 +145,12 @@ pub struct Hosts {
     /// STUN for the remote address of PCs found on the LAN; off in tests, which stay offline.
     stun: bool,
     _mdns: Option<mdns_sd::ServiceDaemon>,
+    /// Generation of the active mDNS browse (`MDNS_PROBE_GEN`), recorded even before `identity` lands.
+    #[cfg_attr(any(target_os = "ios", target_os = "tvos"), allow(dead_code))]
+    mdns_discovery_gen: Option<u64>,
+    /// Latest discovery generation for which the unicast fallback probe (`mdns-probe`) was spawned.
+    #[cfg_attr(any(target_os = "ios", target_os = "tvos"), allow(dead_code))]
+    mdns_probe_spawned_gen: Option<u64>,
     /// Whether this network is being searched for PCs: the first run's orbit runs on it.
     pub(crate) discovering: bool,
     /// Each PC's workers, one per [`Lane`]: a thread that lives as long as the PC is listed runs
@@ -329,6 +335,8 @@ impl Hosts {
             art_landed: false,
             stun: false,
             _mdns: None,
+            mdns_discovery_gen: None,
+            mdns_probe_spawned_gen: None,
             discovering: false,
             pc_workers: HashMap::new(),
             game_info: None,
@@ -354,6 +362,7 @@ impl Hosts {
 
     pub fn set_identity(&mut self, identity: Arc<ClientIdentity>) {
         self.identity = Some(identity);
+        self.maybe_start_unicast_probe();
     }
 
     /// Updates the global/profile Wake-on-LAN gate enforced by [`Self::start_wake`] and
@@ -407,6 +416,7 @@ impl Hosts {
             background_poll: None,
             asked_poll: None,
             asked_again: false,
+            announced: Vec::new(),
             recheck_until: None,
             pinned_check: false,
             via_remote: None,
@@ -419,11 +429,14 @@ impl Hosts {
 
     /// Starts polling every due host; returns `true` when at least one host started polling.
     pub fn poll_tracked(&mut self, shown: bool, waking: Option<u64>) -> bool {
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        self.update_discovery_state();
         if self.identity.is_none() {
             return false;
         }
-        let due = self.due(Instant::now(), shown, waking);
-        let mut started = false;
+        let now = Instant::now();
+        let due = self.due(now, shown, waking);
+        let mut started = self.check_waking_lan(now, waking);
         for id in due {
             if self.get(id).is_some() {
                 self.start_poll(id, Lane::Background);
@@ -687,6 +700,7 @@ impl Hosts {
                     record.other_addresses.push(old);
                 }
                 record.set_pinned_endpoint(Some(address), http_port(record.http_port));
+                host.announced.clear();
             }
         }
         true

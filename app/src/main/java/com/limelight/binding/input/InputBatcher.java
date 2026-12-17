@@ -3,6 +3,10 @@ package com.limelight.binding.input;
 import java.util.Arrays;
 import java.util.function.Consumer;
 
+/**
+ * Coalesces high-rate mouse motion and analog controller updates within a flush window while
+ * flushing immediately on button, trigger-edge, or boundary events.
+ */
 public final class InputBatcher {
     public static final class MouseMotion {
         public int x, y;

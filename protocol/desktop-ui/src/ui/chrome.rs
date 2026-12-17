@@ -12,6 +12,12 @@ pub(super) const BAR_TOP: f32 = 20.0;
 pub(super) const BAR_H: f32 = t::SIZE_TOP_CAPSULE_HEIGHT;
 /// Where a page's content starts: Home's hero, or a page's own first line.
 pub(super) const PAGE_TOP: f32 = 88.0;
+
+/// [`PAGE_TOP`] below the screen's top safe area (a TV's overscan margin, an iPhone's notch held
+/// upright), where the chrome's capsules sit too: what a page measures "below the chrome" from.
+pub(super) fn page_top(ctx: &egui::Context) -> f32 {
+    PAGE_TOP + safe_area::safe_area(ctx).top
+}
 /// The brand's width with its wordmark, near enough.
 const BRAND_WORDED_W: f32 = 118.0;
 /// The round Back, at rest at the head of a page and held in the brand's place once scrolled there.
@@ -29,6 +35,9 @@ const SEARCH_FOLDS_BELOW: f32 = 1120.0;
 const WORDMARK_GOES_BELOW: f32 = 900.0;
 const PC_NAME_MAX: f32 = 170.0;
 const TAB_FONT: f32 = 15.0;
+
+/// The corner of iPhone Duo's side rail.
+const RAIL_RADIUS: f32 = 24.0;
 
 const NAV_PAD: f32 = 4.0;
 const NAV_ICON: f32 = 22.0;
@@ -60,10 +69,27 @@ pub(super) fn page_margin(width: f32) -> f32 {
     ((width - CONTENT_MAX) / 2.0).max((width * 0.0375).clamp(24.0, 48.0))
 }
 
+/// How far in from a side the chrome and pages keep, past the screen's safe area `inset` there: on
+/// an Apple TV the design's TV margin (`layout.safeTv`), at least the system's overscan; elsewhere
+/// 12 past the safe area (a notch held sideways).
+pub(super) fn side_clear(inset: f32) -> f32 {
+    if cfg!(target_os = "tvos") {
+        crate::ui::design_tokens::LAYOUT_SAFE_TV.max(inset)
+    } else {
+        inset + 12.0
+    }
+}
+
+/// A page's left and right margins: [`page_margin`], or clear of the screen's safe area where
+/// that is wider (a TV's overscan, an iPhone's notch held sideways), as the top bar's capsules are.
+pub(super) fn page_margins(ctx: &egui::Context, width: f32) -> (f32, f32) {
+    safe_area::page_sides(ctx, page_margin(width))
+}
+
 /// Where the brand sits in a window with `safe` insets: aligned to the top bar's `left_edge`.
 fn brand_rect_with_safe(screen: Rect, safe: safe_area::SafeAreaInsets) -> Rect {
     let margin = page_margin(screen.width());
-    let left = screen.left() + margin.max(safe.left + 12.0);
+    let left = screen.left() + margin.max(side_clear(safe.left));
     let width = if screen.width() >= WORDMARK_GOES_BELOW {
         BRAND_WORDED_W
     } else {
@@ -115,7 +141,7 @@ pub(super) fn brand_alpha(screen: Rect, slot_top: Option<f32>) -> f32 {
 /// respecting `safe.top` and `safe.left`.
 fn back_column_with_safe(screen: Rect, safe: safe_area::SafeAreaInsets) -> Rect {
     let margin = page_margin(screen.width());
-    let left = screen.left() + margin.max(safe.left + 12.0);
+    let left = screen.left() + margin.max(side_clear(safe.left));
     Rect::from_min_size(
         pos2(left, screen.top() + safe.top + BACK_HELD_AT),
         vec2(BACK_SIZE, PAGE_TOP - BACK_HELD_AT + BACK_SIZE),
@@ -126,7 +152,7 @@ fn extend(ui: &Ui, shapes: Vec<Shape>) {
     ui.painter().extend(shapes);
 }
 
-fn measure(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
+pub(super) fn measure(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
     ui.painter()
         .layout_no_wrap(text.to_owned(), font, Color32::WHITE)
         .size()
@@ -186,10 +212,11 @@ impl Launcher {
     ) -> egui::layers::ShapeIdx {
         let screen = ctx.content_rect();
         let safe = safe_area::safe_area(ctx);
-        let use_bottom_tabs = safe_area::uses_bottom_tab_bar(ctx, screen);
+        // The destinations are in the bottom bar, or in iPhone Duo's side rail.
+        let use_bottom_tabs = safe_area::uses_bottom_tab_bar(ctx, screen) || safe_area::duo(ctx).is_some();
         let margin = page_margin(screen.width());
-        let left_edge = screen.left() + margin.max(safe.left + 12.0);
-        let right_edge = screen.right() - margin.max(safe.right + 12.0);
+        let left_edge = screen.left() + margin.max(side_clear(safe.left));
+        let right_edge = screen.right() - margin.max(side_clear(safe.right));
         let bar = Rect::from_min_max(
             pos2(left_edge, screen.top() + BAR_TOP + safe.top),
             pos2(right_edge.max(left_edge + 120.0), screen.top() + BAR_TOP + safe.top + BAR_H),
@@ -315,14 +342,24 @@ impl Launcher {
     pub(super) fn sticky_back(&mut self, page: &Ui, slot: Rect, said: &str) -> Response {
         let ctx = page.ctx().clone();
         let safe = safe_area::safe_area(&ctx);
-        self.back_slot = Some(slot.top());
-        let pad_pill = matches!(self.screen, Screen::Game { .. })
+        // iPhone Duo: Back stands under the side rail and passes over nothing.
+        let on_rail = safe_area::duo(&ctx).map(|duo| {
+            let tabs = self.rail_tabs().len();
+            let rail = safe_area::nav_rail_rect(ctx.content_rect(), safe, duo, tabs);
+            let back = safe_area::rail_back_rect(rail, BACK_SIZE);
+            (back, safe_area::rail_touch_rect(ctx.content_rect(), rail, back))
+        });
+        self.back_slot = on_rail.is_none().then(|| slot.top());
+        let pad_pill = on_rail.is_none()
+            && matches!(self.screen, Screen::Game { .. })
             && matches!(self.input_source, crate::input_source::InputSource::Pad(_));
         let pill_w = if pad_pill { BACK_SIZE + 30.0 } else { BACK_SIZE };
-        let rect = Rect::from_min_size(
-            pos2(slot.left(), back_top_with_safe(ctx.content_rect(), safe, slot.top())),
-            vec2(pill_w, BACK_SIZE),
-        );
+        let rect = on_rail.map(|(back, _)| back).unwrap_or_else(|| {
+            Rect::from_min_size(
+                pos2(slot.left(), back_top_with_safe(ctx.content_rect(), safe, slot.top())),
+                vec2(pill_w, BACK_SIZE),
+            )
+        });
         let mut ui = Ui::new(
             ctx.clone(),
             Id::unique("sticky-back"),
@@ -336,7 +373,8 @@ impl Launcher {
         } else {
             Sense::hover()
         };
-        let response = ui.interact(rect, Id::unique("back"), sense);
+        let touch = on_rail.map_or(rect, |(_, touch)| touch);
+        let response = ui.interact(touch, Id::unique("back"), sense);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, said));
         let r = BACK_SIZE / 2.0;
         let feel = glass::feel(&ctx, &response, 1.0, 1.0);
@@ -625,6 +663,62 @@ impl Launcher {
                         semibold(11.0),
                         if is_marked { on_selected() } else { secondary() },
                     );
+                    if resp.clicked() && self.screen != *screen {
+                        self.go_destination(*screen, commands);
+                    }
+                }
+            });
+    }
+
+    /// The destinations the side rail shows.
+    fn rail_tabs(&self) -> Vec<(&'static str, Screen)> {
+        let offered = self.offered_destinations();
+        DESTINATIONS.iter().filter(|(_, s)| offered.contains(s)).copied().collect()
+    }
+
+    /// iPhone Duo's destinations, in a rail at the side (`safe_area::nav_rail_rect`).
+    pub(super) fn side_rail(&mut self, ctx: &egui::Context, duo: safe_area::Duo, blocked: bool, commands: &mut Vec<Command>) {
+        let marked = self.screen.destination();
+        let shown = self.rail_tabs();
+        if shown.is_empty() {
+            return;
+        }
+        let rail = safe_area::nav_rail_rect(ctx.content_rect(), safe_area::safe_area(ctx), duo, shown.len());
+        let sense = if blocked { Sense::hover() } else { Sense::click() };
+        egui::Area::new(Id::unique("duo-side-rail"))
+            .order(egui::Order::Middle)
+            .fixed_pos(rail.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_min_size(rail.size());
+                let mut out = Vec::new();
+                glass::surface(&mut out, ctx, rail, RAIL_RADIUS, glass::Material::Chrome);
+                extend(ui, out);
+                let inner = rail.shrink(4.0);
+                let tab_h = inner.height() / shown.len() as f32;
+                for (index, (name, screen)) in shown.iter().enumerate() {
+                    let tab = Rect::from_min_size(
+                        pos2(inner.left(), inner.top() + tab_h * index as f32),
+                        vec2(inner.width(), tab_h),
+                    );
+                    let is_marked = marked == *screen;
+                    if is_marked {
+                        let mut sel = Vec::new();
+                        glass::solid(&mut sel, ctx, tab, RAIL_RADIUS - 4.0, shade::TINT_SELECTED_FILL.get());
+                        extend(ui, sel);
+                    }
+                    let touch = safe_area::rail_touch_rect(ctx.content_rect(), rail, tab);
+                    let resp = ui.interact(touch, Id::unique(("side-rail", *name)), sense);
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, !blocked, is_marked, tr(name)));
+                    let icon = Rect::from_center_size(pos2(tab.center().x, tab.center().y - 8.0), Vec2::splat(22.0));
+                    icons::paint(ui.painter(), destination_icon(*screen), icon, if is_marked { *ACCENT_TEXT } else { secondary() });
+                    // A long word in another language shrinks to the rail instead of running out of it.
+                    let ink = if is_marked { on_selected() } else { secondary() };
+                    let room = tab.width() - 4.0;
+                    let wide = measure(ui, tr(name), semibold(11.0));
+                    let size = if wide > room { (11.0 * room / wide).max(8.0) } else { 11.0 };
+                    ui.painter().text(pos2(tab.center().x, tab.bottom() - 13.0), Align2::CENTER_CENTER, tr(name), semibold(size), ink);
+                    focus_ring(ui, tab, &resp, (RAIL_RADIUS - 4.0) as u8);
                     if resp.clicked() && self.screen != *screen {
                         self.go_destination(*screen, commands);
                     }

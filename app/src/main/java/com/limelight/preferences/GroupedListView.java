@@ -18,7 +18,7 @@ import androidx.core.content.res.ResourcesCompat;
 import com.google.android.material.color.MaterialColors;
 import com.limelight.R;
 import com.limelight.ui.AppTheme;
-import com.limelight.ui.NightSkyView;
+import com.limelight.ui.StageView;
 
 /**
  * A preference list whose rows stand in groups: one flat tint with a rim behind each run of rows, a hairline between rows. A
@@ -46,7 +46,7 @@ public final class GroupedListView extends ListView {
         boolean day = look == AppTheme.Look.DAY;
         radius = getResources().getDimension(R.dimen.nj_radius_group);
         inset = getResources().getDimension(R.dimen.settings_row_inset);
-        fill.setColor(NightSkyView.groupFill(context));
+        fill.setColor(StageView.groupFill(context));
         rim.setStyle(Paint.Style.STROKE);
         rim.setStrokeWidth(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, highContrast ? 2 : 1, getResources().getDisplayMetrics()));
         rim.setColor(MaterialColors.getColor(this, R.attr.glassGroupRim));
@@ -60,7 +60,7 @@ public final class GroupedListView extends ListView {
                 new int[] {day ? 0x18FFFFFF : 0x14FFFFFF, 0x00FFFFFF}, new float[] {0f, 0.28f}, Shader.TileMode.CLAMP);
         rim.setShader(rimShader);
         sheen.setShader(sheenShader);
-        hairline.setColor(NightSkyView.separator(context));
+        hairline.setColor(StageView.separator(context));
         // Scrolled, the rows fade out at the top as they do into the page's foot, not cut off under the title (#61).
         setVerticalFadingEdgeEnabled(true);
         setFadingEdgeLength(getResources().getDimensionPixelSize(R.dimen.settings_top_fade));

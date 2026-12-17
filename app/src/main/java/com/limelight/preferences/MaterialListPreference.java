@@ -13,6 +13,10 @@ import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.R;
 import com.limelight.utils.UiHelper;
 
+/**
+ * {@link ListPreference} subclass styled with Material dialogs, settings preview cards, and an
+ * accessible per-option help button.
+ */
 public class MaterialListPreference extends ListPreference {
     public MaterialListPreference(Context context, AttributeSet attrs) {
         super(context, attrs);

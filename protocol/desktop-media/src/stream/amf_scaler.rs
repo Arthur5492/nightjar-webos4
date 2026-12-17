@@ -237,6 +237,7 @@ impl HqScaler {
     /// Drops all wrapped decoder textures (for example after a same-size decoder bridge reopen).
     pub fn clear_surfaces(&mut self) {
         self.surfaces.clear();
+        self.input_desc.clear();
     }
 
     /// Scales the top left input size of `input` (NV12 or P010, at least that size: a larger one
@@ -291,8 +292,8 @@ fn crop(p: &Parameters, texture: (u32, u32)) -> Result<Option<(i32, i32)>, Strin
 
 impl Drop for HqScaler {
     fn drop(&mut self) {
-        // Release wrapped AMF surfaces while the AMF context is still live.
-        self.surfaces.clear();
+        // Release wrapped AMF surfaces and cached texture descriptions while the AMF context is still live.
+        self.clear_surfaces();
         // SAFETY: Live AMF objects; flush and terminate before the references are released.
         unsafe {
             if !self.scaler.0.is_null() {

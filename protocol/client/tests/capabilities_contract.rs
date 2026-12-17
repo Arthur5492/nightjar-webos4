@@ -114,6 +114,7 @@ fn feature_name(feature: Feature) -> &'static str {
         Feature::InternetPlay => "internet_play",
         Feature::PcRestart => "pc_restart",
         Feature::PcShutdown => "pc_shutdown",
+        Feature::PcHibernate => "pc_hibernate",
         Feature::HostUpdate => "host_update",
         Feature::PairingApprove => "pairing_approve",
         Feature::QuickSuspend => "quick_suspend",

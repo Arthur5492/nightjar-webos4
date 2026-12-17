@@ -107,7 +107,7 @@ impl HostRecord {
     /// Whether there is a MAC to wake the PC by: serverinfo's, one its `/wake` listed, or one the
     /// user added. Every wake gate asks this.
     pub fn can_wake(&self) -> bool {
-        self.mac.is_some() || !self.wake_macs.is_empty() || !self.own_wake_macs.is_empty()
+        nightjar_policy::wol::can_wake(self.mac.as_deref(), &self.wake_macs, &self.own_wake_macs)
     }
 
     /// Keeps `text` as this device's name for the PC. Empty (or blank) restores the PC's own name.
@@ -148,12 +148,18 @@ impl HostRecord {
     }
 
     pub fn app_settings(&self, uuid: &str, id: i32) -> Option<&Overrides> {
+        if uuid.is_empty() && id <= 0 {
+            return None;
+        }
         self.app_settings.get(&app_key(uuid, id))
     }
 
     pub fn save_app_settings(&mut self, uuid: &str, id: i32, settings: Overrides) {
-        let mut keys = vec![app_key(uuid, id)];
+        let mut keys = Vec::new();
         if !uuid.is_empty() {
+            keys.push(app_key(uuid, id));
+        }
+        if id > 0 {
             keys.push(app_key("", id));
         }
         for key in keys {

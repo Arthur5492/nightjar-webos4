@@ -535,6 +535,8 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
 
     @Override
     protected void onDestroy() {
+        viewSheet.dismiss();
+        if (capsule != null) capsule.dismiss();
         com.limelight.utils.Dialog.closeDialogs(this);
         handler.removeCallbacksAndMessages(null);
         if (pairingWatch != null) pairingWatch.close();

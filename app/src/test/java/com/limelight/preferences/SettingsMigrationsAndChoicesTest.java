@@ -107,6 +107,16 @@ public class SettingsMigrationsAndChoicesTest {
     }
 
     @Test
+    public void aDecoderCrashResetClearsTheFrontBufferOptInWithVulkan() {
+        SharedPreferences p = prefs();
+        p.edit().putBoolean("checkbox_vulkan_render", true)
+                .putBoolean("checkbox_vulkan_front_buffer", true).commit();
+        PreferenceConfiguration.resetStreamingSettings(RuntimeEnvironment.getApplication());
+        assertFalse(p.contains("checkbox_vulkan_render"));
+        assertFalse(p.contains("checkbox_vulkan_front_buffer"));
+    }
+
+    @Test
     public void renderThroughOpenGlUsersMoveToVulkanOnce() {
         SharedPreferences p = prefs();
         p.edit().putBoolean("checkbox_gl_render", true).commit();
@@ -455,5 +465,55 @@ public class SettingsMigrationsAndChoicesTest {
         StreamSettings.resetAllSettings(RuntimeEnvironment.getApplication());
         assertFalse(prefs().contains(SimpleProfile.VRR_OPT_IN));
         assertFalse(prefs().contains(SimpleProfile.VRR_LAST));
+    }
+
+    @Test
+    public void autoBitrateAndMigrationsAvoidFullMapCopiesAndUiHelperSkipsFullPrefRead() {
+        Application app = RuntimeEnvironment.getApplication();
+        prefs().edit().putString(AutoBitrateChoice.SETTINGS_KEY, AutoBitrateChoice.SOONER).commit();
+        int[] getAllCalls = {0};
+        SharedPreferences noGetAll = new SharedPreferences() {
+            @Override public Map<String, ?> getAll() {
+                getAllCalls[0]++;
+                return prefs().getAll();
+            }
+            @Override public String getString(String key, String defValue) { return prefs().getString(key, defValue); }
+            @Override public Set<String> getStringSet(String key, Set<String> defValues) { return prefs().getStringSet(key, defValues); }
+            @Override public int getInt(String key, int defValue) { return prefs().getInt(key, defValue); }
+            @Override public long getLong(String key, long defValue) { return prefs().getLong(key, defValue); }
+            @Override public float getFloat(String key, float defValue) { return prefs().getFloat(key, defValue); }
+            @Override public boolean getBoolean(String key, boolean defValue) { return prefs().getBoolean(key, defValue); }
+            @Override public boolean contains(String key) { return prefs().contains(key); }
+            @Override public Editor edit() { return prefs().edit(); }
+            @Override public void registerOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener l) {
+                prefs().registerOnSharedPreferenceChangeListener(l);
+            }
+            @Override public void unregisterOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener l) {
+                prefs().unregisterOnSharedPreferenceChangeListener(l);
+            }
+        };
+
+        assertEquals(AutoBitrateChoice.SOONER, AutoBitrateChoice.read(noGetAll));
+        PreferenceMigrations.retireOscStyle(app, noGetAll);
+        PreferenceMigrations.migrateKeyNames(noGetAll);
+        assertEquals("clean preference reads must not copy the full preference map", 0, getAllCalls[0]);
+
+        prefs().edit().putBoolean("checkbox_gl_render", true).putString("list_languages", "de").commit();
+        try (var controller = org.robolectric.Robolectric.buildActivity(com.limelight.ui.UiNavigationTest.Screen.class).create()) {
+            com.limelight.utils.UiHelper.setLocale(controller.get());
+            assertTrue("UiHelper.setLocale must read only list_languages without running full migrations",
+                    prefs().contains("checkbox_gl_render"));
+            assertEquals("de", controller.get().getResources().getConfiguration().locale.getLanguage());
+        }
+    }
+
+    @Test
+    public void retiredKeyWrittenAfterCleanReadIsStillCleanedOnNextRead() {
+        Application app = RuntimeEnvironment.getApplication();
+        PreferenceConfiguration.readPreferences(app);
+        prefs().edit().putBoolean(SettingsCatalogGen.LEGACY_DISABLE_FRAME_DROP_PREF_STRING, true).commit();
+        PreferenceConfiguration config = PreferenceConfiguration.readPreferences(app);
+        assertFalse(prefs().contains(SettingsCatalogGen.LEGACY_DISABLE_FRAME_DROP_PREF_STRING));
+        assertEquals(PreferenceConfiguration.FRAME_PACING_BALANCED, config.framePacing);
     }
 }

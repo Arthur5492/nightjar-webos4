@@ -4,9 +4,10 @@
 //! `frame_num` range on packet loss with Moonlight RFI semantics. Long-term references pin
 //! their slot until MMCO marking, `invalidate_range`, replacement marking, or an IDR clears
 //! them. Pure data structure — slot indices are what Phase 2 maps onto Vulkan DPB images or
-//! DXVA/VA-API surface indices. Default reference lists are built only by
+//! DXVA/VA-API surface indices. Default reference lists are built by
 //! `default_ref_lists_for` (the spec P/B lists for the picture's slice type,
-//! truncated to its signalled active counts); there is no legacy list builder.
+//! truncated to its signalled active counts), and `ref_lists_for` applies
+//! `ref_pic_list_modification` (§8.2.4.3) on top of those spec initial lists.
 //!
 //! Frame numbers are the coded `frame_num` values (modulo `MaxFrameNum`): `slot_of` resolves
 //! a wrapped value to the most recent occupant, and `invalidate_range` compares linearly
@@ -16,7 +17,7 @@
 
 use std::fmt;
 
-use super::types::{MmcoOp, PictureInfo, SliceKind};
+use super::types::{MmcoOp, PictureInfo, RefPicListModification, SliceKind};
 
 /// H.264 allows at most 16 reference pictures. A separate decode target can sit
 /// alongside those references while the current picture is being decoded.
@@ -161,6 +162,15 @@ impl Dpb {
             .is_some_and(|i| self.slots[i].state == SlotState::LongTerm)
     }
 
+    /// Long-term frame index of `slot` if it currently holds a pinned long-term
+    /// reference, or `None` for empty/transient/short-term/out-of-range slots.
+    pub fn slot_long_term_frame_idx(&self, slot: usize) -> Option<u32> {
+        self.slots
+            .get(slot)
+            .filter(|s| s.state == SlotState::LongTerm)
+            .map(|s| s.long_term_frame_idx)
+    }
+
     /// Frees the slot holding `frame_num` (presenter finished with the picture).
     pub fn free(&mut self, frame_num: u32) -> bool {
         match self.slot_of(frame_num) {
@@ -254,7 +264,7 @@ impl Dpb {
             // marking runs; op 5 then clears every other slot.
             for stored in &mut self.slots {
                 if stored.state != SlotState::Empty {
-                    stored.poc -= info.poc;
+                    stored.poc = stored.poc.saturating_sub(info.poc);
                 }
             }
         }
@@ -303,37 +313,23 @@ impl Dpb {
         refs
     }
 
-    /// The P/SP path (§8.2.4.2.1): list 0 is short-term pictures by descending PicNum
+    /// The P/SP initial list (§8.2.4.2.1): short-term pictures by descending PicNum
     /// (wrap-adjusted against `current_frame_num`) then long-term pictures by ascending
-    /// LongTermPicNum, truncated to `l0_active`.
-    fn p_list0(&self, current_frame_num: u32, l0_active: u32) -> Vec<RefFrame> {
+    /// LongTermPicNum, untruncated so §8.2.4.3 list modification sees the full pool.
+    fn p_list0(&self, current_frame_num: u32) -> Vec<RefFrame> {
         let mut short_term = self.short_term_refs();
         let long_term = self.long_term_refs();
         short_term
             .sort_by_key(|r| std::cmp::Reverse(self.pic_num_f(r.frame_num, current_frame_num)));
-        short_term
-            .iter()
-            .chain(long_term.iter())
-            .take(l0_active as usize)
-            .copied()
-            .collect()
+        short_term.into_iter().chain(long_term).collect()
     }
 
-    /// Default reference lists for `info` (frame pictures): P/SP per §8.2.4.2.1 (list 0
-    /// only, short-term by descending PicNum, then long-term by ascending
-    /// LongTermPicNum) and B per §8.2.4.2.3 — list 0 is short-term past pictures by
-    /// descending POC, then short-term future pictures (POC >= current) by ascending
-    /// POC, then long-term ascending; list 1 mirrors it (future ascending, then past
-    /// descending POC <= current, then long-term ascending), with the first two list-1
-    /// entries swapped when both lists are identical. I/SI pictures have no inter
-    /// lists. Invalidated and transient slots never appear. Each list is truncated to
-    /// the slice header's active count carried by `info`.
-    pub fn default_ref_lists_for(&self, info: &PictureInfo) -> RefLists {
-        let l0_active = u32::from(info.num_ref_idx_l0_active) as usize;
-        let l1_active = u32::from(info.num_ref_idx_l1_active) as usize;
+    /// Untruncated initial reference lists (§8.2.4.2.1 / §8.2.4.2.3) before active-count
+    /// truncation or `ref_pic_list_modification`.
+    fn initial_ref_lists_for(&self, info: &PictureInfo) -> RefLists {
         match info.slice_type {
             SliceKind::P | SliceKind::Sp => RefLists {
-                l0: self.p_list0(info.frame_num, l0_active as u32),
+                l0: self.p_list0(info.frame_num),
                 l1: Vec::new(),
             },
             SliceKind::B => {
@@ -372,12 +368,124 @@ impl Dpb {
                 if l1.len() > 1 && l0 == l1 {
                     l1.swap(0, 1);
                 }
-                l0.truncate(l0_active);
-                l1.truncate(l1_active);
                 RefLists { l0, l1 }
             }
             SliceKind::I | SliceKind::Si => RefLists::default(),
         }
+    }
+
+    /// Default reference lists for `info` (frame pictures): P/SP per §8.2.4.2.1 (list 0
+    /// only, short-term by descending PicNum, then long-term by ascending
+    /// LongTermPicNum) and B per §8.2.4.2.3 — list 0 is short-term past pictures by
+    /// descending POC, then short-term future pictures (POC >= current) by ascending
+    /// POC, then long-term ascending; list 1 mirrors it (future ascending, then past
+    /// descending POC <= current, then long-term ascending), with the first two list-1
+    /// entries swapped when both lists are identical. I/SI pictures have no inter
+    /// lists. Invalidated and transient slots never appear. Each list is truncated to
+    /// the slice header's active count carried by `info`.
+    pub fn default_ref_lists_for(&self, info: &PictureInfo) -> RefLists {
+        let mut lists = self.initial_ref_lists_for(info);
+        lists.l0.truncate(usize::from(info.num_ref_idx_l0_active));
+        lists.l1.truncate(usize::from(info.num_ref_idx_l1_active));
+        lists
+    }
+
+    /// Reference lists for `info` with H.264 §8.2.4.3 `ref_pic_list_modification` applied
+    /// on top of the untruncated §8.2.4.2 initial lists, then truncated to active counts.
+    /// IDR pictures always receive empty lists.
+    pub fn ref_lists_for(&self, info: &PictureInfo) -> RefLists {
+        if info.is_idr {
+            return RefLists::default();
+        }
+        let mut lists = self.initial_ref_lists_for(info);
+        match info.slice_type {
+            SliceKind::P | SliceKind::Sp => {
+                self.apply_list_modifications(
+                    &mut lists.l0,
+                    &info.ref_list_modification_l0,
+                    usize::from(info.num_ref_idx_l0_active),
+                    info.frame_num,
+                );
+            }
+            SliceKind::B => {
+                self.apply_list_modifications(
+                    &mut lists.l0,
+                    &info.ref_list_modification_l0,
+                    usize::from(info.num_ref_idx_l0_active),
+                    info.frame_num,
+                );
+                self.apply_list_modifications(
+                    &mut lists.l1,
+                    &info.ref_list_modification_l1,
+                    usize::from(info.num_ref_idx_l1_active),
+                    info.frame_num,
+                );
+            }
+            SliceKind::I | SliceKind::Si => {}
+        }
+        lists
+    }
+
+    /// Reorders `list` per H.264 §8.2.4.3 (`ref_pic_list_modification`) and truncates to `active`.
+    fn apply_list_modifications(
+        &self,
+        list: &mut Vec<RefFrame>,
+        mods: &[RefPicListModification],
+        active: usize,
+        current_frame_num: u32,
+    ) {
+        if active == 0 || mods.is_empty() {
+            list.truncate(active);
+            return;
+        }
+        let max_pic_num = i64::from(self.max_frame_num);
+        let curr_pic_num = i64::from(current_frame_num);
+        let mut pic_num_pred = curr_pic_num;
+        let mut ref_idx = 0usize;
+        for m in mods {
+            let target = match m.modification_of_pic_nums_idc {
+                0 | 1 => {
+                    let diff = i64::from(m.abs_diff_pic_num_minus1) + 1;
+                    let no_wrap = if m.modification_of_pic_nums_idc == 0 {
+                        (pic_num_pred - diff).rem_euclid(max_pic_num)
+                    } else {
+                        (pic_num_pred + diff).rem_euclid(max_pic_num)
+                    };
+                    pic_num_pred = no_wrap;
+                    let pic_num = if no_wrap > curr_pic_num {
+                        no_wrap - max_pic_num
+                    } else {
+                        no_wrap
+                    };
+                    self.references().find(|r| {
+                        r.long_term_frame_idx.is_none()
+                            && self.pic_num_f(r.frame_num, current_frame_num) == pic_num
+                    })
+                }
+                2 => self
+                    .references()
+                    .find(|r| r.long_term_frame_idx == Some(m.long_term_pic_num)),
+                _ => break,
+            };
+            if ref_idx >= active {
+                break;
+            }
+            if let Some(entry) = target {
+                let pos = ref_idx.min(list.len());
+                list.insert(pos, entry);
+                ref_idx = pos + 1;
+                // Deduplicate later occurrences of the moved picture (§8.2.4.3.1/.2).
+                let mut write = ref_idx;
+                for read in ref_idx..list.len() {
+                    if list[read].slot != entry.slot {
+                        list[write] = list[read];
+                        write += 1;
+                    }
+                }
+                list.truncate(write);
+            }
+        }
+        list.truncate(active);
     }
 
     /// `max_long_term_frame_idx_plus1` as last signalled by MMCO ops 4/5 (0 = none allowed).
@@ -385,23 +493,21 @@ impl Dpb {
         self.max_long_term_frame_idx_plus1
     }
 
-    /// PicNum of a frame picture relative to the current picture, wrap-adjusted (frame
-    /// pictures: `frame_num` itself, slid into ±MaxFrameNum/2 of the current picture).
-    fn pic_num_f(&self, frame_num: u32, current_frame_num: u32) -> i32 {
-        let frame_num = frame_num as i32;
-        let current = current_frame_num as i32;
-        let max = self.max_frame_num as i32;
-        if frame_num > current && frame_num - current >= max / 2 {
+    /// PicNum of a frame picture relative to the current picture (H.264 §8.2.4.1):
+    /// `FrameNumWrap = if FrameNum > frame_num { FrameNum - MaxFrameNum } else { FrameNum }`.
+    fn pic_num_f(&self, frame_num: u32, current_frame_num: u32) -> i64 {
+        let frame_num = i64::from(frame_num);
+        let current = i64::from(current_frame_num);
+        let max = i64::from(self.max_frame_num);
+        if frame_num > current {
             frame_num - max
-        } else if frame_num < current && current - frame_num > max / 2 {
-            frame_num + max
         } else {
             frame_num
         }
     }
 
     /// Slots allocation must not reuse for `info` (pre-insertion): every slot in this
-    /// picture's default reference lists (§8.2.4.2 via `default_ref_lists_for`), every
+    /// picture's reference lists (§8.2.4.2 + §8.2.4.3 via `ref_lists_for`), every
     /// long-term slot, and every slot named by an adaptive MMCO op that will run after
     /// insertion — picture-number targets for ops 1/3 and long-term-index holders for
     /// ops 2/6. Ops 3/6 also act on the current picture, which is not in the pool yet,
@@ -412,7 +518,7 @@ impl Dpb {
         if info.is_idr {
             return protected;
         }
-        let lists = self.default_ref_lists_for(info);
+        let lists = self.ref_lists_for(info);
         for reference in lists.l0.iter().chain(lists.l1.iter()) {
             protected[reference.slot] = true;
         }
@@ -422,11 +528,12 @@ impl Dpb {
             }
         }
         if info.ref_marking.adaptive {
-            let current_pic_num = i32::try_from(info.frame_num).unwrap_or(i32::MAX);
+            let current_pic_num = i64::from(info.frame_num);
             for op in &info.ref_marking.ops {
                 let target = match op.operation {
                     1 | 3 => {
-                        let pic_num = current_pic_num - op.difference_of_pic_nums_minus1 as i32 - 1;
+                        let pic_num =
+                            current_pic_num - i64::from(op.difference_of_pic_nums_minus1) - 1;
                         self.slots.iter().enumerate().find(|(_, s)| {
                             s.state == SlotState::ShortTerm
                                 && self.pic_num_f(s.frame_num, info.frame_num) == pic_num
@@ -511,8 +618,8 @@ impl Dpb {
 
     /// One mode-1 memory management control operation (§8.2.5.3), frame pictures only.
     fn apply_mmco(&mut self, current_slot: usize, info: &PictureInfo, op: &MmcoOp) {
-        let current_pic_num = i32::try_from(info.frame_num).unwrap_or(i32::MAX);
-        let by_pic_num = |dpb: &Self, target: i32| {
+        let current_pic_num = i64::from(info.frame_num);
+        let by_pic_num = |dpb: &Self, target: i64| {
             dpb.slots
                 .iter()
                 .enumerate()
@@ -522,7 +629,7 @@ impl Dpb {
         };
         match op.operation {
             1 => {
-                let target = current_pic_num - op.difference_of_pic_nums_minus1 as i32 - 1;
+                let target = current_pic_num - i64::from(op.difference_of_pic_nums_minus1) - 1;
                 if let Some(i) = by_pic_num(self, target) {
                     self.slots[i] = Slot::EMPTY;
                 }
@@ -543,7 +650,7 @@ impl Dpb {
                 }
             }
             3 => {
-                let target = current_pic_num - op.difference_of_pic_nums_minus1 as i32 - 1;
+                let target = current_pic_num - i64::from(op.difference_of_pic_nums_minus1) - 1;
                 if let Some(i) = by_pic_num(self, target) {
                     // §8.2.5.3: a previous holder of the same LongTermFrameIdx is
                     // marked unused for reference first, so an index stays unique.
@@ -573,14 +680,22 @@ impl Dpb {
                 self.max_long_term_frame_idx_plus1 = op.max_long_term_frame_idx_plus1;
             }
             5 => {
+                // §8.2.5.4.5: mark all prior references unused, clear MaxLongTermFrameIdx
+                // to "no long-term frame indices", infer current picture frame_num = 0,
+                // and keep the current picture as short-term (if a reference).
                 for (i, slot) in self.slots.iter_mut().enumerate() {
                     if i != current_slot {
                         *slot = Slot::EMPTY;
                     }
                 }
-                self.slots[current_slot].state = SlotState::LongTerm;
+                self.slots[current_slot].frame_num = 0;
+                self.slots[current_slot].state = if info.is_reference {
+                    SlotState::ShortTerm
+                } else {
+                    SlotState::Transient
+                };
                 self.slots[current_slot].long_term_frame_idx = 0;
-                self.max_long_term_frame_idx_plus1 = op.max_long_term_frame_idx_plus1;
+                self.max_long_term_frame_idx_plus1 = 0;
             }
             6 => {
                 if let Some(i) = self
@@ -830,12 +945,29 @@ mod tests {
     }
 
     #[test]
-    fn mmco_op5_clears_everything_else_and_pins_current() {
+    fn mmco_op5_clears_prior_refs_resets_frame_num_and_keeps_current_short_term() {
         let mut dpb = Dpb::new(8, 16);
         for frame_num in 0..3 {
             dpb.apply_picture(&info(frame_num, frame_num as i32))
                 .unwrap();
         }
+        assert!(dpb.mark_long_term(0, 0));
+        // Raise bound before op 5 to verify op 5 clears MaxLongTermFrameIdx to 0.
+        let op4 = RefMarking {
+            adaptive: true,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            ops: vec![MmcoOp {
+                operation: 4,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 0,
+                max_long_term_frame_idx_plus1: 2,
+            }],
+        };
+        dpb.apply_picture(&info_marked(3, 3, op4)).unwrap();
+        assert_eq!(dpb.max_long_term_frame_idx_plus1(), 2);
+
         let marking = RefMarking {
             adaptive: true,
             no_output_of_prior_pics_flag: false,
@@ -845,14 +977,20 @@ mod tests {
                 difference_of_pic_nums_minus1: 0,
                 long_term_pic_num: 0,
                 long_term_frame_idx: 0,
-                max_long_term_frame_idx_plus1: 1,
+                max_long_term_frame_idx_plus1: 99,
             }],
         };
-        let slot = dpb.apply_picture(&info_marked(3, 3, marking)).unwrap();
-        assert_eq!(dpb.slot_of(3), Some(slot));
-        assert!(dpb.is_long_term_pinned(3));
-        assert_eq!(dpb.slot_of(0), None);
-        assert_eq!(dpb.max_long_term_frame_idx_plus1(), 1);
+        let slot = dpb.apply_picture(&info_marked(4, 10, marking)).unwrap();
+        // Current picture's frame_num is inferred as 0 and stays short-term (§8.2.5.4.5).
+        assert_eq!(dpb.slot_of(0), Some(slot));
+        assert_eq!(dpb.slot_of(4), None);
+        assert!(!dpb.is_long_term_pinned(0));
+        assert_eq!(dpb.slot_long_term_frame_idx(slot), None);
+        assert_eq!(dpb.len(), 1);
+        assert_eq!(dpb.slot_of(1), None);
+        assert_eq!(dpb.slot_of(2), None);
+        assert_eq!(dpb.slot_of(3), None);
+        assert_eq!(dpb.max_long_term_frame_idx_plus1(), 0);
     }
 
     #[test]
@@ -900,7 +1038,7 @@ mod tests {
                 difference_of_pic_nums_minus1: 0,
                 long_term_pic_num: 0,
                 long_term_frame_idx: 0,
-                max_long_term_frame_idx_plus1: 1,
+                max_long_term_frame_idx_plus1: 0,
             }],
         };
         let slot = dpb.apply_picture(&info_marked(2, 20, marking)).unwrap();
@@ -908,23 +1046,23 @@ mod tests {
             dpb.slots[slot].poc, 0,
             "current slot POC rebased by its own PicOrderCnt"
         );
+        assert_eq!(dpb.slots[slot].frame_num, 0, "op 5 resets frame_num to 0");
         assert_eq!(
-            dpb.slot_of(0),
+            dpb.slot_of(1),
             None,
             "op 5 clears the pre-existing references"
         );
-        assert_eq!(dpb.slot_of(1), None);
-        assert!(dpb.is_long_term_pinned(2));
+        assert!(!dpb.is_long_term_pinned(0));
 
-        // A later reference on the new base, then the next B lists: the rebased flush
-        // (LT, POC 0) trails the short-term future picture, and the identical lists
-        // swap their first two entries.
-        dpb.apply_picture(&info(3, 4)).unwrap();
-        let lists = dpb.default_ref_lists_for(&b_info(4, 2, 8, 8));
-        assert_eq!(frames(&lists.l0), [3, 2]);
-        assert_eq!(frames(&lists.l1), [2, 3]);
-        assert_eq!(lists.l0[1].poc, 0, "stored survivor POC stayed rebased");
-        assert_eq!(lists.l0[1].long_term_frame_idx, Some(0));
+        // A later reference on the new base (frame_num 1, POC 4), then the next B lists:
+        // the rebased MMCO-5 picture (short-term, frame_num 0, POC 0) precedes the future
+        // short-term picture (POC 4) in L0 and trails it in L1.
+        dpb.apply_picture(&info(1, 4)).unwrap();
+        let lists = dpb.default_ref_lists_for(&b_info(2, 2, 8, 8));
+        assert_eq!(frames(&lists.l0), [0, 1]);
+        assert_eq!(frames(&lists.l1), [1, 0]);
+        assert_eq!(lists.l0[0].poc, 0, "stored survivor POC stayed rebased");
+        assert_eq!(lists.l0[0].long_term_frame_idx, None);
     }
 
     #[test]
@@ -1285,5 +1423,209 @@ mod tests {
         assert_eq!(dpb.max_long_term_frame_idx_plus1(), bound_before);
         assert_eq!(dpb.slot_of(2), None);
         assert_eq!(dpb.len(), 2);
+    }
+
+    #[test]
+    fn pic_num_f_uses_spec_wrap_past_half_max_frame_num() {
+        // MaxFrameNum = 16, max_num_ref_frames = 12 (> MaxFrameNum / 2 = 8):
+        // frames 0..=11 are all in the DPB when frame 12 arrives.
+        let mut dpb = Dpb::with_decode_slot(12, 16);
+        for frame_num in 0..12 {
+            dpb.apply_picture(&info(frame_num, frame_num as i32 * 2))
+                .unwrap();
+        }
+        let mut current = info(12, 24);
+        current.num_ref_idx_l0_active = 12;
+        let lists = dpb.default_ref_lists_for(&current);
+        assert_eq!(
+            frames(&lists.l0),
+            [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+            "descending PicNum must not wrap frames 0..=3 above 11"
+        );
+        // Sliding window evicts frame 0 (smallest PicNum = 0), not frame 4.
+        dpb.apply_picture(&current).unwrap();
+        assert_eq!(dpb.slot_of(0), None, "oldest frame 0 evicted");
+        for survived in 1..=12 {
+            assert!(
+                dpb.slot_of(survived).is_some(),
+                "frame {survived} must survive"
+            );
+        }
+
+        // MMCO op 1 targeting a reference older than MaxFrameNum / 2 (frame 1 when current = 13).
+        let unmark_older = RefMarking {
+            adaptive: true,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            ops: vec![mmco(1, 11, 0, 0)], // 13 - (11 + 1) = 1
+        };
+        dpb.apply_picture(&info_marked(13, 26, unmark_older))
+            .unwrap();
+        assert_eq!(
+            dpb.slot_of(1),
+            None,
+            "MMCO op 1 matches frame 1 past MaxFrameNum/2"
+        );
+    }
+
+    #[test]
+    fn mmco_op5_followed_by_op4_and_op6_pins_current_with_reset_frame_num() {
+        let mut dpb = Dpb::new(4, 16);
+        dpb.apply_picture(&info(0, 0)).unwrap();
+        dpb.apply_picture(&info(1, 2)).unwrap();
+        let marking = RefMarking {
+            adaptive: true,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            ops: vec![
+                MmcoOp {
+                    operation: 5,
+                    difference_of_pic_nums_minus1: 0,
+                    long_term_pic_num: 0,
+                    long_term_frame_idx: 0,
+                    max_long_term_frame_idx_plus1: 0,
+                },
+                MmcoOp {
+                    operation: 4,
+                    difference_of_pic_nums_minus1: 0,
+                    long_term_pic_num: 0,
+                    long_term_frame_idx: 0,
+                    max_long_term_frame_idx_plus1: 1,
+                },
+                mmco(6, 0, 0, 0),
+            ],
+        };
+        let slot = dpb.apply_picture(&info_marked(5, 10, marking)).unwrap();
+        assert_eq!(dpb.slot_long_term_frame_idx(slot), Some(0));
+        assert_eq!(dpb.slots[slot].frame_num, 0);
+        assert_eq!(dpb.slots[slot].poc, 0);
+        assert_eq!(dpb.max_long_term_frame_idx_plus1(), 1);
+    }
+
+    #[test]
+    fn ref_lists_for_applies_short_term_and_long_term_rplm_with_wrap_and_active_1() {
+        let mut dpb = Dpb::with_decode_slot(4, 16);
+        // Populate frames across MaxFrameNum wrap: 14, 15, 0, 1 (where 14 is pinned LT 2).
+        for (frame_num, poc) in [(14, 0), (15, 2), (0, 4), (1, 6)] {
+            dpb.apply_picture(&info(frame_num, poc)).unwrap();
+        }
+        assert!(dpb.mark_long_term(14, 2));
+
+        // P-slice at frame_num = 2 with num_ref_idx_l0_active = 1:
+        // default_ref_lists_for returns [1], but RPLM picks LT2 (frame 14) via idc=2.
+        let mut rfi_ltr = info(2, 8);
+        rfi_ltr.num_ref_idx_l0_active = 1;
+        rfi_ltr.ref_list_modification_l0 = vec![
+            RefPicListModification {
+                modification_of_pic_nums_idc: 2,
+                abs_diff_pic_num_minus1: 0,
+                long_term_pic_num: 2,
+            },
+            RefPicListModification {
+                modification_of_pic_nums_idc: 3,
+                abs_diff_pic_num_minus1: 0,
+                long_term_pic_num: 0,
+            },
+        ];
+        let lists = dpb.ref_lists_for(&rfi_ltr);
+        assert_eq!(frames(&lists.l0), [14]);
+        assert_eq!(lists.l0[0].long_term_frame_idx, Some(2));
+
+        // Short-term wrap modification: at frame_num = 2, idc=0 diff=3 wraps picNumPred
+        // from 2 -> 15 (PicNum = -1), then idc=1 diff=1 steps 15 -> 0 (PicNum = 0).
+        let mut rfi_st = info(2, 8);
+        rfi_st.num_ref_idx_l0_active = 2;
+        rfi_st.ref_list_modification_l0 = vec![
+            RefPicListModification {
+                modification_of_pic_nums_idc: 0,
+                abs_diff_pic_num_minus1: 2, // diff = 3 -> 15
+                long_term_pic_num: 0,
+            },
+            RefPicListModification {
+                modification_of_pic_nums_idc: 1,
+                abs_diff_pic_num_minus1: 0, // diff = 1 -> 0
+                long_term_pic_num: 0,
+            },
+            RefPicListModification {
+                modification_of_pic_nums_idc: 3,
+                abs_diff_pic_num_minus1: 0,
+                long_term_pic_num: 0,
+            },
+        ];
+        let st_lists = dpb.ref_lists_for(&rfi_st);
+        assert_eq!(frames(&st_lists.l0), [15, 0]);
+
+        // protected_slots must protect a short-term slot named only via RPLM (active = 1).
+        let mut tight = Dpb::new(3, 16);
+        for frame_num in 0..3 {
+            tight
+                .apply_picture(&info(frame_num, frame_num as i32 * 2))
+                .unwrap();
+        }
+        // Frame 2 has newest PicNum (default L0 when active = 1), frame 1 has POC 2,
+        // frame 0 has POC 0. RPLM selects frame 0: frame 0 must survive, frame 1 evicted.
+        let mut select_oldest = info(3, 6);
+        select_oldest.num_ref_idx_l0_active = 1;
+        select_oldest.ref_list_modification_l0 = vec![
+            RefPicListModification {
+                modification_of_pic_nums_idc: 0,
+                abs_diff_pic_num_minus1: 2, // 3 - 3 = 0
+                long_term_pic_num: 0,
+            },
+            RefPicListModification {
+                modification_of_pic_nums_idc: 3,
+                abs_diff_pic_num_minus1: 0,
+                long_term_pic_num: 0,
+            },
+        ];
+        tight.apply_picture(&select_oldest).unwrap();
+        assert!(
+            tight.slot_of(0).is_some(),
+            "RPLM-selected frame 0 must be protected from eviction"
+        );
+        assert_eq!(
+            tight.slot_of(1),
+            None,
+            "unlisted/unmodified frame 1 evicted"
+        );
+    }
+
+    #[test]
+    fn ref_lists_for_modifies_b_slice_l0_and_l1_independently() {
+        let mut dpb = Dpb::new(4, 16);
+        for (frame_num, poc) in [(0, 0), (1, 4), (2, 12)] {
+            dpb.apply_picture(&info(frame_num, poc)).unwrap();
+        }
+        let mut cur = b_info(3, 8, 2, 2);
+        // Default L0 = [1 (POC 4), 0 (POC 0), 2 (POC 12)] -> [1, 0];
+        // Default L1 = [2 (POC 12), 1 (POC 4), 0 (POC 0)] -> [2, 1].
+        // Modify L0[0] = frame 0 (diff=3) and L1[0] = frame 1 (diff=2).
+        cur.ref_list_modification_l0 = vec![
+            RefPicListModification {
+                modification_of_pic_nums_idc: 0,
+                abs_diff_pic_num_minus1: 2,
+                long_term_pic_num: 0,
+            },
+            RefPicListModification {
+                modification_of_pic_nums_idc: 3,
+                abs_diff_pic_num_minus1: 0,
+                long_term_pic_num: 0,
+            },
+        ];
+        cur.ref_list_modification_l1 = vec![
+            RefPicListModification {
+                modification_of_pic_nums_idc: 0,
+                abs_diff_pic_num_minus1: 1,
+                long_term_pic_num: 0,
+            },
+            RefPicListModification {
+                modification_of_pic_nums_idc: 3,
+                abs_diff_pic_num_minus1: 0,
+                long_term_pic_num: 0,
+            },
+        ];
+        let lists = dpb.ref_lists_for(&cur);
+        assert_eq!(frames(&lists.l0), [0, 1]);
+        assert_eq!(frames(&lists.l1), [1, 2]);
     }
 }

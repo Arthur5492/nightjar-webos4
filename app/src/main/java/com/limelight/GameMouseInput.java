@@ -48,8 +48,10 @@ final class GameMouseInput {
             InputDevice device = InputDevice.getDevice(id);
             if (device == null) continue;
             boolean external = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || device.isExternal();
-            if (isExternalMouseCandidate(device.isVirtual(), external, device.getSources(),
-                    game.isSteamControllerLizardEvent(device), device.getName())) {
+            int sources = device.getSources();
+            if (isExternalMouseOrRelativeCandidate(device.isVirtual(), external, sources,
+                    game.isSteamControllerLizardEvent(device),
+                    isGamepadMouseDevice(device, sources), device.getName())) {
                 return true;
             }
         }
@@ -84,18 +86,61 @@ final class GameMouseInput {
                 || (sources & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
     }
 
+    /**
+     * Gamepad-aware external mouse classifier matching {@link #isPhysicalMouseEventCandidate}:
+     * allows external composite gaming mice that expose extra {@code SOURCE_JOYSTICK}/
+     * {@code SOURCE_GAMEPAD} interfaces without real sticks or face buttons so hotplug removal
+     * cleanly clears {@code physicalMouseSeen} and restores host cursor compositing (#222).
+     */
+    static boolean isExternalMouseOrRelativeCandidate(boolean virtual, boolean external, int sources,
+                                                      boolean steamControllerLizard, boolean gamepadDevice,
+                                                      String name) {
+        if (!external || virtual || steamControllerLizard || gamepadDevice || isVirtualMouseName(name)) {
+            return false;
+        }
+        if ((sources & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN) return false;
+        if ((sources & InputDevice.SOURCE_STYLUS) == InputDevice.SOURCE_STYLUS) return false;
+        if ((sources & InputDevice.SOURCE_BLUETOOTH_STYLUS) == InputDevice.SOURCE_BLUETOOTH_STYLUS) return false;
+        return (sources & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+                || (sources & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
+    }
+
+    private static boolean isVirtualMouseName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("virtual mouse") || lower.contains("virtual pointer");
+    }
+
     static boolean isExcludedMouseDevice(boolean virtual, int sources,
                                          boolean steamControllerLizard, String name) {
-        if (virtual || steamControllerLizard) return true;
-        if (name != null) {
-            String lower = name.toLowerCase(java.util.Locale.ROOT);
-            if (lower.contains("virtual mouse") || lower.contains("virtual pointer")) return true;
-        }
+        if (virtual || steamControllerLizard || isVirtualMouseName(name)) return true;
         if ((sources & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN) return true;
         if ((sources & InputDevice.SOURCE_STYLUS) == InputDevice.SOURCE_STYLUS) return true;
         if ((sources & InputDevice.SOURCE_BLUETOOTH_STYLUS) == InputDevice.SOURCE_BLUETOOTH_STYLUS) return true;
         if ((sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) return true;
         if ((sources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) return true;
+        return false;
+    }
+
+    private static boolean isGamepadMouseDevice(InputDevice device, int deviceSources) {
+        if (device == null) return false;
+        if ((deviceSources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                && device.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) != null
+                && device.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_JOYSTICK) != null) {
+            return true;
+        }
+        if ((deviceSources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) {
+            boolean[] keys = device.hasKeys(
+                    KeyEvent.KEYCODE_BUTTON_A,
+                    KeyEvent.KEYCODE_BUTTON_B,
+                    KeyEvent.KEYCODE_BUTTON_X,
+                    KeyEvent.KEYCODE_BUTTON_Y);
+            if (keys != null) {
+                for (boolean hasKey : keys) {
+                    if (hasKey) return true;
+                }
+            }
+        }
         return false;
     }
 
@@ -109,30 +154,80 @@ final class GameMouseInput {
     static boolean isPhysicalMouseEventCandidate(int actionMasked, int buttonState, int toolType,
                                                  boolean hasDevice, boolean virtual, int sources,
                                                  boolean steamControllerLizard, String name) {
+        return isPhysicalMouseEventCandidate(0, actionMasked, buttonState, toolType,
+                hasDevice, virtual, false, sources, steamControllerLizard, false, name);
+    }
+
+    /**
+     * Event-source-aware physical mouse classifier (nightjar#262, nightjar#378): preserves the
+     * guards against styluses, passive hover boundaries, OEM {@code uinput} virtual mice, internal
+     * composite touchscreens ({@code sec_touchpad}), and real gamepads while accepting real
+     * hardware mice that deliver {@code SOURCE_MOUSE_RELATIVE} under pointer capture, Samsung DeX
+     * desktop mouse events ({@code 12290 = SOURCE_TOUCHSCREEN | SOURCE_MOUSE}), or uncaptured
+     * external composite mice (e.g. gaming mice exposing extra {@code SOURCE_JOYSTICK}/{@code SOURCE_GAMEPAD}
+     * HID interfaces without gamepad sticks or face buttons).
+     */
+    static boolean isPhysicalMouseEventCandidate(int eventSource, int actionMasked, int buttonState, int toolType,
+                                                 boolean hasDevice, boolean virtual, boolean external,
+                                                 int deviceSources, boolean steamControllerLizard,
+                                                 boolean gamepadDevice, String name) {
         if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+            return false;
+        }
+        boolean relativeMouseEvent = (eventSource & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
+        boolean mouseEvent = (eventSource & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE;
+        if (!relativeMouseEvent && !mouseEvent
+                && ((eventSource & InputDevice.SOURCE_STYLUS) == InputDevice.SOURCE_STYLUS
+                || (eventSource & InputDevice.SOURCE_BLUETOOTH_STYLUS) == InputDevice.SOURCE_BLUETOOTH_STYLUS)) {
             return false;
         }
         if ((actionMasked == MotionEvent.ACTION_HOVER_ENTER || actionMasked == MotionEvent.ACTION_HOVER_EXIT)
                 && buttonState == 0) {
             return false;
         }
-        if (hasDevice && isExcludedMouseDevice(virtual, sources, steamControllerLizard, name)) {
+        // Finger input on a non-relative touchscreen+mouse source (e.g. 12290) is touch, never a physical mouse,
+        // even on external touchscreens, pre-Android-10 devices, or events without an InputDevice (#222).
+        if (!relativeMouseEvent && toolType == MotionEvent.TOOL_TYPE_FINGER
+                && (eventSource & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN) {
             return false;
         }
-        return true;
+        if (!hasDevice) {
+            return true;
+        }
+        if (steamControllerLizard || isVirtualMouseName(name)) {
+            return false;
+        }
+        if (relativeMouseEvent) {
+            return !gamepadDevice;
+        }
+        // Samsung DeX / One UI desktop mode delivers mouse input as 12290 (SOURCE_TOUCHSCREEN | SOURCE_MOUSE).
+        if (eventSource == 12290 && !virtual && !gamepadDevice && toolType != MotionEvent.TOOL_TYPE_FINGER) {
+            return true;
+        }
+        // External USB/BT mice may advertise extra HID sources (joystick/gamepad/touch/stylus) while
+        // actively sending SOURCE_MOUSE pointer events.
+        if (mouseEvent && external && !virtual && !gamepadDevice) {
+            return true;
+        }
+        return !isExcludedMouseDevice(virtual, deviceSources, steamControllerLizard, name);
     }
 
-    private boolean shouldNotePhysicalMouse(MotionEvent event, int buttonState) {
+    private boolean shouldNotePhysicalMouse(MotionEvent event, int eventSource, int buttonState) {
         int toolType = event.getPointerCount() > 0 ? event.getToolType(0) : MotionEvent.TOOL_TYPE_UNKNOWN;
         InputDevice device = event.getDevice();
+        boolean external = device != null && (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || device.isExternal());
+        int deviceSources = device != null ? device.getSources() : 0;
         return isPhysicalMouseEventCandidate(
+                eventSource,
                 event.getActionMasked(),
                 buttonState,
                 toolType,
                 device != null,
                 device != null && device.isVirtual(),
-                device != null ? device.getSources() : 0,
+                external,
+                deviceSources,
                 device != null && game.isSteamControllerLizardEvent(device),
+                isGamepadMouseDevice(device, deviceSources),
                 device != null ? device.getName() : null);
     }
 
@@ -181,6 +276,13 @@ final class GameMouseInput {
     }
 
     void handleMouseOrStylusEvent(View view, MotionEvent event, int eventSource, GamePhysicalTouchpad touchpad) {
+        float offsetX = view != null ? GameNativeTouchSender.getStreamViewOffsetX(game, view) : 0f;
+        float offsetY = view != null ? GameNativeTouchSender.getStreamViewOffsetY(game, view) : 0f;
+        handleMouseOrStylusEvent(view != null, event, eventSource, touchpad, 1f, offsetX, offsetY);
+    }
+
+    void handleMouseOrStylusEvent(boolean hasView, MotionEvent event, int eventSource, GamePhysicalTouchpad touchpad,
+                                  float coordScale, float coordOffsetX, float coordOffsetY) {
         if (game.isSteamControllerLizardEvent(event.getDevice())) {
             return;
         }
@@ -227,8 +329,10 @@ final class GameMouseInput {
         }
 
         // Physical mouse/touchpad input (not stylus/eraser, OEM virtual mice, composite touchscreens,
-        // or passive hover enter/exit): engage Automatic mouse mode if configured (nightjar#262).
-        if (shouldNotePhysicalMouse(event, buttonState) && game.touchInput != null) {
+        // or passive hover enter/exit): engage Automatic mouse mode / Local mouse cursor if configured
+        // (nightjar#262, nightjar#378). Skip per-packet device inspection once already active.
+        if (game.touchInput != null && !game.touchInput.physicalMouseActive()
+                && shouldNotePhysicalMouse(event, eventSource, buttonState)) {
             game.touchInput.notePhysicalMouseUsed();
         }
 
@@ -313,7 +417,7 @@ final class GameMouseInput {
                 }
             }
         }
-        else if (view != null && GameNativeTouchSender.trySendPenEvent(game, view, event)) {
+        else if (hasView && GameNativeTouchSender.trySendPenEvent(game, event, coordScale, coordOffsetX, coordOffsetY)) {
             // If our host supports pen events, send it directly; still track stylus barrel buttons
             // (including BUTTON_TERTIARY 0x04 from 3-button pens) for custom mappings and
             // deduplication against Android 14+ KEYCODE_STYLUS_BUTTON_* (nightjar#283).
@@ -321,9 +425,9 @@ final class GameMouseInput {
             lastButtonState = buttonState;
             return;
         }
-        else if (view != null) {
+        else if (hasView) {
             // Otherwise send absolute position based on the view for SOURCE_CLASS_POINTER
-            updateMousePosition(view, event);
+            updateMousePosition(event, coordScale, coordOffsetX, coordOffsetY);
         }
 
         if (event.getActionMasked() == MotionEvent.ACTION_SCROLL) {
@@ -402,15 +506,15 @@ final class GameMouseInput {
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                 if (event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
                     lastAbsTouchDownTime = event.getEventTime();
-                    lastAbsTouchDownX = event.getX(0) + GameNativeTouchSender.getStreamViewOffsetX(game, view);
-                    lastAbsTouchDownY = event.getY(0) + GameNativeTouchSender.getStreamViewOffsetY(game, view);
+                    lastAbsTouchDownX = event.getX(0) * coordScale + (hasView ? coordOffsetX : 0f);
+                    lastAbsTouchDownY = event.getY(0) * coordScale + (hasView ? coordOffsetY : 0f);
 
                     // Stylus is left click
                     game.conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT);
                 } else if (event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER) {
                     lastAbsTouchDownTime = event.getEventTime();
-                    lastAbsTouchDownX = event.getX(0) + GameNativeTouchSender.getStreamViewOffsetX(game, view);
-                    lastAbsTouchDownY = event.getY(0) + GameNativeTouchSender.getStreamViewOffsetY(game, view);
+                    lastAbsTouchDownX = event.getX(0) * coordScale + (hasView ? coordOffsetX : 0f);
+                    lastAbsTouchDownY = event.getY(0) * coordScale + (hasView ? coordOffsetY : 0f);
 
                     // Eraser tip routes through the configurable Tail mapping (default: right click, nightjar#283)
                     game.stylusButtons.onMotionButton(StylusButtonMapper.Button.TAIL, true,
@@ -421,15 +525,15 @@ final class GameMouseInput {
             else if (event.getActionMasked() == MotionEvent.ACTION_UP || event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
                 if (event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
                     lastAbsTouchUpTime = event.getEventTime();
-                    lastAbsTouchUpX = event.getX(0) + GameNativeTouchSender.getStreamViewOffsetX(game, view);
-                    lastAbsTouchUpY = event.getY(0) + GameNativeTouchSender.getStreamViewOffsetY(game, view);
+                    lastAbsTouchUpX = event.getX(0) * coordScale + (hasView ? coordOffsetX : 0f);
+                    lastAbsTouchUpY = event.getY(0) * coordScale + (hasView ? coordOffsetY : 0f);
 
                     // Stylus is left click
                     game.conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
                 } else if (event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER) {
                     lastAbsTouchUpTime = event.getEventTime();
-                    lastAbsTouchUpX = event.getX(0) + GameNativeTouchSender.getStreamViewOffsetX(game, view);
-                    lastAbsTouchUpY = event.getY(0) + GameNativeTouchSender.getStreamViewOffsetY(game, view);
+                    lastAbsTouchUpX = event.getX(0) * coordScale + (hasView ? coordOffsetX : 0f);
+                    lastAbsTouchUpY = event.getY(0) * coordScale + (hasView ? coordOffsetY : 0f);
 
                     game.stylusButtons.onMotionButton(StylusButtonMapper.Button.TAIL, false,
                             game.stylusButtonMapping(StylusButtonMapper.Button.TAIL));
@@ -441,9 +545,9 @@ final class GameMouseInput {
         lastButtonState = buttonState;
     }
 
-    private void updateMousePosition(View touchedView, MotionEvent event) {
-        float eventX = event.getX(0) + GameNativeTouchSender.getStreamViewOffsetX(game, touchedView);
-        float eventY = event.getY(0) + GameNativeTouchSender.getStreamViewOffsetY(game, touchedView);
+    private void updateMousePosition(MotionEvent event, float coordScale, float coordOffsetX, float coordOffsetY) {
+        float eventX = event.getX(0) * coordScale + coordOffsetX;
+        float eventY = event.getY(0) * coordScale + coordOffsetY;
 
         if (event.getPointerCount() == 1 && event.getActionIndex() == 0 &&
                 (event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER ||

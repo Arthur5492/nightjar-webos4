@@ -219,9 +219,11 @@ public class HostStreamSettings extends NightjarActivity {
             restoredEditorKey = state.getString("editor_key");
             restoredEditor = state.getBundle("editor_state");
             frontendExporter.restoreState(state);
+        } else {
+            frontendExporter.bind();
         }
         setContentView(R.layout.activity_host_stream_settings);
-        com.limelight.ui.NightSkyView.behind(this);
+        com.limelight.ui.StageView.behind(this);
         String title = mode == Mode.PROFILE ? profiles.name(profileId) : mode == Mode.GAME ? appName : computer.displayName();
         setTitle(title);
         MaterialToolbar toolbar = TopAppBar.configure(this, R.id.host_profile_toolbar, title, R.menu.host_profile);
@@ -235,11 +237,11 @@ public class HostStreamSettings extends NightjarActivity {
             }
         });
         toolbar.setOnMenuItemClickListener(item -> {
-            new NavigationDialogBuilder(this).setTitle(mode == Mode.PROFILE ? R.string.profiles_title :
+            UiHelper.showDialog(this, new NavigationDialogBuilder(this).setTitle(mode == Mode.PROFILE ? R.string.profiles_title :
                             mode == Mode.GAME ? R.string.game_settings_title : R.string.pc_settings_title)
                     .setMessage(mode == Mode.PROFILE ? R.string.profile_settings_explanation :
                             mode == Mode.GAME ? R.string.game_settings_explanation : R.string.host_profile_explanation)
-                    .setPositiveButton(android.R.string.ok, null).show();
+                    .setPositiveButton(android.R.string.ok, null).create());
             return true;
         });
         findViewById(R.id.host_profile_save).setOnClickListener(v -> {
@@ -363,6 +365,7 @@ public class HostStreamSettings extends NightjarActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        frontendExporter.destroy();
         hostActions.destroy();
         stopPolling();
         if (managerBound) {
@@ -658,10 +661,13 @@ public class HostStreamSettings extends NightjarActivity {
             if (HdrPolicy.hasHdr10(HdrPolicy.displayHdrTypes(activity.getWindowManager().getDefaultDisplay()))) {
                 row(stream, "hdr_format", R.string.title_hdr_format, this::showHdrFormat);
             }
-            row(stream, "vrr", R.string.title_vrr, this::showVrr);
+            if (DisplayFrameRatePolicy.vrrOffered(activity)) {
+                row(stream, "vrr", R.string.title_vrr, this::showVrr);
+            }
             row(stream, "pacing", R.string.title_frame_pacing, this::showPacing);
             row(stream, "yuv444", R.string.title_sharp_color, () -> showSwitch("yuv444", R.string.title_sharp_color));
             row(stream, "full_range", R.string.title_full_range, () -> showSwitch("full_range", R.string.title_full_range));
+            row(stream, "vulkan_render", R.string.title_vulkan_render, () -> showSwitch("vulkan_render", R.string.title_vulkan_render));
             if (activity.showsEnhancement(HostCapabilities.RTX_HDR)) {
                 row(stream, "rtx_hdr", R.string.title_rtx_hdr, () -> showEnhancement(HostStreamProfile.Field.RTX_HDR, R.string.title_rtx_hdr));
             }
@@ -701,6 +707,8 @@ public class HostStreamSettings extends NightjarActivity {
             PreferenceCategory audio = category(screen, R.string.settings_section_audio);
             row(audio, "host_audio", R.string.title_checkbox_host_audio,
                     () -> showSwitch("host_audio", R.string.title_checkbox_host_audio));
+            row(audio, "mute_audio", R.string.title_checkbox_mute_audio,
+                    () -> showSwitch("mute_audio", R.string.title_checkbox_mute_audio));
             PreferenceCategory controller = category(screen, R.string.settings_section_controller);
             row(controller, "emulated_controller", R.string.title_list_emulated_controller, this::showEmulatedController);
             if (pc) {

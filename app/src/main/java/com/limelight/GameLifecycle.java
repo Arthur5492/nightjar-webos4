@@ -98,12 +98,14 @@ final class GameLifecycle {
 
     /** Device screen just turned off via Power/sleep: trigger Quick Suspend before Doze cuts sockets. */
     void onScreenOff() {
+        game.videoOutput.pauseDecoderWarmup();
         maybeAutoSuspendForSleep(false);
     }
 
     /** Lock screen dismissed: reconnect a sleep-stopped stream or resume a still-connected quick-wake stream. */
     void onUserPresent() {
         if (game.isFinishing() || game.isDestroyed()) return;
+        game.videoOutput.updatePlaybackState();
         game.sleepSuspendAttempted = false;
         if (!game.foreground) return;
         if (game.streamRecovery.resumeStoppedStreamIfNeeded(true)) {
@@ -220,7 +222,7 @@ final class GameLifecycle {
                 }
                 game.keyboardInput.hidePcKeyboard();
 
-                game.performanceOverlayScroll.setVisibility(View.GONE);
+                game.overlays.setPerformanceOverlayVisible(false);
                 game.notificationOverlayView.setVisibility(View.GONE);
                 game.overlays.dismissStreamMenuHint(false);
                 game.radialWheel.dismiss(false);
@@ -260,7 +262,7 @@ final class GameLifecycle {
                 game.touchInput.updateMenuButton();
 
                 if (game.prefConfig.enablePerfOverlay && game.app.getRole() != NvApp.Role.INPUT_ONLY) {
-                    game.performanceOverlayScroll.setVisibility(View.VISIBLE);
+                    game.overlays.setPerformanceOverlayVisible(true);
                     game.overlays.reapplyCustomOverlayPosition();
                 }
 
@@ -276,7 +278,7 @@ final class GameLifecycle {
                 UiHelper.notifyStreamExitingPiP(game);
             }
         }
-        game.videoOutput.updateCompositorHeartbeat();
+        game.videoOutput.updatePlaybackState();
         game.videoOutput.updateHdrMaxBrightness();
         game.overlays.updateHardwareMetricsPolling();
     }
@@ -401,6 +403,10 @@ final class GameLifecycle {
 
     /** Releases the call watch: focus abandoned, mode listener/poll stopped, call mutes undone. */
     void stopCallAudioWatch() {
+        stopCallAudioWatch(false);
+    }
+
+    private void stopCallAudioWatch(boolean tearingDown) {
         mainHandler.removeCallbacks(callPoll);
         if (audioManager != null && modeListener != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audioManager.removeOnModeChangedListener(modeListener);
@@ -408,7 +414,11 @@ final class GameLifecycle {
         modeListener = null;
         abandonTransientAudioFocus();
         audioManager = null;
-        restoreMicAfterCall();
+        if (tearingDown) {
+            mutedMicForCall = false;
+        } else {
+            restoreMicAfterCall();
+        }
         if (callMuted || audioFocusMuted) {
             callMuted = false;
             audioFocusMuted = false;
@@ -569,9 +579,7 @@ final class GameLifecycle {
     }
 
     void onDestroy() {
-        stopCallAudioWatch();
         com.limelight.binding.video.DecoderBenchmark.setStreamActive(false);
-        applyAudioFrontState(true);
         DualScreen.end(game);
         game.safeArea.detach();
         if (game.nativeMenuThread != null) game.nativeMenuThread.shutdownNow();
@@ -580,6 +588,10 @@ final class GameLifecycle {
         // A message still waiting for its turn would show over the screen after the stream.
         game.messages.dropWaiting();
         game.streamConnection.stopConnection();
+        stopCallAudioWatch(true);
+        applyAudioFrontState(true);
+        if (game.keyboardInput != null) game.keyboardInput.cancelShortcutReleases();
+        game.streamConnection.dropAllCovers();
         com.limelight.binding.video.CrashAccounting.clearStreamActive(game.tombstonePrefs);
         // Nothing of TV display compatibility outlives the screen, the stream ended or not.
         if (game.videoOutput.compositorHeartbeat != null) {
@@ -666,7 +678,7 @@ final class GameLifecycle {
             game.audioHapticsEngine.setPaused(false);
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) applyAudioFrontState(true);
-        game.videoOutput.updateCompositorHeartbeat();
+        game.videoOutput.updatePlaybackState();
         game.videoOutput.updateHdrMaxBrightness();
         game.videoOutput.armHdrRecomposition();
         if (AutoQuickSuspendPolicy.shouldDeferResumeForKeyguard(game.autoSuspendedForSleep, game.isKeyguardLocked())
@@ -716,7 +728,7 @@ final class GameLifecycle {
             game.audioHapticsEngine.setPaused(true);
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) applyAudioFrontState(false);
-        game.videoOutput.updateCompositorHeartbeat();
+        game.videoOutput.updatePlaybackState();
         game.videoOutput.updateHdrMaxBrightness();
         game.recoveryCancelledOnPause = game.recoveryHandoffInProgress || game.pendingRecovery != null
                 || (game.streamRecovery.isRecoveryAttempt() && game.connecting);

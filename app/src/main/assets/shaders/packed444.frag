@@ -8,8 +8,29 @@ uniform ivec4 picture; // logical width/height, padded width/height
 uniform ivec4 colorimetry; // ten bit, full range, matrix, HDR
 uniform int packingVersion;
 uniform int nativeResolution;
+#ifdef LUT3D
+uniform highp sampler3D colorLut;
+uniform int lutEnabled;
+uniform int lutForHdr;
+uniform vec3 lutDomainMin;
+uniform vec3 lutDomainInvSpan;
+uniform float lutSize;
+#endif
 in vec2 uv;
 out vec4 color;
+
+#ifdef LUT3D
+vec3 applyLut3D(vec3 c) {
+    vec3 norm = clamp((c - lutDomainMin) * lutDomainInvSpan, 0.0, 1.0);
+    vec3 uvw = norm * ((lutSize - 1.0) / lutSize) + (0.5 / lutSize);
+    return clamp(texture(colorLut, uvw).rgb, 0.0, 1.0);
+}
+
+vec3 linearToSrgb(vec3 c) {
+    vec3 lin = max(c, 0.0);
+    return mix(lin * 12.92, 1.055 * pow(lin, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), lin));
+}
+#endif
 
 vec3 raw(vec2 pixel) {
     vec2 coordinate = pixel / vec2(picture.z, picture.w * 2);
@@ -74,9 +95,25 @@ void main() {
         ivec2 pixel = ivec2(floor(vec2(uv.x, 1.0 - uv.y) * vec2(picture.xy)));
         vec3 rgb = reconstructRgb(pixel);
         if (colorimetry.x != 0) {
-            // 10-bit PQ HDR at 1:1 native resolution outputs PQ directly (0 pow() calls).
-            rgb = colorimetry.w != 0 ? clamp(rgb, 0.0, 1.0) : toPq(toLinear(rgb));
+            if (colorimetry.w != 0) {
+                // 10-bit PQ HDR at 1:1 native resolution outputs PQ directly, then applies HDR10 LUT.
+                rgb = clamp(rgb, 0.0, 1.0);
+#ifdef LUT3D
+                if (lutEnabled != 0 && lutForHdr != 0) rgb = applyLut3D(rgb);
+#endif
+            } else {
+                // 10-bit SDR carried over a PQ surface: apply SDR LUT in SDR domain before PQ conversion.
+#ifdef LUT3D
+                if (lutEnabled != 0 && lutForHdr == 0) rgb = applyLut3D(rgb);
+#endif
+                rgb = toPq(toLinear(rgb));
+            }
         }
+#ifdef LUT3D
+        else if (lutEnabled != 0 && lutForHdr == 0) {
+            rgb = applyLut3D(rgb);
+        }
+#endif
         color = vec4(rgb, 1.0);
         return;
     }
@@ -88,15 +125,32 @@ void main() {
     vec3 c10 = reconstructRgb(base + ivec2(1, 0));
     vec3 c01 = reconstructRgb(base + ivec2(0, 1));
     vec3 c11 = reconstructRgb(base + ivec2(1, 1));
-    if (colorimetry.x != 0) {
-        c00 = toLinear(c00);
-        c10 = toLinear(c10);
-        c01 = toLinear(c01);
-        c11 = toLinear(c11);
-    }
-    vec3 rgb = mix(mix(c00, c10, weight.x), mix(c01, c11, weight.x), weight.y);
-    if (colorimetry.x != 0) {
+    vec3 rgb;
+    if (colorimetry.x != 0 && colorimetry.w != 0) {
+        rgb = mix(mix(toLinear(c00), toLinear(c10), weight.x),
+                  mix(toLinear(c01), toLinear(c11), weight.x), weight.y);
         rgb = toPq(rgb);
+#ifdef LUT3D
+        if (lutEnabled != 0 && lutForHdr != 0) rgb = applyLut3D(rgb);
+#endif
+    } else if (colorimetry.x != 0) {
+        // Interpolate in linear light so an identity SDR LUT matches the uncalibrated path.
+        rgb = mix(mix(toLinear(c00), toLinear(c10), weight.x),
+                  mix(toLinear(c01), toLinear(c11), weight.x), weight.y);
+#ifdef LUT3D
+        if (lutEnabled != 0 && lutForHdr == 0) {
+            vec3 sdrLin = clamp(mat3(1.660490, -0.124550, -0.018150,
+                                     -0.587641, 1.132900, -0.100579,
+                                     -0.072850, -0.008349, 1.118730) * (rgb / 80.0), 0.0, 1.0);
+            rgb = toLinear(applyLut3D(linearToSrgb(sdrLin)));
+        }
+#endif
+        rgb = toPq(rgb);
+    } else {
+        rgb = mix(mix(c00, c10, weight.x), mix(c01, c11, weight.x), weight.y);
+#ifdef LUT3D
+        if (lutEnabled != 0 && lutForHdr == 0) rgb = applyLut3D(rgb);
+#endif
     }
     color = vec4(rgb, 1.0);
 }

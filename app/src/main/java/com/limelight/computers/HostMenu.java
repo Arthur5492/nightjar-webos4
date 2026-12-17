@@ -56,6 +56,7 @@ public final class HostMenu {
     public static final int UPDATE_HOST = 24;
     public static final int PAIR_ANOTHER = 25;
     public static final int WEB_UI = 26;
+    public static final int HIBERNATE = 27;
 
     private HostMenu() {
     }
@@ -77,6 +78,7 @@ public final class HostMenu {
                                     String runningGame, IntConsumer onAction,
                                     java.util.function.Consumer<ActionSheet> leading) {
         ActionSheet sheet = new ActionSheet(activity, details.displayName());
+        HostCapabilities knownCaps = known(details, state);
         boolean ready = state == PcGridAdapter.RowState.RUNNING || state == PcGridAdapter.RowState.READY;
         if (ready) {
             add(sheet, onAction, LIBRARY, R.drawable.ic_library, activity.getString(R.string.library_open));
@@ -94,14 +96,14 @@ public final class HostMenu {
                         : activity.getString(R.string.applist_menu_quit));
             }
         }
-        if (offersCoop(details, state)) {
+        if (knownCaps.has(HostCapabilities.Feature.COOP)) {
             sheet.addAction(R.drawable.ic_gamepad, activity.getString(R.string.host_menu_coop),
                     activity.getString(R.string.host_menu_coop_note)).setOnClickListener(v -> {
                         sheet.dismiss();
                         onAction.accept(COOP);
                     });
         }
-        if (offersMicOnly(details, state)) {
+        if (knownCaps.has(HostCapabilities.Feature.MIC_ONLY)) {
             add(sheet, onAction, MIC_ONLY, R.drawable.ic_mic, activity.getString(R.string.mic_only_action));
         }
         if (hasSharedFolders(details, state)) {
@@ -136,8 +138,22 @@ public final class HostMenu {
                 onAction.accept(SLEEP);
             });
         }
-        SleepEntry restart = pcPowerEntry(details, state, HostCapabilities.Feature.PC_RESTART);
-        SleepEntry shutdown = pcPowerEntry(details, state, HostCapabilities.Feature.PC_SHUTDOWN);
+        SleepEntry hibernate = pcPowerEntry(knownCaps, HostCapabilities.Feature.PC_HIBERNATE);
+        if (hibernate == SleepEntry.ENABLED || (hibernate == SleepEntry.DISABLED && sleep == SleepEntry.HIDDEN)) {
+            String label = activity.getString(R.string.host_menu_hibernate);
+            MaterialButton action = hibernate == SleepEntry.ENABLED ? sheet.addAction(R.drawable.ic_power, label)
+                    : sheet.addAction(R.drawable.ic_power, label,
+                            activity.getString(R.string.host_feature_reason_sleep_permission));
+            if (hibernate == SleepEntry.DISABLED) {
+                action.setAlpha(DISABLED_ALPHA);
+            }
+            action.setOnClickListener(v -> {
+                sheet.dismiss();
+                onAction.accept(HIBERNATE);
+            });
+        }
+        SleepEntry restart = pcPowerEntry(knownCaps, HostCapabilities.Feature.PC_RESTART);
+        SleepEntry shutdown = pcPowerEntry(knownCaps, HostCapabilities.Feature.PC_SHUTDOWN);
         // As on desktop: without the grant, Restart PC alone is listed, dimmed, its reason naming both.
         if (restart == SleepEntry.DISABLED || (restart == SleepEntry.HIDDEN && shutdown == SleepEntry.DISABLED)) {
             int id = restart == SleepEntry.DISABLED ? RESTART : SHUT_DOWN;
@@ -158,10 +174,10 @@ public final class HostMenu {
                 add(sheet, onAction, SHUT_DOWN, R.drawable.ic_power, activity.getString(R.string.host_menu_shutdown));
             }
         }
-        if (updateOffer(details, state) != null) {
+        if (updateOffer(details, knownCaps) != null) {
             add(sheet, onAction, UPDATE_HOST, R.drawable.ic_download, activity.getString(R.string.host_menu_update));
         }
-        SleepEntry pairAnother = pairAnotherEntry(details, state);
+        SleepEntry pairAnother = pairAnotherEntry(knownCaps);
         if (pairAnother == SleepEntry.ENABLED) {
             add(sheet, onAction, PAIR_ANOTHER, R.drawable.ic_add, activity.getString(R.string.host_menu_pair_another));
         } else if (pairAnother == SleepEntry.DISABLED) {
@@ -223,12 +239,18 @@ public final class HostMenu {
      */
     static SleepEntry pcPowerEntry(ComputerDetails details, PcGridAdapter.RowState state,
                                    HostCapabilities.Feature feature) {
-        HostCapabilities.Availability availability = known(details, state).availability(feature);
+        return pcPowerEntry(known(details, state), feature);
+    }
+
+    private static SleepEntry pcPowerEntry(HostCapabilities caps, HostCapabilities.Feature feature) {
+        HostCapabilities.Availability availability = caps.availability(feature);
         if (availability.isSupported()) {
             return SleepEntry.ENABLED;
         }
-        return availability.reason == HostCapabilities.Reason.RESTART_SHUTDOWN_PERMISSION ? SleepEntry.DISABLED
-                : SleepEntry.HIDDEN;
+        HostCapabilities.Reason needed = feature == HostCapabilities.Feature.PC_HIBERNATE
+                ? HostCapabilities.Reason.SLEEP_PERMISSION
+                : HostCapabilities.Reason.RESTART_SHUTDOWN_PERMISSION;
+        return availability.reason == needed ? SleepEntry.DISABLED : SleepEntry.HIDDEN;
     }
 
     /**
@@ -236,7 +258,11 @@ public final class HostMenu {
      * so that it can be found. The banner never shows without it ({@link #mayApprovePairing}).
      */
     static SleepEntry pairAnotherEntry(ComputerDetails details, PcGridAdapter.RowState state) {
-        HostCapabilities.Availability availability = known(details, state).availability(HostCapabilities.Feature.PAIRING_APPROVE);
+        return pairAnotherEntry(known(details, state));
+    }
+
+    private static SleepEntry pairAnotherEntry(HostCapabilities caps) {
+        HostCapabilities.Availability availability = caps.availability(HostCapabilities.Feature.PAIRING_APPROVE);
         if (availability.isSupported()) {
             return SleepEntry.ENABLED;
         }
@@ -249,7 +275,11 @@ public final class HostMenu {
      * device control it, and whose last answer in this process had a newer release to install. Null otherwise.
      */
     public static String updateOffer(ComputerDetails details, PcGridAdapter.RowState state) {
-        return details != null && known(details, state).has(HostCapabilities.Feature.HOST_UPDATE)
+        return details != null ? updateOffer(details, known(details, state)) : null;
+    }
+
+    private static String updateOffer(ComputerDetails details, HostCapabilities caps) {
+        return details != null && caps.has(HostCapabilities.Feature.HOST_UPDATE)
                 ? KnownUpdates.offered(details.uuid)
                 : null;
     }
@@ -270,6 +300,9 @@ public final class HostMenu {
 
     /** {@code details}' capabilities with the native ones last read in this process, on a ready PC; else as they are. */
     private static HostCapabilities known(ComputerDetails details, PcGridAdapter.RowState state) {
+        if (details == null) {
+            return HostCapabilities.UNKNOWN;
+        }
         boolean ready = state == PcGridAdapter.RowState.RUNNING || state == PcGridAdapter.RowState.READY;
         String known = ready ? KnownCapabilities.of(details.uuid) : null;
         if (known == null) {
@@ -285,17 +318,7 @@ public final class HostMenu {
 
     private static boolean hasKnownCapability(ComputerDetails details, PcGridAdapter.RowState state,
                                               HostCapabilities.Feature feature) {
-        boolean ready = state == PcGridAdapter.RowState.RUNNING || state == PcGridAdapter.RowState.READY;
-        String known = ready ? KnownCapabilities.of(details.uuid) : null;
-        if (known == null) {
-            return false;
-        }
-        try {
-            return details.caps.withNativeCapabilities(known).has(feature);
-        } catch (JSONException e) {
-            LimeLog.warning("Unreadable native capabilities of " + details.uuid + ": " + e.getMessage());
-            return false;
-        }
+        return known(details, state).has(feature);
     }
 
     /**

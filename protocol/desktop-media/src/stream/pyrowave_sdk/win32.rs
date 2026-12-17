@@ -4,11 +4,12 @@
 //! Ported from the Rubylight host's decode test harness (rust/windows/graphics/src/pyrowave/decode_tests.rs,
 //! `Decoder`).
 
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use windows::core::{Interface, PCWSTR};
@@ -406,6 +407,82 @@ impl Drop for GpuDecoder {
     }
 }
 
+/// Non-blocking read of `fence`'s completed counter; treats `u64::MAX`
+/// (device removed) as an error so callers never mistake device loss for
+/// completion.
+pub fn fence_completed(fence: &ID3D11Fence) -> Result<u64, String> {
+    // SAFETY: Plain fence query on a live `ID3D11Fence`.
+    let completed = unsafe { fence.GetCompletedValue() };
+    if completed == u64::MAX {
+        return Err("the D3D11 device holding the PyroWave fence was removed".to_owned());
+    }
+    Ok(completed)
+}
+
+/// Non-blocking lagging-fence liveness watchdog: tracks uncompleted submissions
+/// and fails only once the oldest uncompleted fence stays behind `deadline`,
+/// preserving asynchronous GPU-to-GPU pipelining with zero CPU stalls.
+#[derive(Default)]
+pub struct FenceWatchdog {
+    pending: VecDeque<(u64, Instant)>,
+}
+
+impl FenceWatchdog {
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    pub fn check_and_track(
+        &mut self,
+        completed: u64,
+        value: u64,
+        deadline: Duration,
+        now: Instant,
+    ) -> Option<(u64, Duration)> {
+        while self
+            .pending
+            .front()
+            .is_some_and(|&(pending_value, _)| pending_value <= completed)
+        {
+            self.pending.pop_front();
+        }
+        if let Some(&(oldest_value, oldest_at)) = self.pending.front() {
+            let elapsed = now.saturating_duration_since(oldest_at);
+            if elapsed > deadline {
+                return Some((oldest_value, elapsed));
+            }
+        }
+        if value > completed
+            && self.pending.len() < 1024
+            && self
+                .pending
+                .back()
+                .is_none_or(|&(last_value, _)| value > last_value)
+        {
+            self.pending.push_back((value, now));
+        }
+        None
+    }
+
+    pub fn check_fence(
+        &mut self,
+        fence: &ID3D11Fence,
+        value: u64,
+        deadline: Duration,
+        context: &str,
+    ) -> Result<(), String> {
+        let completed = fence_completed(fence)?;
+        if let Some((stalled, elapsed)) =
+            self.check_and_track(completed, value, deadline, Instant::now())
+        {
+            return Err(format!(
+                "{context} (fence value {stalled}) was not done within {elapsed:?} (limit {deadline:?}, fence stands at {completed}): the GPU device may be hung or lost"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Ok once `fence` has reached `value`, an error if it has not within `deadline`. A fence whose
 /// device was removed reads as `u64::MAX`, which is an error too, not "done".
 pub fn fence_ready_within(fence: &ID3D11Fence, value: u64, deadline: Duration) -> Result<(), String> {
@@ -644,5 +721,35 @@ unsafe fn describe_adapter(instance: &ash::Instance, device: vk::PhysicalDevice,
             }
         }
         format!("{name} meets the decoder's Vulkan requirements, but the SDK still refused it")
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::FenceWatchdog;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn fence_watchdog_tracks_oldest_pending_and_clears_when_completed() {
+        let mut wd = FenceWatchdog::default();
+        let t0 = Instant::now();
+        let deadline = Duration::from_secs(2);
+        assert_eq!(wd.check_and_track(0, 1, deadline, t0), None);
+        assert_eq!(
+            wd.check_and_track(0, 2, deadline, t0 + Duration::from_millis(10)),
+            None
+        );
+        assert_eq!(
+            wd.check_and_track(1, 3, deadline, t0 + Duration::from_millis(2005)),
+            None,
+            "value 1 retired cleanly; value 2 elapsed 1995ms <= 2000ms"
+        );
+        let tripped = wd.check_and_track(1, 4, deadline, t0 + Duration::from_millis(2011));
+        assert!(matches!(tripped, Some((2, _))));
+        wd.clear();
+        assert_eq!(
+            wd.check_and_track(4, 4, deadline, t0 + Duration::from_millis(2020)),
+            None
+        );
     }
 }

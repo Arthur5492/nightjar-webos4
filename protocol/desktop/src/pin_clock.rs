@@ -42,7 +42,7 @@ fn uptime_ms() -> i64 {
 #[allow(clippy::unnecessary_cast, reason = "time_t and c_long are 32-bit on 32-bit Linux")]
 fn uptime_ms() -> i64 {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     let clock = libc::CLOCK_MONOTONIC_RAW;
     #[cfg(target_os = "linux")]
     let clock = libc::CLOCK_BOOTTIME;
@@ -69,7 +69,7 @@ fn uptime_ms() -> i64 {
 fn system_boot() -> (i64, bool) {
     static BOOT: std::sync::OnceLock<(i64, bool)> = std::sync::OnceLock::new();
     *BOOT.get_or_init(|| {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             let mut uuid = [0u8; 37];
             let mut len = uuid.len();

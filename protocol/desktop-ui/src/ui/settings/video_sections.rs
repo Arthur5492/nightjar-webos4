@@ -14,6 +14,7 @@ pub(super) fn draw_video_sections(
     let wayland = ctx.wayland;
     let open = ctx.open;
     let vrr_offered = ctx.vrr_offered;
+    let vrr_capable = ctx.vrr_capable;
     let mobile_shown = ctx.mobile_shown;
     let mut mobile_limit = ctx.mobile_limit;
     let custom_size_on = &mut *ctx.custom_size_on;
@@ -30,14 +31,14 @@ pub(super) fn draw_video_sections(
             }
             ctx.hdr_probed = true;
         }
-        let caps = simple_caps(&display, ctx.hdr_display, vrr_offered);
+        let caps = simple_caps(&display, ctx.hdr_display, vrr_capable);
         if open == en("Recommended") && !rows.searching() {
-            settings_previews::recommended_strip(ui, s, &display, vrr_offered, ctx.hdr_display);
+            settings_previews::recommended_strip(ui, s, &display, vrr_capable, ctx.hdr_display);
             ui.add_space(space::M);
         }
         // Stream smoothness
-        let (mut choices, _) = simple_state(s, &display, &caps, vrr_offered);
-        let smoothness_custom = simple_row_custom(s, &display, &caps, vrr_offered, SimpleRow::Smoothness);
+        let (mut choices, _) = simple_state(s, &display, &caps, vrr_capable);
+        let smoothness_custom = simple_row_custom(s, &display, &caps, vrr_capable, SimpleRow::Smoothness);
         let mut smoothness = choices.smoothness;
         let smoothness_text = if smoothness_custom { tr("Custom") } else { tr(simple_smoothness_name(smoothness)) };
         rows.defer_reset();
@@ -63,8 +64,8 @@ pub(super) fn draw_video_sections(
             simple_apply_row(s, &display, &caps, choices, SimpleRow::Smoothness);
         }
         // Picture quality
-        let (mut choices, _) = simple_state(s, &display, &caps, vrr_offered);
-        let picture_custom = simple_row_custom(s, &display, &caps, vrr_offered, SimpleRow::Picture);
+        let (mut choices, _) = simple_state(s, &display, &caps, vrr_capable);
+        let picture_custom = simple_row_custom(s, &display, &caps, vrr_capable, SimpleRow::Picture);
         let mut picture = choices.picture;
         let picture_text = if picture_custom { tr("Custom") } else { tr(simple_picture_name(picture)) };
         rows.defer_reset();
@@ -95,8 +96,8 @@ pub(super) fn draw_video_sections(
             "Uses this display's native resolution and refresh rate. Lower them in Video if the stream stutters.",
             |ui, _| ui.label(RichText::new(trf("{0}×{1} at {2} Hz", &[&display.width, &display.height, &(display.refresh_hz.round() as u32)])).color(*ON_SURFACE)));
         // HDR
-        let (mut choices, _) = simple_state(s, &display, &caps, vrr_offered);
-        let hdr_custom = simple_row_custom(s, &display, &caps, vrr_offered, SimpleRow::Hdr);
+        let (mut choices, _) = simple_state(s, &display, &caps, vrr_capable);
+        let hdr_custom = simple_row_custom(s, &display, &caps, vrr_capable, SimpleRow::Hdr);
         let mut hdr = choices.hdr;
         let hdr_text = if hdr_custom { tr("Custom") } else { tr(simple_hdr_name(hdr)) };
         rows.defer_reset();
@@ -157,11 +158,17 @@ pub(super) fn draw_video_sections(
         trf("Native {}% ({}x{})", &[&pct, &w, &h])
     };
     let is_native = s.width == 0 || s.height == 0;
-    let custom_size = !is_native && (*custom_size_on == Some(screen) || !RESOLUTIONS.contains(&(s.width, s.height)));
+    // iPhone Duo has one more size, named after the phone.
+    let duo_size = safe_area::duo(ui.ctx()).map(|_| DUO_RESOLUTION);
+    let offered = |size: (u32, u32)| RESOLUTIONS.contains(&size) || duo_size == Some(size);
+    let duo_label = |(w, h): (u32, u32)| format!("iPhone Duo ({w}x{h})");
+    let custom_size = !is_native && (*custom_size_on == Some(screen) || !offered((s.width, s.height)));
     let current = if is_native {
         if native_scale == 100 { native.clone() } else { scaled_label(native_scale) }
     } else if custom_size {
         trf("Custom ({}x{})", &[&s.width, &s.height])
+    } else if duo_size == Some((s.width, s.height)) {
+        duo_label((s.width, s.height))
     } else {
         format!("{}x{}", s.width, s.height)
     };
@@ -174,6 +181,11 @@ pub(super) fn draw_video_sections(
             .show_ui(ui, |ui| {
                 if ui.selectable_label(is_native && native_scale == 100, native).clicked() {
                     ((s.width, s.height, s.native_scale), chose) = ((0, 0, 100), Some(false));
+                }
+                if let Some((w, h)) = duo_size
+                    && ui.selectable_label(!is_native && !custom_size && (s.width, s.height) == (w, h), duo_label((w, h))).clicked()
+                {
+                    ((s.width, s.height, s.native_scale), chose) = ((w, h, 100), Some(false));
                 }
                 for pct in crate::stream_types::NATIVE_SCALES {
                     let (sw, sh) = crate::stream_types::scaled_native_resolution(display, pct);
@@ -201,7 +213,7 @@ pub(super) fn draw_video_sections(
     if let Some(custom) = chose { *custom_size_on = custom.then_some(screen); }
     // Read again after the menu: a row drawn at Native or Display would clamp it to its range
     // (Native's 0x0 to 320x240, saved as a custom size). Stepping onto a preset keeps the row.
-    if s.width != 0 && s.height != 0 && (*custom_size_on == Some(screen) || !RESOLUTIONS.contains(&(s.width, s.height))) {
+    if s.width != 0 && s.height != 0 && (*custom_size_on == Some(screen) || !offered((s.width, s.height))) {
         let before = (s.width, s.height);
         setting_row(ui, s, rows, &["width", "height", "native_scale"], "Custom resolution", "Width and height in pixels.", |ui, s| {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -254,7 +266,7 @@ pub(super) fn draw_video_sections(
         if s.fps != before { *custom_fps_on = Some(screen); }
     }
     let (w, h, fps, bitrate) = stream_mode(s, display);
-    let recommended = stream_mode(&Settings { bitrate_kbps: 0, ..s.clone() }, display).3;
+    let recommended = stream_mode_default_bitrate(s, display);
     let mut automatic = s.bitrate_kbps == 0;
     setting_row(ui, s, rows, &["bitrate_kbps"], "Automatic bitrate", "Automatically picks a bitrate matching your resolution, frame rate, and codec. Turn off to set a custom bitrate.", |ui, s| {
         let r = toggle(ui, &mut automatic);
@@ -264,7 +276,8 @@ pub(super) fn draw_video_sections(
         r
     });
     if !automatic {
-        let max_mbps = nightjar_policy::bitrate::max_bitrate_kbps(s.codec.is_pyrowave()) as f32 / 1000.0;
+        let codec_max = nightjar_policy::bitrate::max_bitrate_kbps(s.codec.is_pyrowave());
+        let max_mbps = crate::stream_overlay_widgets::slider_ceiling(ui.ctx(), codec_max, bitrate) as f32 / 1000.0;
         let mut mbps = bitrate as f32 / 1000.0;
         // A chosen bitrate below PyroWave's minimum stays; the row says what it costs.
         if let Some(warning) = pyrowave_bitrate_warning(s, w, h, fps) {
@@ -319,27 +332,56 @@ pub(super) fn draw_video_sections(
             }).response
         });
     }
-    // A TV decodes in its video hardware, which has no PyroWave: it is left off the list, and a
-    // PyroWave saved on another device reads as the Automatic the TV streams with.
+    // A TV without PyroWave (`tv::pyrowave_offered`) leaves it off the list, and a PyroWave saved
+    // on another device reads as the Automatic the TV streams with.
     let tv = rows.tv;
-    setting_row(ui, s, rows, &["codec"], "Video codec", "Video compression format. Leave on Automatic unless video stalls; try H.264 for widest compatibility.", |ui, s| {
-        let shown = if tv && s.codec.is_pyrowave() { tv_codec_name(s.codec) } else { codec_name(s.codec).to_owned() };
-        Combo::from_id_salt("codec")
-            .selected_text(shown)
-            .show_ui(ui, |ui| {
-                for codec in [CodecPreference::Auto, CodecPreference::H264, CodecPreference::Hevc, CodecPreference::Av1] {
-                    ui.selectable_value(&mut s.codec, codec, codec_name(codec));
-                }
-                // Apple devices decode PyroWave on the processor where the GPU decoder cannot.
-                let menu_error = if tv || cfg!(any(target_os = "macos", target_os = "ios")) { None } else { gpu_probe(ui) };
-                if !tv && menu_error.is_none() {
-                    for codec in [CodecPreference::PyroWave, CodecPreference::PyroWave444] {
+    let pyrowave = super::tv::pyrowave_offered(tv);
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["codec"],
+        en("Video codec"),
+        en(
+            "Video compression format. Leave on Automatic unless video stalls; try H.264 for widest compatibility.",
+        ),
+        |ui, s| {
+            let shown = if !pyrowave && s.codec.is_pyrowave() {
+                tv_codec_name(s.codec)
+            } else {
+                codec_name(s.codec).to_owned()
+            };
+            Combo::from_id_salt("codec")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    for codec in [
+                        CodecPreference::Auto,
+                        CodecPreference::H264,
+                        CodecPreference::Hevc,
+                        CodecPreference::Av1,
+                    ] {
                         ui.selectable_value(&mut s.codec, codec, codec_name(codec));
                     }
-                }
-            })
-            .response
-    });
+                    // Apple devices decode PyroWave on the processor where the GPU decoder cannot.
+                    let menu_error = if tv
+                        || cfg!(any(
+                            target_os = "macos",
+                            target_os = "ios",
+                            target_os = "tvos"
+                        )) {
+                        None
+                    } else {
+                        gpu_probe(ui)
+                    };
+                    if pyrowave && menu_error.is_none() {
+                        for codec in [CodecPreference::PyroWave, CodecPreference::PyroWave444] {
+                            ui.selectable_value(&mut s.codec, codec, codec_name(codec));
+                        }
+                    }
+                })
+                .response
+        },
+    );
     rows.when(s.hdr);
     setting_row(ui, s, rows, &["hdr_format"], "HDR format", "Automatic picks the best HDR format both sides support. Switch to No Dolby Vision or HDR10 only if HDR colors look wrong.", |ui, s| {
         Combo::from_id_salt("hdr-format").selected_text(hdr_format_name(s.hdr_format)).show_ui(ui, |ui| {
@@ -367,6 +409,24 @@ pub(super) fn draw_video_sections(
                     ctx.open_hdr_calibration = true;
                 }
                 ctx.links.push(("hdr-calibration-link", button.clone()));
+                button
+            })
+            .inner
+        });
+        rows.action("color_lut");
+        let lut_summary = ctx.color_lut_summary.clone();
+        setting_row(ui, s, rows, &[], "3D LUT color calibration", "Apply a per-display Adobe .cube 3D LUT for SDR or HDR10 streams without altering Nightjar's menus or overlays.", |ui, _| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&lut_summary)
+                        .font(regular(text::CAPTION))
+                        .color(*ON_SURFACE_VARIANT),
+                );
+                let button = quiet_button(ui, "Configure");
+                if button.clicked() {
+                    ctx.open_color_lut = true;
+                }
+                ctx.links.push(("color-lut-link", button.clone()));
                 button
             })
             .inner
@@ -528,8 +588,8 @@ pub(super) fn draw_video_sections(
             toggle(ui, &mut s.flip_screen)
         });
     }
-    let windowed_vrr_fallback =
-        s.vrr && vrr_offered && s.window_mode == crate::config::WindowMode::Windowed;
+    let windowed = crate::platform_hooks::hooks().windowed_stream(s.window_mode);
+    let windowed_vrr_fallback = s.vrr && vrr_capable && windowed;
     rows.when(vrr_offered);
     if windowed_vrr_fallback {
         rows.note(
@@ -537,12 +597,34 @@ pub(super) fn draw_video_sections(
             *ON_SURFACE_VARIANT,
         );
     }
-    setting_row(ui, s, rows, &["vrr"], "Variable refresh rate", "Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing).", |ui, s| {
-        toggle(ui, &mut s.vrr)
+    let vrr_help = if vrr_tear_free_applies() {
+        en("Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.")
+    } else {
+        en("Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing).")
+    };
+    setting_row(ui, s, rows, &["vrr", "vrr_tear_free"], "Variable refresh rate", vrr_help, |ui, s| {
+        if vrr_tear_free_applies() {
+            let current = vrr_choice(s);
+            let mut choice = current;
+            let response = Combo::from_id_salt("vrr")
+                .selected_text(vrr_choice_name(current))
+                .show_ui(ui, |ui| {
+                    for each in VrrChoice::OFFERED {
+                        ui.selectable_value(&mut choice, each, vrr_choice_name(each));
+                    }
+                })
+                .response;
+            if choice != current {
+                set_vrr_choice(s, choice);
+            }
+            response
+        } else {
+            toggle(ui, &mut s.vrr)
+        }
     });
     rows.always();
-    let vrr = s.vrr && vrr_offered;
-    let vrr_active = vrr && s.window_mode != crate::config::WindowMode::Windowed;
+    let vrr = s.vrr && vrr_capable;
+    let vrr_active = vrr && !windowed;
     rows.when(!vrr_active);
     if !vrr_active && !s.vsync && s.frame_pacing.forces_vsync() {
         rows.note(trf("Not used without {}", &[&tr("V-Sync")]), *ON_SURFACE_VARIANT);
@@ -586,25 +668,77 @@ pub(super) fn draw_video_sections(
     setting_row(ui, s, rows, &["fractional_vsync"], "Fractional V-Sync", "Holds each frame evenly on fixed-refresh displays running at 2x-4x stream FPS (such as 60 FPS on 120 Hz) to reduce stutter for slight extra delay. Has no effect or delay on 1:1, non-multiple, or VRR displays.", |ui, s| {
         toggle(ui, &mut s.fractional_vsync)
     });
+    if vrr_active {
+        unused_with(rows, tr("Variable refresh rate"));
+    } else if !s.vsync {
+        rows.note(trf("Not used without {}", &[&tr("V-Sync")]), *ON_SURFACE_VARIANT);
+    }
+    setting_row(ui, s, rows, &["phase_lock"], "Display phase lock", "Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter with no extra delay. Leave on unless display refresh timing is unstable.", |ui, s| {
+        toggle(ui, &mut s.phase_lock)
+    });
     rows.always();
     rows.group(en("Image"));
     // The card follows the sharpness of the row under it too.
     rows.preview(Preview::Upscaling);
-    setting_row(ui, s, rows, &["upscaling"], "Upscaling", &if cfg!(any(target_os = "macos", target_os = "ios")) { format!("{} {}", tr("How lower-resolution streams are scaled up. FSR and SGSR sharpen edges using slightly more GPU power (SDR only)."), tr("MetalFX also sharpens edges with a few milliseconds of extra latency.")) } else { tr("How lower-resolution streams are scaled up. FSR and SGSR sharpen edges using slightly more GPU power (SDR only).").to_owned() }, |ui, s| {
-        Combo::from_id_salt("upscaling").selected_text(tr(s.upscaling.label())).show_ui(ui, |ui| {
-            // AI enhancement is offered only where the GPU's probe finds the vendor's super
-            // resolution or RTX Video HDR. It loads the AMF runtime, so it runs once per
-            // renderer device, in the background, when the menu is first opened.
-            let probe = (crate::platform_hooks::hooks().enhance_probe)(probe_device);
-            if probe.is_none() { ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)); }
-            let ai_offered = probe == Some(true);
-            for mode in [crate::config::Upscaling::Bilinear, crate::config::Upscaling::Fsr1, crate::config::Upscaling::Sgsr1, crate::config::Upscaling::Ai, crate::config::Upscaling::MetalFx] {
-                if mode == crate::config::Upscaling::Ai && !ai_offered && s.upscaling != mode { continue; }
-                if mode == crate::config::Upscaling::MetalFx && !(crate::platform_hooks::hooks().metalfx_supported)() && s.upscaling != mode { continue; }
-                ui.selectable_value(&mut s.upscaling, mode, tr(mode.label()));
-            }
-        }).response
-    });
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["upscaling"],
+        en("Upscaling"),
+        &if cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )) {
+            format!(
+                "{} {}",
+                tr(
+                    "How lower-resolution streams are scaled up. FSR and SGSR sharpen edges using slightly more GPU power (SDR only)."
+                ),
+                tr("MetalFX also sharpens edges with a few milliseconds of extra latency.")
+            )
+        } else {
+            tr("How lower-resolution streams are scaled up. FSR and SGSR sharpen edges using slightly more GPU power (SDR only).").to_owned()
+        },
+        |ui, s| {
+            Combo::from_id_salt("upscaling")
+                .selected_text(tr(s.upscaling.label()))
+                .show_ui(ui, |ui| {
+                    // AI enhancement is offered only where the GPU's probe finds the vendor's super
+                    // resolution or RTX Video HDR. It loads the AMF runtime, so it runs once per
+                    // renderer device, in the background, when the menu is first opened.
+                    let probe = (crate::platform_hooks::hooks().enhance_probe)(probe_device);
+                    if probe.is_none() {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(200));
+                    }
+                    let ai_offered = probe == Some(true);
+                    for mode in [
+                        crate::config::Upscaling::Bilinear,
+                        crate::config::Upscaling::Fsr1,
+                        crate::config::Upscaling::Sgsr1,
+                        crate::config::Upscaling::Ai,
+                        crate::config::Upscaling::MetalFx,
+                    ] {
+                        if mode == crate::config::Upscaling::Ai
+                            && !ai_offered
+                            && s.upscaling != mode
+                        {
+                            continue;
+                        }
+                        if mode == crate::config::Upscaling::MetalFx
+                            && !(crate::platform_hooks::hooks().metalfx_supported)()
+                            && s.upscaling != mode
+                        {
+                            continue;
+                        }
+                        ui.selectable_value(&mut s.upscaling, mode, tr(mode.label()));
+                    }
+                })
+                .response
+        },
+    );
     let upscaler = tr(s.upscaling.label());
     // Never left out: a PC's, game's or profile's upscaler that sharpens takes this sharpness.
     rows.unused(s.upscaling.is_shader(), || trf("Not used with {}", &[&upscaler]));

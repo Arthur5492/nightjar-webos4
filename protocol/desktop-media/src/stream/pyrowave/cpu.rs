@@ -44,6 +44,9 @@ pub struct Decoder {
     pub(super) planes: [Vec<f32>; 3],
     pub(super) bands: Vec<Band>,
     pub(super) seen: Vec<bool>,
+    /// Coefficient magnitudes scratch reused across blocks: only the active 64-entry
+    /// sub-blocks are zeroed per block instead of the whole frame's plane writes.
+    pub(super) magnitudes: Vec<u32>,
     records: Records,
     packet: Vec<u8>,
     /// Where each frame's time went (`STAGE_NAMES`); `coefficient_frame` takes `&self`.
@@ -99,6 +102,7 @@ impl Decoder {
         Ok(Self { width, height, chroma444, loss_percent: 0.0, source: Source::Frame, early_blocks: 0,
             first_block_us: 0, early: Early::Off, missed_start: false, early_bytes: 0, early_done: 0, stride, rows,
             planes: std::array::from_fn(|_| vec![0.0; stride * rows]), bands, seen: vec![false; count],
+            magnitudes: vec![0; 1024],
             records: Records::with_geometry(width as u32, height as u32, chroma444), packet: Vec::new(),
             stages: RefCell::new(Stages::new(STAGE_NAMES)),
             #[cfg(test)] scratch: vec![0.0; stride * rows], #[cfg(test)] line: vec![0.0; stride.max(rows)] })
@@ -165,11 +169,11 @@ impl Decoder {
         if self.early != Early::Active { return; }
         self.early_bytes += 8 + payload.len();
         if !self.records.feed_packet(flags, payload) { self.early = Early::Failed; return; }
-        let Self { records, bands, planes, seen, stride, early_done, .. } = self;
+        let Self { records, bands, planes, seen, magnitudes, stride, early_done, .. } = self;
         let mut failed = false;
         records.drain_new(|_, record| {
             if failed { return; }
-            match record_index(record).and_then(|(index, record)| place_block(bands, *stride, planes, seen, index, record)) {
+            match record_index(record).and_then(|(index, record)| place_block(bands, *stride, planes, seen, magnitudes, index, record)) {
                 Ok(placed) => *early_done += usize::from(placed),
                 Err(_) => failed = true,
             }
@@ -244,7 +248,7 @@ impl Decoder {
                 continue;
             }
             let length = ((first >> 16) & 0xfff) as usize * 4;
-            place_block(&self.bands, self.stride, &mut self.planes, &mut self.seen, (second >> 8) as usize, &self.packet[at..at + length])?;
+            place_block(&self.bands, self.stride, &mut self.planes, &mut self.seen, &mut self.magnitudes, (second >> 8) as usize, &self.packet[at..at + length])?;
             at += length;
         }
         if !header { return Err("PyroWave frame is missing its sequence header"); }
@@ -313,33 +317,39 @@ fn record_index(record: &[u8]) -> Result<(usize, &[u8]), &'static str> {
 }
 
 /// Decodes block `index` into the planes unless an earlier record already did; whether it did.
-fn place_block(bands: &[Band], stride: usize, planes: &mut [Vec<f32>; 3], seen: &mut [bool], index: usize, record: &[u8]) -> Result<bool, &'static str> {
+/// Writes only the active coefficients straight into the clipped plane rows: the planes are
+/// cleared at frame start/fallback, so untouched coefficients stay zero.
+#[allow(clippy::too_many_arguments)]
+fn place_block(bands: &[Band], stride: usize, planes: &mut [Vec<f32>; 3], seen: &mut [bool], magnitudes: &mut [u32],
+    index: usize, record: &[u8]) -> Result<bool, &'static str> {
     if index >= seen.len() { return Err("PyroWave block index exceeds the picture"); }
     if seen[index] { return Ok(false); }
     seen[index] = true;
     // `bands` is strictly sorted by `first` (`bands[0].first == 0`, contiguous ranges covering `0..seen.len()`).
     let band = &bands[bands.partition_point(|band| band.first <= index) - 1];
     if index >= band.first + band.count { return Err("PyroWave block index exceeds the picture"); }
-    let mut values = [0.0; 1024];
-    decode_block(record, &mut values)?;
     let block = index - band.first;
     let (bx, by) = (block % band.width.div_ceil(32) * 32, block / band.width.div_ceil(32) * 32);
-    for y in 0..(band.height - by).min(32) {
-        let w = (band.width - bx).min(32);
-        let offset = (band.y + by + y) * stride + band.x + bx;
-        planes[band.component][offset..offset + w].copy_from_slice(&values[y * 32..y * 32 + w]);
-    }
+    let w = (band.width - bx).min(32);
+    let h = (band.height - by).min(32);
+    let offset = (band.y + by) * stride + band.x + bx;
+    let plane = &mut planes[band.component][offset..offset + (h - 1) * stride + w];
+    decode_block(record, plane, stride, (w, h), magnitudes)?;
     Ok(true)
 }
 
-pub(super) fn decode_block(data: &[u8], output: &mut [f32; 1024]) -> Result<(), &'static str> {
+/// Decodes one 32x32 block's nonzero coefficients into `output` (starting at the block's
+/// top-left, clipped to `clip` columns/rows with row pitch `stride`). `magnitudes` is reused
+/// across blocks; only the active 64-entry sub-blocks are zeroed.
+pub(super) fn decode_block(
+    data: &[u8], output: &mut [f32], stride: usize, clip: (usize, usize), magnitudes: &mut [u32],
+) -> Result<(), &'static str> {
     let ballot = word(data, 0) & 0xffff;
     let count = ballot.count_ones() as usize;
     let mut offset = 8 + count * 3;
     if offset > data.len() { return Err("Truncated PyroWave block metadata"); }
     let quant = data[4];
     let scale32 = (1.0 + f32::from(quant & 7) / 8.0) * 2.0f32.powi(4 - i32::from(quant >> 3));
-    let mut magnitudes = [0u32; 1024];
     let mut scales = [0.0; 16];
     let mut compact = 0;
     let mut nonzero_blocks = 0u32;
@@ -351,14 +361,17 @@ pub(super) fn decode_block(data: &[u8], output: &mut [f32; 1024]) -> Result<(), 
         let code = u16::from_le_bytes([data[8 + compact * 2], data[9 + compact * 2]]);
         let q = data[8 + count * 2 + compact];
         scales[block] = scale32 * (f32::from(q >> 4) / 8.0 + 0.25);
+        let base = block * 64;
+        // Zero only the active sub-block that this record actually fills; an all-zero
+        // control word is the encoder's empty 8x8 block marker, so it is never read.
+        if code != 0 { magnitudes[base..base + 64].fill(0); }
         for sub in 0..8 {
             let bits = ((code >> (sub * 2)) & 3) as usize + usize::from(q & 15);
             if offset + bits > data.len() { return Err("Truncated PyroWave coefficient planes"); }
-            // An all-zero control word is the encoder's empty 8x8 block marker.
             if code != 0 {
+                let row = &mut magnitudes[base + sub * 8..base + sub * 8 + 8];
                 for byte in &data[offset..offset + bits] {
-                    for bit in 0..8 {
-                        let value = &mut magnitudes[block * 64 + sub * 8 + bit];
+                    for (bit, value) in row.iter_mut().enumerate() {
                         *value = (*value << 1) | u32::from((byte >> bit) & 1);
                     }
                 }
@@ -367,11 +380,12 @@ pub(super) fn decode_block(data: &[u8], output: &mut [f32; 1024]) -> Result<(), 
         }
         if code != 0 {
             nonzero_blocks |= 1 << block;
-            significant += magnitudes[block * 64..block * 64 + 64].iter().filter(|&&m| m != 0).count();
+            significant += magnitudes[base..base + 64].iter().filter(|&&m| m != 0).count();
         }
         compact += 1;
     }
     if offset + significant.div_ceil(8) > data.len() { return Err("Truncated PyroWave coefficient signs"); }
+    let sign_start = offset;
     let mut sign = 0;
     let mut active = nonzero_blocks;
     while active != 0 {
@@ -383,10 +397,12 @@ pub(super) fn decode_block(data: &[u8], output: &mut [f32; 1024]) -> Result<(), 
             if magnitude == 0 { continue; }
             let x = base_x + ((local >> 1) & 3) + ((local >> 5) << 2);
             let y = base_y + (local & 1) + (((local >> 3) & 3) << 1);
-            let negative = (data[offset + sign / 8] >> (sign % 8)) & 1 != 0;
+            let negative = (data[sign_start + sign / 8] >> (sign % 8)) & 1 != 0;
             let value = (magnitude as f32 + 0.5) * scale;
             if value > 65504.0 { return Err("PyroWave coefficient exceeds FP16 storage"); }
-            output[y * 32 + x] = if negative { -value } else { value };
+            if x < clip.0 && y < clip.1 {
+                output[y * stride + x] = if negative { -value } else { value };
+            }
             sign += 1;
         }
     }

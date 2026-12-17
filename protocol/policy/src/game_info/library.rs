@@ -1,6 +1,7 @@
 //! The library's filters by genre and by length, from the facts of its games.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use super::cache::Facts;
 
@@ -78,22 +79,21 @@ pub struct Choice<T> {
 /// The genres of `games` (None for a game without facts), most games first, then by name.
 /// Two names that differ only in case are one genre, under the first spelling seen.
 pub fn genres(games: &[Option<&Facts>]) -> Vec<Choice<String>> {
-    let mut found: Vec<Choice<String>> = Vec::new();
-    for facts in games.iter().flatten() {
-        let mut seen: Vec<String> = Vec::new();
+    // The map orders equal counts by folded name. Remember the last game counted
+    // for a genre so repeated tags on one game need no per-game set.
+    let mut counts = BTreeMap::new();
+    for (index, facts) in games.iter().flatten().enumerate() {
         for genre in &facts.genres {
-            let lower = genre.to_lowercase();
-            if seen.contains(&lower) {
-                continue;
-            }
-            seen.push(lower.clone());
-            match found.iter_mut().find(|c| c.value.to_lowercase() == lower) {
-                Some(choice) => choice.count += 1,
-                None => found.push(Choice { value: genre.clone(), count: 1 }),
+            let (choice, last) = counts.entry(genre.to_lowercase())
+                .or_insert_with(|| (Choice { value: genre.clone(), count: 0 }, None));
+            if *last != Some(index) {
+                choice.count += 1;
+                *last = Some(index);
             }
         }
     }
-    found.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.to_lowercase().cmp(&b.value.to_lowercase())));
+    let mut found: Vec<_> = counts.into_values().map(|(choice, _)| choice).collect();
+    found.sort_by_key(|choice| std::cmp::Reverse(choice.count));
     found
 }
 

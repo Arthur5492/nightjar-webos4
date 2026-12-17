@@ -448,6 +448,16 @@ fn fractional_v_sync_is_on_by_default_and_keeps_a_choice() {
 }
 
 #[test]
+fn display_phase_lock_is_on_by_default_and_keeps_a_choice() {
+    let old: Settings = serde_json::from_str(r#"{"vrr": false, "vsync": true}"#).unwrap();
+    assert!(old.phase_lock, "on by default (client/docs/settings.md)");
+    let off: Settings = serde_json::from_str(r#"{"phase_lock": false}"#).unwrap();
+    assert!(!off.phase_lock);
+    let saved = serde_json::to_value(&off).unwrap();
+    assert_eq!(saved["phase_lock"], serde_json::Value::Bool(false), "saved under its own name");
+}
+
+#[test]
 fn native_metalfx_settings_roundtrip_without_requesting_sdl_gpu_shaders() {
     let settings = Settings { upscaling: Upscaling::MetalFx, ..Settings::default() };
     assert_eq!(settings.gpu_need(), None);

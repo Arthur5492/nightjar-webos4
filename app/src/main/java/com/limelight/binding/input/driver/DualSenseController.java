@@ -12,6 +12,10 @@ import com.limelight.LimeLog;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.input.ControllerPacket;
 
+/**
+ * Userspace USB HID driver for PlayStation DualSense and DualSense Edge controllers. Supports
+ * input, touchpad, IMU motion, adaptive triggers, LEDs, waveform haptics, and controller audio.
+ */
 public class DualSenseController extends AbstractController {
     private final UsbDevice device;
     private final UsbDeviceConnection connection;
@@ -43,10 +47,12 @@ public class DualSenseController extends AbstractController {
     private volatile Runnable waveformUiListener;
     private volatile com.limelight.nvstream.NvConnection audioConnection;
     private volatile boolean audioNegotiated, microphoneAccepted, headphonesConnected, hostMicMuted;
+    private volatile boolean headphoneAudioActive;
     private volatile Object microphoneOwner;
     private final java.util.ArrayDeque<byte[]> audioControls = new java.util.ArrayDeque<>();
     private int audioNumber, micSequence, lastAudioFlags = -1;
-    private long audioStatusAt;
+    private long audioStatusAt, lastAudioPollAt;
+    private boolean lastPolledHeadphones;
     private long accelIntervalNs, gyroIntervalNs, lastAccelNs, lastGyroNs;
 
     public DualSenseController(UsbDevice device, UsbDeviceConnection connection, int deviceId, UsbDriverListener listener, UsbManager waveformUsbManager) {
@@ -199,6 +205,7 @@ public class DualSenseController extends AbstractController {
                     haptics = new DualSenseHaptics(audio, this::setWaveformMode);
                     haptics.setOnTestStateChanged(waveformUiListener);
                     capabilities |= MoonBridge.LI_CCAP_HAPTICS_PCM;
+                    refreshHeadphoneAudioActive();
                     LimeLog.info("DualSense USB waveform backend ready");
                 }
                 else LimeLog.warning("DualSense USB waveform output unavailable; ordinary feedback remains enabled");
@@ -323,7 +330,11 @@ public class DualSenseController extends AbstractController {
                         continue;
                     }
                     calibration.apply(input);
+                    boolean hadHeadphones = headphonesConnected;
                     headphonesConnected = input.headphones;
+                    if (hadHeadphones != input.headphones) {
+                        refreshHeadphoneAudioActive();
+                    }
                     com.limelight.nvstream.NvConnection audioConn = audioConnection;
                     if (audioConn != null && (input.buttons & ControllerPacket.MISC_FLAG) != 0 && (previous.buttons & ControllerPacket.MISC_FLAG) == 0) {
                         audioConn.setMicrophoneMuted(!audioConn.isMicrophoneMuted());
@@ -434,6 +445,7 @@ public class DualSenseController extends AbstractController {
         if (previousConnection != null) previousConnection.releaseControllerMicrophone(previousOwner);
         audioNumber = number; audioConnection = conn;
         audioNegotiated = microphoneAccepted = hostMicMuted = false;
+        refreshHeadphoneAudioActive();
         playback.microphone(createMicrophoneSink(conn, owner));
         lastAudioFlags = -1;
         updateAudioState();
@@ -469,17 +481,25 @@ public class DualSenseController extends AbstractController {
     private void updateAudioState() {
         com.limelight.nvstream.NvConnection conn = audioConnection;
         if (conn == null || stopped || !conn.canSendControllerInput()) return;
-        int flags = 1 | (conn.controllerMicrophonePermitted() ? 2 : 0) | (headphonesConnected ? 4 : 0) |
-                (conn.isMicrophoneMuted() || hostMicMuted ? 8 : 0);
         long now = SystemClock.uptimeMillis();
+        boolean headphones = headphonesConnected;
+        // Avoid acquiring NvConnection's lock at 1 kHz unless headphone plug/flags/refresh window changed.
+        if (lastAudioFlags >= 0 && headphones == lastPolledHeadphones && now - lastAudioPollAt < 50) {
+            return;
+        }
+        lastPolledHeadphones = headphones;
+        lastAudioPollAt = now;
+        boolean micPermitted = conn.controllerMicrophonePermitted();
+        boolean hostOrLocalMuted = conn.isMicrophoneMuted() || hostMicMuted;
+        int flags = 1 | (micPermitted ? 2 : 0) | (headphones ? 4 : 0) | (hostOrLocalMuted ? 8 : 0);
         if (flags != lastAudioFlags || now - audioStatusAt >= 1000) {
             if (MoonBridge.sendControllerAudio(DualSenseAudioPacket.CONTROL, DualSenseAudioPacket.status(audioNumber, flags))) {
                 lastAudioFlags = flags; audioStatusAt = now;
             }
             synchronized (outputLock) {
                 if (!stopped) {
-                    audioHeadphones = headphonesConnected;
-                    audioMuted = !conn.controllerMicrophoneEnabled() || hostMicMuted;
+                    audioHeadphones = headphones;
+                    audioMuted = !micPermitted || hostOrLocalMuted;
                     audioPending = true;
                     outputLock.notifyAll();
                 }
@@ -491,11 +511,12 @@ public class DualSenseController extends AbstractController {
         if (stopped || audioConnection == null || !audioConnection.canSendControllerInput() || DualSenseAudioPacket.id(payload) != audioNumber) return;
         DualSenseHaptics playback = haptics;
         if (kind == DualSenseAudioPacket.SPEAKER && DualSenseAudioPacket.validPcm(payload) && playback != null) {
-            playback.speaker(DualSenseAudioPacket.sequence(payload), java.util.Arrays.copyOfRange(payload, 12, payload.length));
+            playback.speaker(DualSenseAudioPacket.sequence(payload), payload, 12, payload.length - 12);
         } else if (kind == DualSenseAudioPacket.CONTROL && DualSenseAudioPacket.validControl(payload)) {
             if (payload[1] == 3) {
                 audioNegotiated = (payload[4] & 1) != 0;
                 microphoneAccepted = (payload[4] & 2) != 0;
+                refreshHeadphoneAudioActive();
             } else {
                 if ((payload[5] & 2) != 0) hostMicMuted = (payload[11] & 0x10) != 0;
                 synchronized (audioControls) {
@@ -508,6 +529,20 @@ public class DualSenseController extends AbstractController {
             }
         }
     }
+    private void refreshHeadphoneAudioActive() {
+        DualSenseHaptics playback = haptics;
+        com.limelight.nvstream.NvConnection conn = audioConnection;
+        headphoneAudioActive = !stopped && conn != null && audioNegotiated && headphonesConnected
+                && playback != null && playback.isReady();
+    }
+
+    @Override
+    public boolean isHeadphoneAudioActive() {
+        if (!headphoneAudioActive) return false;
+        com.limelight.nvstream.NvConnection conn = audioConnection;
+        return conn != null && conn.canSendControllerInput();
+    }
+
     @Override
     public boolean headphoneAudio(short[] samples, int length, float volume) {
         DualSenseHaptics playback = haptics;
@@ -527,6 +562,7 @@ public class DualSenseController extends AbstractController {
             stopped = true;
             outputLock.notifyAll();
         }
+        refreshHeadphoneAudioActive();
         Thread worker = inputThread;
         if (worker != null) {
             worker.interrupt();

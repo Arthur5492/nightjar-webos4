@@ -233,7 +233,11 @@ impl Key {
 
     /// The name on the key, in English (drawn through `tr`).
     pub fn cap(self) -> Cow<'static, str> {
-        self.cap_for(cfg!(any(target_os = "macos", target_os = "ios")))
+        self.cap_for(cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )))
     }
 }
 
@@ -260,7 +264,14 @@ pub fn vk_cap_for(code: u16, macos: bool) -> String {
 
 /// What a stream hotkey's key is called on this platform.
 pub fn vk_cap(code: u16) -> String {
-    vk_cap_for(code, cfg!(any(target_os = "macos", target_os = "ios")))
+    vk_cap_for(
+        code,
+        cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )),
+    )
 }
 
 /// What the key with this virtual-key code prints on QWERTY; only keys that print have one.
@@ -371,7 +382,11 @@ impl Chord {
 
     /// The names on the keys, left to right, in English (drawn through `tr`).
     pub fn caps(self) -> Vec<Cow<'static, str>> {
-        self.caps_for(cfg!(any(target_os = "macos", target_os = "ios")))
+        self.caps_for(cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )))
     }
 
     /// The chord as text in the language in use: "Ctrl+Alt+Shift+Q" ("Strg+Alt+Umschalt+Q").
@@ -536,7 +551,14 @@ pub fn hotkeys() -> Vec<Bound> {
 
 /// Why a recorded chord was refused, in the user's language.
 pub fn hotkey_error_text(error: &HotkeyError) -> String {
-    hotkey_error_text_for(error, cfg!(any(target_os = "macos", target_os = "ios")))
+    hotkey_error_text_for(
+        error,
+        cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )),
+    )
 }
 
 /// Like [`hotkey_error_text`], choosing macOS or Windows/Linux key names explicitly.
@@ -579,14 +601,30 @@ fn hotkey_bindings_of(bound: &[Bound]) -> Vec<KeyBinding> {
 pub fn keys_in(scope: Scope) -> Vec<KeyBinding> {
     let mut list: Vec<KeyBinding> = KEYS.iter().filter(|b| b.scope.covers(scope)).cloned().collect();
     if scope == Scope::Stream {
-        list.extend(hotkey_bindings_of(&hotkeys()));
+        read_hotkeys(|state| list.extend(hotkey_bindings_of(&state.bound)));
     }
     list
 }
 
 /// The first chord for `action` in `scope`, for a hint beside a menu entry.
 pub fn chord_for(scope: Scope, action: Action) -> Option<Chord> {
-    keys_in(scope).into_iter().find(|b| b.action == action).and_then(|b| b.chords.first().copied())
+    if let Some(binding) = KEYS
+        .iter()
+        .find(|b| b.scope.covers(scope) && b.action == action)
+    {
+        return binding.chords.first().copied();
+    }
+    if scope != Scope::Stream {
+        return None;
+    }
+    read_hotkeys(|state| {
+        state
+            .bound
+            .iter()
+            .find(|b| Action::from_hotkey(b.id) == Some(action))
+            .and_then(|b| b.keys.iter().chain(&b.old).next())
+            .map(|keys| Chord::of_keys(keys))
+    })
 }
 
 /// A controller button by its place, as SDL names them; the names on it follow the controller.

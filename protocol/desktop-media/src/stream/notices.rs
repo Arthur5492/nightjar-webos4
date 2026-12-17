@@ -84,6 +84,12 @@ impl Streaming {
                         self.clipboard_sync_step(step);
                     }
                 }
+                Notice::KeyboardLayout(layout) => {
+                    #[cfg(target_os = "linux")]
+                    self.on_keyboard_layout_probe(layout);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = layout;
+                }
                 Notice::Control(event) => self.control_event(event, pads),
                 Notice::ServerCommand(result) => {
                     self.command_busy = false;
@@ -115,7 +121,7 @@ impl Streaming {
                     }
                     self.needs_redraw = true;
                 }
-                Notice::PartyAudio(result) => self.party_audio_answered(result),
+                Notice::PartyAudio(answer) => self.party_audio_answered(answer),
                 Notice::NetworkChanged(hint, after_loss) => {
                     // A session without roaming (off, or a host that does not roam) never roams,
                     // but still says whether its connection carries on.
@@ -241,14 +247,31 @@ impl Streaming {
             self.add_toast(notice);
         }
         self.route_microphones(pads);
-        *lock(&self.shared.controller_audio) = pads.pads.iter().filter_map(|p| p.audio.as_ref().map(|audio| Arc::downgrade(&audio.playback))).collect();
-        self.controller_mouse_active = false;
-        if self.settings.controllers && self.facts.role != AppRole::RemoteMonitor && !self.menu_visible && (self.focused || self.settings.background_controllers) {
-            // Only while a controller drives the mouse: a pad's mouse sends nothing otherwise, and
-            // each input lock wakes the control thread.
-            if pads.mouse_active() {
-                self.session.input(|q| self.controller_mouse_active = pads.update_mouse(q));
+        let audio_count = pads.pads.iter().filter(|p| p.audio.is_some()).count();
+        if audio_count == 0 {
+            if self.shared.controller_audio.has_any() {
+                lock(&self.shared.controller_audio).clear();
             }
+        } else {
+            let mut sinks = lock(&self.shared.controller_audio);
+            let same = sinks.len() == audio_count
+                && sinks
+                    .iter()
+                    .zip(pads.pads.iter().filter_map(|p| p.audio.as_ref()))
+                    .all(|(existing, audio)| {
+                        std::ptr::eq(std::sync::Weak::as_ptr(existing), Arc::as_ptr(&audio.playback))
+                    });
+            if !same {
+                sinks.clear();
+                sinks.extend(
+                    pads.pads
+                        .iter()
+                        .filter_map(|p| p.audio.as_ref().map(|audio| Arc::downgrade(&audio.playback))),
+                );
+            }
+        }
+        self.tick_controller_mouse(pads);
+        if self.settings.controllers && self.facts.role != AppRole::RemoteMonitor && !self.menu_visible && (self.focused || self.settings.background_controllers) {
             // Only while a Guide press is pending: otherwise no input lock or control-thread wake per loop.
             if pads.guide_waiting() {
                 let now = Instant::now();
@@ -280,6 +303,24 @@ impl Streaming {
         }
     }
 
+    /// Services due 250 Hz controller-mouse ticks and updates the next wake deadline. Called both
+    /// in `drain_notices` and immediately after `wait_stream_events` so ticks transmit before any
+    /// blocking present pass.
+    pub fn tick_controller_mouse(&mut self, pads: &mut Gamepads) {
+        self.controller_mouse_active = false;
+        self.controller_mouse_next_tick = None;
+        if self.settings.controllers
+            && self.facts.role != AppRole::RemoteMonitor
+            && !self.menu_visible
+            && (self.focused || self.settings.background_controllers)
+            && pads.mouse_active()
+        {
+            self.session.input(|q| self.controller_mouse_active = pads.update_mouse(q));
+            let now = Instant::now();
+            self.controller_mouse_next_tick = pads.mouse_next_tick_in(now).map(|due| now + due);
+        }
+    }
+
     pub(super) fn control_event(&mut self, event: ControlEvent, pads: &mut Gamepads) {
         match event {
             ControlEvent::ControllerHaptics(pcm) if self.controller_audio_available() => pads.pcm(pcm, false),
@@ -304,7 +345,7 @@ impl Streaming {
                     self.mobile
                         .rumble_mixer
                         .set_device_host_amplitude(dev_amp, now_ms);
-                    #[cfg(target_os = "ios")]
+                    #[cfg(any(target_os = "ios", target_os = "tvos"))]
                     if self.settings.device_haptics_fallback && pads.pads.is_empty() {
                         crate::ios_bridge::set_haptics_rumble(
                             f32::from(low_frequency) / 65535.0,
@@ -421,6 +462,7 @@ impl Streaming {
                 );
             }
             ControlEvent::Roam(event) => eprintln!("nightjar: {event}"),
+            ControlEvent::TextInput(notice) if crate::ios_bridge::known_foldable() => self.text_field.notice_on_duo(&notice),
             ControlEvent::TextInput(notice) => self.text_field.notice(&notice),
             ControlEvent::ClipboardSync(frame) => {
                 if let Some(step) = self.clipboard_sync.as_mut().map(|sync| sync.received(frame, Instant::now())) {

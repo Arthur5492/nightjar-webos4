@@ -1031,6 +1031,15 @@ pub struct Av1FrameInfo {
     /// Tracked order hint per reference slot (0..8) before this frame's
     /// refresh update; `None` for never-refreshed slots.
     pub slot_order_hints: [Option<u32>; 8],
+    /// Resolved order hint per AV1 reference *name* (`INTRA_FRAME=0`,
+    /// `LAST_FRAME=1`..`ALTREF_FRAME=7`), as computed by the parser from
+    /// `ref_frame_idx` (`OrderHints[8]` in AV1 / Vulkan).
+    pub order_hints: [u32; 8],
+    /// `expectedFrameId[0..7]` for inter frames when `frame_id_numbers_present_flag`
+    /// is set (`cros-codecs` validates each against its tracked `ref_frame_id` on
+    /// `ref_frame_idx[i]`, so it matches the pre-refresh slot frame IDs). Zeros
+    /// when frame IDs are absent or for intra/show-existing frames.
+    pub expected_frame_id: [u32; 8],
     pub render_width: u32,
     pub render_height: u32,
     /// Coded size after superres downscaling (the parser's `frame_width`).

@@ -271,6 +271,80 @@ fn a_chunked_stream_gives_up_a_block_from_when_the_next_started_arriving() {
 }
 
 #[test]
+fn the_fourth_shard_drains_the_repaired_tail_in_either_order() {
+    use rubylight_wire::aead_media::{AudioAeadSealer, MediaSuite};
+
+    let key = [0x42; 16];
+    let key_id = 42u32;
+    let plain: Vec<_> = (0..8u8).map(|seq| vec![seq; 40]).collect();
+    let mut sealer = AudioAeadSealer::new(MediaSuite::Aes128Gcm, &key, key_id);
+    let gcm = plain
+        .iter()
+        .enumerate()
+        .map(|(seq, bytes)| {
+            let mut packet = Vec::new();
+            sealer
+                .seal_rtp(97, seq as u32 * 5, bytes, &mut packet)
+                .unwrap();
+            packet[12..].to_vec()
+        })
+        .collect();
+    let iv = |seq: u32| {
+        let mut iv = [0; 16];
+        iv[..4].copy_from_slice(&(key_id + seq).to_be_bytes());
+        iv
+    };
+    let cbc = plain
+        .iter()
+        .enumerate()
+        .map(|(seq, bytes)| {
+            crate::crypto::cbc_encrypt(
+                &key,
+                &iv(seq as u32),
+                bytes,
+                crate::crypto::CbcPadding::Pkcs7,
+            )
+            .unwrap()
+        })
+        .collect();
+    for (mode, wire) in [("plain", plain.clone()), ("cbc", cbc), ("gcm", gcm)] {
+        let packets = stream_of(wire);
+        for order in [
+            &[0, 1, 4, 2][..],
+            &[0, 1, 2, 4],
+            // Redundancy repeats the preceding data after the next send.
+            // Lose data 2 and 3, leaving parity 0 followed by the repeat of 2.
+            &[0, 1, 0, 1, 4, 2],
+        ] {
+            let mut rx = AudioReceiver::new(AudioConfig {
+                encryption: (mode == "cbc").then(|| AudioEncryption { key, iv: iv(0) }),
+                ..config()
+            });
+            if mode == "gcm" {
+                rx.enable_aead(MediaSuite::Aes128Gcm, key, key_id);
+            }
+            rx.packets_to_drop = 0;
+            assert!(run(&mut rx, &packets[..6]).is_empty());
+            let mut played = Vec::new();
+            for &i in order {
+                played.extend(run(&mut rx, &packets[6 + i..=6 + i]));
+                if played.len() == 1 {
+                    assert_eq!(played[0].as_ref(), Some(&plain[4]));
+                }
+            }
+            assert_eq!(
+                played,
+                plain[4..].iter().cloned().map(Some).collect::<Vec<_>>(),
+                "{mode} {order:?}"
+            );
+            assert_eq!(rx.stats().packet_count_fec_recovered, 1);
+            assert_eq!(rx.stats().decrypt_failures, 0);
+            assert!(run(&mut rx, &packets[8..]).is_empty(), "late repeats");
+        }
+    }
+}
+
+#[test]
 fn recovers_two_lost_packets_per_block() {
     let packets = stream(200, 60);
     let mut rx = AudioReceiver::new(config());
@@ -441,4 +515,268 @@ fn startup_join_at_0xfffc_delivers_block_zero_without_dropping_it() {
     for (i, out) in played.iter().enumerate() {
         assert_eq!(out.as_deref(), Some(&[i as u8 + 1; 40][..]));
     }
+}
+
+#[test]
+fn hires_pcm_packet_duration_us_scales_fec_wait_and_initial_drop() {
+    // 176.4 kHz 24-bit stereo: 200 samples = 1134 us/packet (wait_us = 4 * 1134 + 10_000 = 14_536 us).
+    // With legacy 5 ms it used to stall 30_000 us before giving up on a missing shard.
+    let mut rx_fast = AudioReceiver::new(AudioConfig {
+        packet_duration_ms: 1,
+        encryption: None,
+    });
+    rx_fast.set_packet_duration_us(1134);
+    assert_eq!(rx_fast.packets_to_drop, 500_000 / 1134);
+    rx_fast.packets_to_drop = 0;
+    // Sync on block 1 (seq 4..=7), deliver late OOS seq 1, then block 2 missing seq 10 + block 3.
+    let fast_failures = fec_failures_at(
+        &mut rx_fast,
+        &[
+            (0, 0),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (1, 1),
+            (8, 10),
+            (9, 10),
+            (11, 10),
+            (12, 20),
+            (13, 24),
+            (14, 25),
+        ],
+    );
+    // At 24 ms (14 ms after block 2 started at 10 ms), still within 14_536 us; at 25 ms (15 ms), fails.
+    assert_eq!(fast_failures[9..], [0, 0, 1]);
+
+    // 44.1 kHz 16-bit stereo: 300 samples = 6803 us/packet (wait_us = 4 * 6803 + 10_000 = 37_212 us).
+    // With legacy 5 ms (30_000 us) it gave up prematurely at 31 ms while block 2 was still arriving.
+    let mut rx_slow = AudioReceiver::new(AudioConfig {
+        packet_duration_ms: 7,
+        encryption: None,
+    });
+    rx_slow.set_packet_duration_us(6803);
+    assert_eq!(rx_slow.packets_to_drop, 500_000 / 6803);
+    rx_slow.packets_to_drop = 0;
+    let slow_failures = fec_failures_at(
+        &mut rx_slow,
+        &[
+            (0, 0),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (1, 1),
+            (8, 10),
+            (9, 10),
+            (11, 10),
+            (12, 41),
+            (13, 47),
+            (14, 48),
+        ],
+    );
+    // At 47 ms (37 ms after 10 ms), still waits (< 37_212 us); at 48 ms (38 ms > 37_212 us), gives up.
+    assert_eq!(slow_failures[9..], [0, 0, 1]);
+}
+
+#[test]
+fn aead_authenticates_before_queue_sync_and_fec_and_rejects_spoofed_fec() {
+    use rubylight_wire::aead_media::{AudioAeadSealer, MediaSuite};
+
+    let key = [0x42u8; 16];
+    let key_id = 0x1234_5678u32;
+    let mut sealer = AudioAeadSealer::new(MediaSuite::Aes128Gcm, &key, key_id);
+    let rs = ReedSolomon::with_parity_matrix(4, 2, &AUDIO_PARITY_MATRIX).unwrap();
+
+    let plaintexts: Vec<Vec<u8>> = (0..12u16).map(|seq| vec![(seq + 1) as u8; 40]).collect();
+    let mut data_packets = Vec::new();
+    let mut all_packets = Vec::new();
+    for (seq, pt) in plaintexts.iter().enumerate() {
+        let mut pkt = Vec::new();
+        sealer.seal_rtp(97, (seq as u32) * 5, pt, &mut pkt).unwrap();
+        data_packets.push(pkt.clone());
+        all_packets.push(pkt);
+        if seq % 4 == 3 {
+            let block_start = seq - 3;
+            let shard_len = data_packets[block_start].len() - 12;
+            let mut shards: Vec<Vec<u8>> = (block_start..=seq)
+                .map(|i| data_packets[i][12..].to_vec())
+                .collect();
+            shards.push(vec![0; shard_len]);
+            shards.push(vec![0; shard_len]);
+            let mut refs: Vec<&mut [u8]> = shards.iter_mut().map(|s| &mut s[..]).collect();
+            rs.encode(&mut refs, shard_len).unwrap();
+            for (idx, shard) in shards[4..].iter().enumerate() {
+                let mut fec = vec![0x80, 127];
+                fec.extend_from_slice(&((seq + 1 + idx) as u16).to_be_bytes());
+                fec.extend_from_slice(&[0; 8]);
+                fec.push(idx as u8);
+                fec.push(97);
+                fec.extend_from_slice(&(block_start as u16).to_be_bytes());
+                fec.extend_from_slice(&((block_start as u32) * 5).to_be_bytes());
+                fec.extend_from_slice(&0u32.to_be_bytes()); // roc = 0
+                fec.extend_from_slice(shard);
+                all_packets.push(fec);
+            }
+        }
+    }
+
+    let mut rx = AudioReceiver::new(config());
+    rx.enable_aead(MediaSuite::Aes128Gcm, key, key_id);
+    let initial_drop = rx.packets_to_drop;
+
+    // Pre-sync flood: 20 forged audio packets + 20 malformed FEC packets must not poison
+    // `packets_to_drop`, `received_data`, `oldest_rtp_base_seq`, or `incompatible_server`.
+    for i in 0..20u16 {
+        let mut forged_audio = data_packets[0].clone();
+        forged_audio[2..4].copy_from_slice(&(5000 + i).to_be_bytes());
+        forged_audio[20] ^= 0xFF;
+        let _ = run(&mut rx, &[forged_audio]);
+
+        let mut spoofed_fec = all_packets[4].clone();
+        spoofed_fec[14..16].copy_from_slice(&(5001 + i * 4).to_be_bytes()); // unaligned base_seq
+        let _ = run(&mut rx, &[spoofed_fec]);
+    }
+    assert_eq!(rx.packets_to_drop, initial_drop);
+    assert!(!rx.received_data);
+    assert_eq!(rx.stats().decrypt_failures, 20);
+
+    // Also verify a valid-aligned spoofed FEC before sync cannot set oldest_rtp_base_seq.
+    let mut pre_sync_fec = all_packets[4].clone();
+    pre_sync_fec[14..16].copy_from_slice(&4000u16.to_be_bytes());
+    let _ = run(&mut rx, &[pre_sync_fec]);
+
+    // Real stream: drop seq 5 & 6 (recovered via FEC) and reorder [9, 8] in block 2, plus
+    // inject 10 malformed FEC packets mid-stream to verify FEC stays active in AEAD mode.
+    rx.packets_to_drop = 0;
+    let mut stream = Vec::new();
+    stream.push(data_packets[0].clone()); // sync onto block 1 (seq 4..=7)
+    for (idx, pkt) in all_packets.iter().enumerate().skip(6) {
+        if pkt[1] == 97 {
+            let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
+            if seq == 5 || seq == 6 {
+                continue;
+            }
+        }
+        stream.push(pkt.clone());
+        if idx == 8 {
+            for _ in 0..10 {
+                let mut bad_fec = all_packets[4].clone();
+                bad_fec[14..16].copy_from_slice(&9u16.to_be_bytes());
+                stream.push(bad_fec);
+            }
+        }
+    }
+    // Swap seq 8 and seq 9 in block 2 to exercise pre-decrypted out-of-order buffering.
+    let p8 = stream
+        .iter()
+        .position(|p| p[1] == 97 && u16::from_be_bytes([p[2], p[3]]) == 8)
+        .unwrap();
+    let p9 = stream
+        .iter()
+        .position(|p| p[1] == 97 && u16::from_be_bytes([p[2], p[3]]) == 9)
+        .unwrap();
+    stream.swap(p8, p9);
+
+    let played = run(&mut rx, &stream);
+    assert_eq!(rx.stats().packet_count_fec_recovered, 2);
+    assert_eq!(rx.stats().decrypt_failures, 20);
+    assert_eq!(
+        played,
+        plaintexts[4..]
+            .iter()
+            .cloned()
+            .map(Some)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn decrypt_failure_emits_lost_for_plc_in_cbc_and_aead() {
+    use rubylight_wire::aead_media::{AudioAeadSealer, MediaSuite};
+
+    // 1) CBC decrypt failure (corrupted padding) must emit AudioOutput::Lost for PLC.
+    let key = *b"audio-cbc-key-16";
+    let iv = [0, 0, 0x10, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let plain: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i + 10; 24]).collect();
+    let cbc_payloads: Vec<Vec<u8>> = plain
+        .iter()
+        .enumerate()
+        .map(|(seq, pt)| {
+            let mut piv = [0u8; 16];
+            piv[..4].copy_from_slice(&(0x1000 + seq as u32).to_be_bytes());
+            crate::crypto::cbc_encrypt(&key, &piv, pt, crate::crypto::CbcPadding::Pkcs7).unwrap()
+        })
+        .collect();
+    let mut cbc_pkts = stream_of(cbc_payloads);
+    // Corrupt seq 5 ciphertext tail so PKCS7 padding fails during play().
+    let idx5 = cbc_pkts
+        .iter()
+        .position(|p| p[1] == 97 && u16::from_be_bytes([p[2], p[3]]) == 5)
+        .unwrap();
+    let last = cbc_pkts[idx5].len() - 1;
+    cbc_pkts[idx5][last] ^= 0xFF;
+
+    let mut rx_cbc = AudioReceiver::new(AudioConfig {
+        packet_duration_ms: 5,
+        encryption: Some(AudioEncryption { key, iv }),
+    });
+    rx_cbc.packets_to_drop = 0;
+    let played_cbc = run(&mut rx_cbc, &cbc_pkts);
+    assert_eq!(rx_cbc.stats().decrypt_failures, 1);
+    assert_eq!(played_cbc.len(), 4);
+    assert_eq!(played_cbc[0].as_deref(), Some(plain[4].as_slice()));
+    assert_eq!(played_cbc[1], None);
+    assert_eq!(played_cbc[2].as_deref(), Some(plain[6].as_slice()));
+    assert_eq!(played_cbc[3].as_deref(), Some(plain[7].as_slice()));
+
+    // 2) AEAD FEC-recovered packet failing authentication in play() must emit AudioOutput::Lost.
+    let aead_key = [0x77u8; 16];
+    let mut sealer = AudioAeadSealer::new(MediaSuite::ChaCha20Poly1305, &aead_key, 9);
+    let rs = ReedSolomon::with_parity_matrix(4, 2, &AUDIO_PARITY_MATRIX).unwrap();
+    let mut enc = Vec::new();
+    for seq in 0..8u16 {
+        let mut p = Vec::new();
+        sealer
+            .seal_rtp(97, u32::from(seq) * 5, &[seq as u8 + 1; 32], &mut p)
+            .unwrap();
+        enc.push(p);
+    }
+    let shard_len = enc[4].len() - 12;
+    let mut shards: Vec<Vec<u8>> = (4..8).map(|i| enc[i][12..].to_vec()).collect();
+    shards.push(vec![0; shard_len]);
+    shards.push(vec![0; shard_len]);
+    let mut refs: Vec<&mut [u8]> = shards.iter_mut().map(|s| &mut s[..]).collect();
+    rs.encode(&mut refs, shard_len).unwrap();
+    // Corrupt parity shard 0 so recovered seq 5 fails AEAD tag check in play().
+    shards[4][0] ^= 0x55;
+    let mut bad_fec = vec![0x80, 127];
+    bad_fec.extend_from_slice(&8u16.to_be_bytes());
+    bad_fec.extend_from_slice(&[0; 8]);
+    bad_fec.push(0);
+    bad_fec.push(97);
+    bad_fec.extend_from_slice(&4u16.to_be_bytes());
+    bad_fec.extend_from_slice(&(4u32 * 5).to_be_bytes());
+    bad_fec.extend_from_slice(&0u32.to_be_bytes());
+    bad_fec.extend_from_slice(&shards[4]);
+
+    let mut rx_aead = AudioReceiver::new(config());
+    rx_aead.enable_aead(MediaSuite::ChaCha20Poly1305, aead_key, 9);
+    rx_aead.packets_to_drop = 0;
+    let played_aead = run(
+        &mut rx_aead,
+        &[
+            enc[0].clone(),
+            enc[4].clone(),
+            enc[6].clone(),
+            enc[7].clone(),
+            bad_fec,
+        ],
+    );
+    assert_eq!(rx_aead.stats().decrypt_failures, 1);
+    assert_eq!(played_aead.len(), 4);
+    assert_eq!(played_aead[0].as_deref(), Some(&[5u8; 32][..]));
+    assert_eq!(played_aead[1], None);
+    assert_eq!(played_aead[2].as_deref(), Some(&[7u8; 32][..]));
+    assert_eq!(played_aead[3].as_deref(), Some(&[8u8; 32][..]));
 }

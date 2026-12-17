@@ -877,7 +877,7 @@ def capture_debug_checks():
         text = node.get("text", "")
         assert "Rendered: 119.9 FPS" in text and "Video payload: 14.2 Mbps" in text, node.attrib
         assert "Host processing: 2.1 ms" in text and "Display wait: 1.20 ms" in text, node.attrib
-        assert "PC CPU: 41.6%" in text and "PC GPU 11520: 42.0%" in text, node.attrib
+        assert "PC CPU: 41.6%" in text and "AMD Radeon (preview): 42.0%" in text, node.attrib
         width, height = screenshot("overlay-statistics" + suffix)
         if not TV:
             assert (width < height) == (rotation == 0), "Overlay did not rotate"

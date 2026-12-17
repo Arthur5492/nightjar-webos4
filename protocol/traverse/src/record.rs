@@ -124,6 +124,38 @@ impl Keys {
     pub fn legacy_target(&self, role: Role, window: u64) -> Id {
         Item::target(&self.public(role), &self.salt(role, window))
     }
+    /// Returns `(window, public_key, salt)` targets for concurrent lookup of `role`: current
+    /// window (bucketed, legacy) followed by the previous window when included.
+    pub(crate) fn lookup_queries(
+        &self,
+        role: Role,
+        unix: u64,
+        previous_only_when_fresh: bool,
+    ) -> Vec<(u64, [u8; 32], Vec<u8>)> {
+        let current = window(unix);
+        let current_salt = self.salt(role, current);
+        let mut out = vec![
+            (
+                current,
+                self.bucket_public(role, current),
+                current_salt.clone(),
+            ),
+            (current, self.public(role), current_salt),
+        ];
+        let previous = current.saturating_sub(1);
+        let include_previous = previous != current
+            && (!previous_only_when_fresh || unix % WINDOW_SECONDS <= CLIENT_FRESH_SECONDS);
+        if include_previous {
+            let prev_salt = self.salt(role, previous);
+            out.push((
+                previous,
+                self.bucket_public(role, previous),
+                prev_salt.clone(),
+            ));
+            out.push((previous, self.public(role), prev_salt));
+        }
+        out
+    }
     fn record_key(&self) -> Key {
         crypto::derive_key(&self.secret, b"record", &[])
     }

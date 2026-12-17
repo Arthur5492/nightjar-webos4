@@ -227,6 +227,11 @@ impl Playout {
         self.muted = muted;
     }
 
+    /// Active target cushion lead in samples per channel.
+    pub fn target_lead(&self) -> usize {
+        self.lead
+    }
+
     /// What the last call put out, interleaved.
     pub fn pcm(&self) -> &[f32] {
         &self.pcm[..self.len * self.decoder.channels()]

@@ -611,4 +611,39 @@ public class FrameLatencyStatsTest {
         assertNull(stats.takeScanoutLatency());
     }
 
+    @Test
+    public void threadLocalRenderScratchHandlesConcurrentNotificationsWithoutStaleState() throws Exception {
+        FrameLatencyStats stats = new FrameLatencyStats();
+        long[] events = {
+                10, 1, 100_000L, 105_000L,
+                11, 2, 200_000L, 205_000L
+        };
+        java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(2);
+        java.util.List<Throwable> errors = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        for (int t = 0; t < 2; t++) {
+            final int base = t * 100;
+            new Thread(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < 20; i++) {
+                        int frame = base + i;
+                        stats.onDecoderInput(frame, frame, 1_000_000L, 1_100_000L, 1_200_000L, (char) 0);
+                        stats.onDecoderOutput(i & 3, frame, 1_500_000L);
+                        stats.onOutputReleased(i & 3, 1_700_000L, true, true);
+                        stats.onFrameRendered(frame, 2_000_000L, 2_100_000L);
+                        stats.applyPyroWaveEvents(events, 2, 2_100_000L);
+                    }
+                } catch (Throwable err) {
+                    errors.add(err);
+                } finally {
+                    done.countDown();
+                }
+            }).start();
+        }
+        start.countDown();
+        assertTrue(done.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        assertTrue("Concurrent ThreadLocal scratch access failed: " + errors, errors.isEmpty());
+        assertEquals(40.0, stats.summarize()[3][0], 0.0);
+    }
 }

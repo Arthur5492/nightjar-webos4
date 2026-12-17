@@ -445,3 +445,26 @@ fn the_key_picker_keeps_eight_caps_where_they_fit_and_fewer_where_the_menu_is_na
     assert_eq!(picker_columns(50.0, 200.0, 8.0), 1);
     assert_eq!(picker_columns(5000.0, 10.0, 8.0), 8);
 }
+
+/// A tile's button is named as the controller in hand labels it, and not at all without one.
+#[test]
+fn tile_buttons_follow_the_controller_in_hand() {
+    use crate::glyphs::Style;
+    let ctx = egui::Context::default();
+    let caps = |ctx: &egui::Context| Hotkey::ALL.map(|key| hotkey_cap(ctx, key));
+    assert_eq!(
+        caps(&ctx),
+        [Some("Y"), Some("X"), Some("LB"), Some("RB")],
+        "an Xbox controller's until told"
+    );
+    set_pad_style(&ctx, Some(Style::PlayStation));
+    assert_eq!(caps(&ctx), [Some("△"), Some("□"), Some("L1"), Some("R1")]);
+    set_pad_style(&ctx, Some(Style::Nintendo));
+    assert_eq!(caps(&ctx), [Some("X"), Some("Y"), Some("L"), Some("R")]);
+    set_pad_style(&ctx, None);
+    assert_eq!(
+        caps(&ctx),
+        [None; 4],
+        "a remote or a keyboard can't press them"
+    );
+}

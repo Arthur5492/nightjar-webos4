@@ -52,6 +52,7 @@ impl HostService {
                 .collect();
             if !closed.is_empty() {
                 self.shared.tunnels_version.fetch_add(1, Ordering::Release);
+                self.refresh_outer_routes(&tunnels);
             }
             closed
         };
@@ -103,9 +104,10 @@ impl HostService {
         }
         // This PC's own global IPv6 addresses, at the socket's port: a peer on an
         // IPv6-only network reaches them directly, even when no STUN server answered
-        // over IPv6. Only an IPv6 (dual-stack) socket can be punched at them.
+        // over IPv6. Only a genuinely native IPv6 socket can be punched at them; an
+        // IPv4-mapped IPv6 bind (like `[::ffff:127.0.0.1]`) is an IPv4 socket.
         if let Some(local) = local
-            && local.is_ipv6()
+            && crate::node::unmap_ipv4(local).is_ipv6()
         {
             for ip in &self.shared.config.local_ipv6 {
                 let candidate = SocketAddr::new(IpAddr::V6(*ip), local.port());
@@ -257,13 +259,12 @@ impl HostService {
                 ports: Some(self.shared.config.ports),
             };
             let [bucketed, legacy] = record.items(&keys, window, crate::crypto::random());
-            let confirmed = self.shared.node.put(&bucketed);
             // Dual-publish compat: a device that has not upgraded looks up only the legacy
-            // static name, so the same record goes out under it too. Best effort: it is
-            // attempted whether or not the bucketed put landed, and its failure neither
-            // fails nor retries this publish, whose result the bucketed put alone decides.
+            // static name, so the same record goes out under it too concurrently. Best effort:
+            // attempted whether or not the bucketed put landed, and its failure neither fails
+            // nor retries this publish, whose result the bucketed put alone decides.
             // (This crate keeps no logger; the bucketed result is what `dht_error` reports.)
-            let _ = self.shared.node.put(&legacy);
+            let (confirmed, _) = self.shared.node.put_both(&bucketed, &legacy);
             let mut devices = self.shared.devices.lock().unwrap();
             if let Some(state) = devices.iter_mut().find(|state| state.device.id == id) {
                 if confirmed > 0 {
@@ -285,50 +286,32 @@ impl HostService {
         }
     }
 
-    fn poll_device(&self, id: &str, keys: &Keys, unix: u64) {
-        let window = record::window(unix);
-        let get = |window: u64| {
-            let (item, _) = self.shared.node.get(
-                &keys.bucket_public(Role::Client, window),
-                &keys.salt(Role::Client, window),
-            );
-            item.and_then(|item| Record::from_item(keys, Role::Client, window, &item))
+    pub(super) fn poll_device(&self, id: &str, keys: &Keys, unix: u64) {
+        // Bucketed and legacy keys (plus the previous window during its freshness overlap) run
+        // concurrently so an idle poll or missing-key fallback never exceeds one LOOKUP_DEADLINE,
+        // and any fresh record for this session cancels the remaining lookups immediately.
+        let queries = keys.lookup_queries(Role::Client, unix, true);
+        let targets: Vec<(&[u8; 32], &[u8])> = queries
+            .iter()
+            .map(|(_, public, salt)| (public, salt.as_slice()))
+            .collect();
+        let is_fresh_match = |record: &Record| {
+            unix.abs_diff(record.time) <= record::CLIENT_FRESH_SECONDS
+                && record.peer_session == self.shared.session
         };
-        let get_legacy = |window: u64| {
-            let (item, _) = self
-                .shared
-                .node
-                .get(&keys.public(Role::Client), &keys.salt(Role::Client, window));
-            item.and_then(|item| Record::from_item(keys, Role::Client, window, &item))
-        };
-        // A record of the previous window is older than the seconds this window has run, so it
-        // can be fresh only in this window's first CLIENT_FRESH_SECONDS; then both windows are
-        // asked at once, so the look takes one lookup's time.
-        let fresh_previous = unix % record::WINDOW_SECONDS <= record::CLIENT_FRESH_SECONDS;
-        let previous = window.saturating_sub(1);
-        let found = if fresh_previous {
-            thread::scope(|scope| {
-                let earlier = thread::Builder::new()
-                    .name("internet play poll".into())
-                    .spawn_scoped(scope, || get(previous));
-                let current = get(window);
-                match earlier {
-                    Ok(earlier) => current.or_else(|| earlier.join().ok().flatten()),
-                    Err(_) => current.or_else(|| get(previous)),
-                }
-            })
-        } else {
-            get(window)
-        };
-        // Legacy fallback, only when no bucketed record answered: a device not yet upgraded
-        // still publishes under its static key. Without it the bucketed look above is the poll.
-        let found = found.or_else(|| get_legacy(window)).or_else(|| {
-            if fresh_previous {
-                get_legacy(previous)
-            } else {
-                None
-            }
-        });
+        let found = self
+            .shared
+            .node
+            .get_concurrent(
+                &targets,
+                None,
+                |index, item| Record::from_item(keys, Role::Client, queries[index].0, &item),
+                |_, record| is_fresh_match(record),
+            )
+            .into_iter()
+            .flatten()
+            .filter(is_fresh_match)
+            .max_by_key(|record| record.time);
         let now = self.shared.node.now();
         let mut devices = self.shared.devices.lock().unwrap();
         let Some(state) = devices.iter_mut().find(|state| state.device.id == id) else {
@@ -336,10 +319,6 @@ impl HostService {
         };
         state.polling = false;
         let Some(record) = found else { return };
-        let fresh = unix.abs_diff(record.time) <= record::CLIENT_FRESH_SECONDS;
-        if !fresh || record.peer_session != self.shared.session {
-            return;
-        }
         state.heard = Some(now);
         if state.answered == Some(record.session) {
             return;
@@ -361,5 +340,47 @@ impl HostService {
                 state.answered = Some(record.session);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A socket bound to an IPv4-mapped IPv6 address is an IPv4 socket: publishing the PC's
+    /// native IPv6 addresses at its port would advertise endpoints it cannot be punched at.
+    #[test]
+    fn mapped_ipv6_bind_does_not_advertise_native_ipv6_candidates() {
+        let candidate: Ipv6Addr = "2001:db8::5".parse().unwrap();
+        let config = HostConfig {
+            ports: Ports::default(),
+            service: "127.0.0.1".parse().unwrap(),
+            per_device_source: false,
+            bind: "[::ffff:127.0.0.1]:0".parse().unwrap(),
+            local_ipv6: vec![candidate],
+            stun_servers: Vec::new(),
+            bootstrap: Vec::new(),
+        };
+        let Ok(host) = HostService::start(config) else {
+            return;
+        };
+        let local = host.local_addr().unwrap();
+        if !local.is_ipv6() {
+            host.stop();
+            return;
+        }
+        assert!(
+            crate::node::unmap_ipv4(local).is_ipv4(),
+            "a mapped bind canonicalizes to IPv4: {local}"
+        );
+        let _ = host.discover();
+        let public = host.status().public;
+        assert!(
+            !public
+                .iter()
+                .any(|address| address.ip() == IpAddr::V6(candidate)),
+            "a mapped IPv6 bind must not advertise native IPv6 candidates: {public:?}"
+        );
+        host.stop();
     }
 }

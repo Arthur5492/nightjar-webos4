@@ -297,6 +297,46 @@ pub fn share(usbipd: &dyn Usbipd, journal: &Journal, device: &StateDevice) -> Re
     share_for(usbipd, journal, device, true)
 }
 
+/// `(journal_path, instance_id)` entries currently inside [`share_for`]'s journaled bind window
+/// so concurrent [`check`] / [`recover`] runs never treat a live UAC bind as an orphan crash leftover.
+static IN_FLIGHT_SHARES: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+struct InFlightShareGuard {
+    journal: PathBuf,
+    instance_id: String,
+}
+
+impl InFlightShareGuard {
+    fn enter(journal: &Journal, instance_id: &str) -> Self {
+        let mut active = IN_FLIGHT_SHARES.lock().unwrap_or_else(PoisonError::into_inner);
+        active.push((journal.path.clone(), instance_id.to_owned()));
+        Self {
+            journal: journal.path.clone(),
+            instance_id: instance_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for InFlightShareGuard {
+    fn drop(&mut self) {
+        let mut active = IN_FLIGHT_SHARES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = active
+            .iter()
+            .position(|(j, id)| j == &self.journal && id == &self.instance_id)
+        {
+            active.swap_remove(pos);
+        }
+    }
+}
+
+fn is_share_in_flight(journal: &Journal, instance_id: &str) -> bool {
+    IN_FLIGHT_SHARES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|(j, id)| j == &journal.path && id.eq_ignore_ascii_case(instance_id))
+}
+
 /// Shares `device` for an attachment (`by_hand = true`). When `by_hand` is false (automatic
 /// attach), only a device already shared in usbipd-win is used; never asks Windows for
 /// administrator rights unattended.
@@ -308,6 +348,7 @@ pub fn share_for(usbipd: &dyn Usbipd, journal: &Journal, device: &StateDevice, b
         return Err(crate::usb::usbipd_unattended_refusal());
     }
     let instance_id = device.instance_id.clone();
+    let _in_flight = InFlightShareGuard::enter(journal, &instance_id);
     let entry = |guid: Option<String>| Entry { instance_id: instance_id.clone(), busid: busid.to_owned(), guid, asked: false };
     journal.record(entry(None))?;
     let (bound, mut guid) = std::thread::scope(|scope| {
@@ -413,6 +454,9 @@ pub fn check(usbipd: &dyn Usbipd, journal: &Journal, mark: bool) -> Result<Lefto
     let state = usbipd.state()?;
     let (mut found, mut unasked) = (Leftovers::default(), Vec::new());
     for entry in entries {
+        if is_share_in_flight(journal, &entry.instance_id) {
+            continue;
+        }
         match needs(&state, &entry) {
             Needs::Forget => journal.forget(&entry.instance_id)?,
             Needs::Wait => {}
@@ -437,6 +481,9 @@ pub fn recover(usbipd: &dyn Usbipd, journal: &Journal) -> Result<usize, String> 
     let state = usbipd.state()?;
     let (mut unshared, mut failed) = (0, None);
     for entry in entries {
+        if is_share_in_flight(journal, &entry.instance_id) {
+            continue;
+        }
         match needs(&state, &entry) {
             Needs::Forget => journal.forget(&entry.instance_id)?,
             Needs::Wait => eprintln!("nightjar: USB: {} is attached elsewhere; giving it back later", entry.instance_id),

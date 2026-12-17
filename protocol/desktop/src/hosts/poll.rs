@@ -15,6 +15,12 @@ use super::{
 use crate::config::HostRecord;
 
 pub enum Event {
+    /// A supplementary LAN check has no answer. A concurrent full poll
+    /// (possibly via the internet) can still find the PC.
+    LanMiss {
+        id: u64,
+        seq: u64,
+    },
     Info {
         id: u64,
         seq: u64,
@@ -231,19 +237,19 @@ pub enum Event {
 
 /// The mDNS browse currently running, for the unicast probe below: each
 /// `start_discovery` supersedes the last probe.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 static MDNS_PROBE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Whether the current browse found anything: while true the unicast probe
 /// stays silent, so a normal network sees no extra traffic at all.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 static MDNS_FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How long the browse may stay empty before the unicast probe runs.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 const MDNS_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 static IOS_BONJOUR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 static IOS_BONJOUR_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -322,7 +328,7 @@ impl Hosts {
     /// Starts looking for PCs on the network again, when it could not start (a network not up yet,
     /// or its port held). True when it runs now.
     pub fn search_again(&mut self) -> bool {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             if !self.discovering {
                 self._mdns = self.start_discovery();
@@ -331,18 +337,92 @@ impl Hosts {
             }
             return self.discovering;
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         {
             if self._mdns.is_none() {
                 self._mdns = self.start_discovery();
                 self.discovering = self._mdns.is_some();
+            } else if self.discovering
+                && !MDNS_FOUND.load(std::sync::atomic::Ordering::Acquire)
+                && self.identity.is_some()
+            {
+                let generation =
+                    MDNS_PROBE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                self.mdns_discovery_gen = Some(generation);
+                self.mdns_probe_spawned_gen = Some(generation);
+                self.spawn_unicast_probe(generation);
             }
             self.discovering
         }
     }
 
-    pub(super) fn start_discovery(&self) -> Option<mdns_sd::ServiceDaemon> {
-        #[cfg(target_os = "ios")]
+    pub(super) fn maybe_start_unicast_probe(&mut self) {
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+        if let Some(generation) = should_launch_unicast_probe(
+            self.discovering,
+            self._mdns.is_some(),
+            self.identity.is_some(),
+            MDNS_FOUND.load(std::sync::atomic::Ordering::Acquire),
+            self.mdns_discovery_gen,
+            self.mdns_probe_spawned_gen,
+        ) {
+            self.mdns_probe_spawned_gen = Some(generation);
+            self.spawn_unicast_probe(generation);
+        }
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+    fn spawn_unicast_probe(&self, generation: u64) {
+        let Some(identity) = self.identity.clone() else {
+            return;
+        };
+        let sender = self.sender.clone();
+        let waker = self.waker.clone();
+        let _ = std::thread::Builder::new()
+            .name("mdns-probe".into())
+            .spawn(move || {
+                std::thread::sleep(MDNS_SETTLE);
+                let stale = || {
+                    MDNS_PROBE_GEN.load(std::sync::atomic::Ordering::Acquire) != generation
+                        || MDNS_FOUND.load(std::sync::atomic::Ordering::Acquire)
+                };
+                if stale() {
+                    return;
+                }
+                for (local, prefix) in probe_subnets() {
+                    if stale() {
+                        return;
+                    }
+                    let candidates =
+                        nightjar_core::hosts::poll::subnet_probe_addresses(local, prefix);
+                    'batches: for batch in candidates.chunks(32) {
+                        if stale() {
+                            return;
+                        }
+                        let found = probe_batch(&identity, batch);
+                        if let Some((ip, name)) = found {
+                            // Only break `'batches` for this subnet; leave global `MDNS_FOUND`
+                            // unset so remaining subnets still finish if multicast is blocked.
+                            if sender
+                                .send(Event::Discovered {
+                                    name,
+                                    addresses: vec![IpAddr::V4(ip)],
+                                    port: 47989,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            waker();
+                            break 'batches;
+                        }
+                    }
+                }
+            });
+    }
+
+    pub(super) fn start_discovery(&mut self) -> Option<mdns_sd::ServiceDaemon> {
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let _ = MDNS_SERVICE;
             if !crate::ios_bridge::start_bonjour_browser() {
@@ -387,7 +467,7 @@ impl Hosts {
             }
             None
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         {
             let daemon = mdns_sd::ServiceDaemon::new().ok()?;
             let receiver = daemon.browse(MDNS_SERVICE).ok()?;
@@ -438,48 +518,13 @@ impl Hosts {
             // subnets once, unicast, for a serverinfo answer (bounded in
             // `subnet_probe_addresses`: /24 or smaller, first success per
             // subnet, batches of 32). Nothing is probed while mDNS works.
-            if let Some(identity) = self.identity.clone() {
-                let _ = std::thread::Builder::new()
-                    .name("mdns-probe".into())
-                    .spawn(move || {
-                        std::thread::sleep(MDNS_SETTLE);
-                        let stale = || {
-                            MDNS_PROBE_GEN.load(std::sync::atomic::Ordering::Acquire)
-                                != generation
-                                || MDNS_FOUND.load(std::sync::atomic::Ordering::Acquire)
-                        };
-                        if stale() {
-                            return;
-                        }
-                        for (local, prefix) in probe_subnets() {
-                            if stale() {
-                                return;
-                            }
-                            let candidates =
-                                nightjar_core::hosts::poll::subnet_probe_addresses(local, prefix);
-                            'batches: for batch in candidates.chunks(32) {
-                                if stale() {
-                                    return;
-                                }
-                                let found = probe_batch(&identity, batch);
-                                if let Some((ip, name)) = found {
-                                    MDNS_FOUND.store(true, std::sync::atomic::Ordering::Release);
-                                    if sender
-                                        .send(Event::Discovered {
-                                            name,
-                                            addresses: vec![IpAddr::V4(ip)],
-                                            port: 47989,
-                                        })
-                                        .is_err()
-                                    {
-                                        return;
-                                    }
-                                    waker();
-                                    break 'batches;
-                                }
-                            }
-                        }
-                    });
+            // If `Hosts::new` runs before `set_identity`, `maybe_start_unicast_probe`
+            // spawns the probe as soon as the identity arrives.
+            self.mdns_discovery_gen = Some(generation);
+            self.mdns_probe_spawned_gen = None;
+            if self.identity.is_some() {
+                self.mdns_probe_spawned_gen = Some(generation);
+                self.spawn_unicast_probe(generation);
             }
             Some(daemon)
         }
@@ -509,13 +554,31 @@ impl Hosts {
     /// woken (`waking`) and those in their recheck window are: a wake waits for its PC's answer,
     /// and a quit or a stream's end for the PC's new state. The others wait for the window.
     pub fn poll(&mut self, shown: bool, waking: Option<u64>) {
-        #[cfg(target_os = "ios")]
-        {
-            self.discovering = IOS_BONJOUR_ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+        self.poll_tracked(shown, waking);
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    pub(super) fn update_discovery_state(&mut self) {
+        self.discovering = IOS_BONJOUR_ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+    }
+
+    /// A background poll can spend most of a wake waiting for the internet
+    /// path. Check locally on the interactive worker in the meantime, with
+    /// only one check outstanding and no second tunnel attempt.
+    pub(super) fn check_waking_lan(&mut self, now: Instant, waking: Option<u64>) -> bool {
+        let Some(id) = waking else { return false };
+        if self.get(id).is_some_and(|host| {
+            host.reach != Reach::Online
+                && host.background_poll.is_some()
+                && host.asked_poll.is_none()
+                && host
+                    .last_poll
+                    .is_none_or(|t| now.saturating_duration_since(t) >= super::POLL_INTERVAL)
+        }) {
+            self.check_lan(id);
+            return true;
         }
-        for id in self.due(Instant::now(), shown, waking) {
-            self.start_poll(id, Lane::Background);
-        }
+        false
     }
 
     /// The hosts [`Self::poll`] asks at `now`.
@@ -589,6 +652,14 @@ impl Hosts {
     }
 
     pub(super) fn start_poll(&mut self, id: u64, lane: Lane) {
+        self.poll_worker(id, lane, false);
+    }
+
+    pub(super) fn check_lan(&mut self, id: u64) {
+        self.poll_worker(id, Lane::Asked, true);
+    }
+
+    fn poll_worker(&mut self, id: u64, lane: Lane, lan_only: bool) {
         let Some(identity) = self.identity.clone() else {
             return;
         };
@@ -604,18 +675,37 @@ impl Hosts {
             Lane::Background => host.background_poll = Some(seq),
         }
         let record = host.record.clone();
+        let announced = host.announced.clone();
         let likely_online = host.reach == Reach::Online;
         let away = host.reach == Reach::Offline;
         let poll = move || {
-            let internet_enabled = internet_enabled_for(&record);
+            let internet_enabled = !lan_only && internet_enabled_for(&record);
             let mut failure = PollFailure::default();
             let mut tried = Vec::new();
-            for address in poll_addresses_for(&record, internet_enabled) {
+            let addresses = if lan_only {
+                lan_check_addresses(&record, &announced)
+            } else {
+                let mut addresses = poll_addresses_for(&record, internet_enabled);
+                if record.pinned_address.is_none() && !announced.is_empty() {
+                    addresses.retain(|a| !announced.contains(a));
+                    addresses.splice(..0, announced.iter().cloned());
+                }
+                addresses
+            };
+            for address in addresses {
                 let result = client_for(&identity, &record, &address).and_then(|c| {
                     c.server_info_checked(likely_online)
                         .map_err(|e| poll_error(&e))
                 });
                 match result {
+                    Ok((info, _))
+                        if (lan_only || announced.contains(&address))
+                            && !record.unique_id.is_empty()
+                            && info.unique_id != record.unique_id =>
+                    {
+                        failure.failed(ANOTHER_PC_ANSWERS.into());
+                        tried.push(address);
+                    }
                     Ok((info, path)) => {
                         return Some(Event::Info {
                             id,
@@ -630,6 +720,9 @@ impl Hosts {
                         failure.failed(e);
                     }
                 }
+            }
+            if lan_only {
+                return Some(Event::LanMiss { id, seq });
             }
             // Every direct path failed: a punched one, where the PC gave this device its key, once
             // the PC reads as away (`punches_now`), or while its stored address is a tunnel or a
@@ -776,6 +869,23 @@ pub(crate) fn poll_addresses_for(record: &HostRecord, internet_enabled: bool) ->
     nightjar_core::hosts::poll::desktop_poll_addresses(&record.to_shared_fields(), reply.as_ref())
 }
 
+/// Keep the interactive worker free of DDNS and internet timeouts while the full
+/// poll is out. A partial mDNS update can omit a working interface, so check the
+/// announcement first and then the remaining saved LAN addresses.
+pub(super) fn lan_check_addresses(record: &HostRecord, announced: &[String]) -> Vec<String> {
+    let mut addresses = Vec::new();
+    let hints = announced.iter().filter(|_| record.pinned_address.is_none());
+    for address in hints.cloned().chain(poll_addresses_for(record, false)) {
+        if !addresses.contains(&address)
+            && !nightjar_policy::hosts::poll::is_wan_address(&address)
+            && !away_address(record, &address)
+        {
+            addresses.push(address);
+        }
+    }
+    addresses
+}
+
 /// The PC's stored internet play reply, read again.
 pub(super) fn internet_reply(record: &HostRecord) -> Option<nightjar_core::http::InternetPlay> {
     nightjar_core::hosts::poll::parse_internet_reply(record.internet_play.as_deref())
@@ -798,7 +908,7 @@ pub(super) fn public_ipv4(text: &str) -> Option<String> {
 /// This device's own IPv4 subnets worth a unicast probe: up, non-loopback
 /// interfaces (tunnel addresses are /32s and sweep nothing anyway), one entry
 /// per subnet.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn probe_subnets() -> Vec<(Ipv4Addr, u8)> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
@@ -828,34 +938,64 @@ fn probe_subnets() -> Vec<(Ipv4Addr, u8)> {
     subnets
 }
 
+/// Whether `set_identity` should launch the unicast fallback probe for the current discovery
+/// generation.
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+pub(super) fn should_launch_unicast_probe(
+    discovering: bool,
+    has_daemon: bool,
+    has_identity: bool,
+    mdns_found: bool,
+    discovery_gen: Option<u64>,
+    spawned_gen: Option<u64>,
+) -> Option<u64> {
+    if !discovering || !has_daemon || !has_identity || mdns_found {
+        return None;
+    }
+    let generation = discovery_gen?;
+    (spawned_gen != Some(generation)).then_some(generation)
+}
+
 /// One probe batch: the first address (in batch order) whose serverinfo
 /// answers, with the name it gave. A bare TCP answer is not enough: only a
 /// `/serverinfo` success becomes a candidate, exactly like a poll.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn probe_batch(
     identity: &Arc<nightjar_core::http::ClientIdentity>,
     batch: &[Ipv4Addr],
 ) -> Option<(Ipv4Addr, String)> {
-    let mut handles = Vec::with_capacity(batch.len());
-    for &ip in batch {
-        let identity = Arc::clone(identity);
-        let spawned = std::thread::Builder::new()
-            .name("mdns-probe-ip".into())
-            .spawn(move || probe_one(&identity, ip));
-        match spawned {
-            Ok(handle) => handles.push(Some(handle)),
-            Err(_) => handles.push(None),
-        }
-    }
-    for (handle, &ip) in handles.into_iter().zip(batch.iter()) {
-        if let Some(Ok(Some(name))) = handle.map(|h| h.join()) {
-            return Some((ip, name));
-        }
-    }
-    None
+    probe_batch_with(batch, |ip| probe_one(identity, ip))
 }
 
-#[cfg(not(target_os = "ios"))]
+/// Runs `probe` across every address in `batch` on scoped worker threads and joins all workers
+/// before returning the first success in batch order (no detached worker threads on early match).
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+pub(super) fn probe_batch_with<F>(batch: &[Ipv4Addr], probe: F) -> Option<(Ipv4Addr, String)>
+where
+    F: Fn(Ipv4Addr) -> Option<String> + Sync,
+{
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(batch.len());
+        for &ip in batch {
+            let probe = &probe;
+            let spawned = std::thread::Builder::new()
+                .name("mdns-probe-ip".into())
+                .spawn_scoped(scope, move || probe(ip));
+            handles.push(spawned.ok());
+        }
+        let mut first = None;
+        for (handle, &ip) in handles.into_iter().zip(batch.iter()) {
+            if let Some(Ok(Some(name))) = handle.map(std::thread::ScopedJoinHandle::join)
+                && first.is_none()
+            {
+                first = Some((ip, name));
+            }
+        }
+        first
+    })
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn probe_one(
     identity: &Arc<nightjar_core::http::ClientIdentity>,
     ip: Ipv4Addr,

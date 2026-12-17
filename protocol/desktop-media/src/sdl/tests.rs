@@ -306,3 +306,175 @@ fn screenshot_retention_keeps_the_newest_and_trims_oldest_first() {
     assert!(screenshots_to_trim(vec![shot(1, 1), shot(0, 1)]).is_empty());
     assert!(screenshots_to_trim(Vec::new()).is_empty());
 }
+
+#[test]
+fn spawn_screenshot_encode_fires_waker_after_pushing_result() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    };
+    use std::time::{Duration, Instant};
+
+    let tmp_dir = std::env::temp_dir().join(format!("nightjar-shot-waker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let out_path = tmp_dir.join("test.png");
+
+    let _ = take_screenshot_results();
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let saw_result_before_waker = Arc::new(AtomicBool::new(false));
+    let done_clone = Arc::clone(&done);
+    let saw_clone = Arc::clone(&saw_result_before_waker);
+
+    let captured = CapturedScreenshot {
+        pixels: vec![0xFF, 0x00, 0x80, 0xFF],
+        width: 1,
+        height: 1,
+    };
+    spawn_screenshot_encode(captured, out_path.clone(), move || {
+        // Waker runs strictly after `push_screenshot_result`, so results are visible immediately.
+        let results = take_screenshot_results();
+        saw_clone.store(results.len() == 1 && results[0].is_ok(), Ordering::Release);
+        let (lock, cv) = &*done_clone;
+        *lock.lock().unwrap() = true;
+        cv.notify_one();
+    })
+    .unwrap();
+
+    let (lock, cv) = &*done;
+    let guard = lock.lock().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut g = guard;
+    while !*g {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        assert!(!wait.is_zero(), "screenshot waker timed out");
+        let (next, _) = cv.wait_timeout(g, wait).unwrap();
+        g = next;
+    }
+    assert!(saw_result_before_waker.load(Ordering::Acquire));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn exclusive_fullscreen_mode_selection_matches_physical_pixels_for_hidpi() {
+    let mode = |w, h, pixel_density, refresh_rate| FullscreenModeCandidate {
+        w,
+        h,
+        pixel_density,
+        refresh_rate,
+    };
+
+    // HiDPI-only 2240x1260@2x (4480x2520 backing) covers a 2560x1440 stream
+    // even though logical points 2240x1260 < 2560x1440.
+    let hidpi_only = [
+        mode(1920, 1080, 1.0, 240.0),
+        mode(2240, 1260, 2.0, 240.0),
+    ];
+    assert_eq!(
+        pick_exclusive_fullscreen_mode(&hidpi_only, 2560, 1440, 240.0, Some(2.0)),
+        Some(1)
+    );
+
+    // Exact backing-pixel match at Retina 2x (1280x720@2x = 2560x1440) beats oversized modes
+    // and preserves preferred desktop density when tied with 2560x1440@1x.
+    let mixed = [
+        mode(2560, 1440, 1.0, 120.0),
+        mode(2560, 1440, 1.0, 240.0),
+        mode(1280, 720, 2.0, 240.0),
+        mode(2240, 1260, 2.0, 240.0),
+    ];
+    assert_eq!(
+        pick_exclusive_fullscreen_mode(&mixed, 2560, 1440, 240.0, Some(2.0)),
+        Some(2)
+    );
+    assert_eq!(
+        pick_exclusive_fullscreen_mode(&mixed, 2560, 1440, 240.0, Some(1.0)),
+        Some(1)
+    );
+    // Refresh rate matching picks 120 Hz over 240 Hz when 120 Hz is requested.
+    assert_eq!(
+        pick_exclusive_fullscreen_mode(&mixed, 2560, 1440, 120.0, Some(1.0)),
+        Some(0)
+    );
+
+    // No mode covers the requested pixels: returns None so caller falls back to borderless.
+    let smaller = [mode(1920, 1080, 1.0, 120.0)];
+    assert_eq!(
+        pick_exclusive_fullscreen_mode(&smaller, 2560, 1440, 120.0, None),
+        None
+    );
+}
+
+#[test]
+fn macos_skips_display_mode_switches_on_scaled_or_matching_modes_and_checks_bounds() {
+    let mode = |w, h, pixel_density, refresh_rate| FullscreenModeCandidate {
+        w,
+        h,
+        pixel_density,
+        refresh_rate,
+    };
+    let scaled_current = Some((2240, 1260, 2.0));
+    // Scaled macOS displays (Retina / BetterDisplay HiDPI) never run CGDisplaySetDisplayMode.
+    assert!(!compatible_fullscreen_geometry(true, scaled_current, (2240, 1260, 2.0)));
+    assert!(!compatible_fullscreen_geometry(true, scaled_current, (1280, 720, 2.0)));
+    assert!(!compatible_fullscreen_geometry(true, scaled_current, (2560, 1440, 1.0)));
+    assert!(!compatible_fullscreen_geometry(true, None, (2240, 1260, 2.0)));
+    // Non-macOS keeps all modes eligible; unscaled 1x macOS displays can switch among 1x modes.
+    assert!(compatible_fullscreen_geometry(false, scaled_current, (2560, 1440, 1.0)));
+    assert!(compatible_fullscreen_geometry(false, scaled_current, (2240, 1260, 2.0)));
+    assert!(compatible_fullscreen_geometry(true, Some((1920, 1080, 1.0)), (2560, 1440, 1.0)));
+    assert!(!compatible_fullscreen_geometry(true, Some((1920, 1080, 1.0)), (1920, 1080, 2.0)));
+
+    // macOS skips redundant CGDisplaySetDisplayMode when the chosen mode already matches
+    // the active desktop mode (exact or within 0.5 Hz, e.g. 239.96 vs 240.0 / 59.94 vs 60.0),
+    // and skips scaled modes even when refresh differs (e.g. 120 fps on 240 Hz HiDPI).
+    let unscaled_240 = mode(2560, 1440, 1.0, 240.0);
+    assert!(!needs_display_mode_switch(true, Some(unscaled_240), unscaled_240));
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(mode(2560, 1440, 1.0, 239.96)),
+        unscaled_240
+    ));
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(mode(2560, 1440, 1.0, 0.0)),
+        mode(2560, 1440, 1.0, 0.0)
+    ));
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(mode(2240, 1260, 2.0, 240.0)),
+        mode(2240, 1260, 2.0, 120.0)
+    ));
+    // Unscaled 1x macOS display still switches when resolution or refresh genuinely differs.
+    assert!(needs_display_mode_switch(
+        true,
+        Some(unscaled_240),
+        mode(2560, 1440, 1.0, 120.0)
+    ));
+    assert!(needs_display_mode_switch(
+        true,
+        Some(unscaled_240),
+        mode(1920, 1080, 1.0, 240.0)
+    ));
+    assert!(needs_display_mode_switch(true, None, unscaled_240));
+    // Non-macOS (e.g. Windows exclusive fullscreen) always applies the chosen mode.
+    assert!(needs_display_mode_switch(false, Some(unscaled_240), unscaled_240));
+    assert!(needs_display_mode_switch(
+        false,
+        Some(mode(2240, 1260, 2.0, 240.0)),
+        mode(2240, 1260, 2.0, 240.0)
+    ));
+
+    // Exact match, secondary-monitor origin, and 1-point fractional-scale rounding pass.
+    assert!(fullscreen_covers_display((0, 0), (2240, 1260), (0, 0, 2240, 1260)));
+    assert!(fullscreen_covers_display((2560, 0), (2240, 1260), (2560, 0, 2240, 1260)));
+    assert!(fullscreen_covers_display((1, -1), (2239, 1261), (0, 0, 2240, 1260)));
+
+    // Vertical offset from stale mainDisplayHeight (e.g. 2240x1260 -> 2560x1440) fails.
+    assert!(!fullscreen_covers_display((0, -180), (2560, 1440), (0, 0, 2560, 1440)));
+    // Shrunk 1280x720 window left on a 2240x1260 HiDPI desktop fails.
+    assert!(!fullscreen_covers_display((0, 220), (1280, 720), (0, 0, 2240, 1260)));
+    // Degenerate bounds fail safely.
+    assert!(!fullscreen_covers_display((0, 0), (0, 0), (0, 0, 2240, 1260)));
+    assert!(!fullscreen_covers_display((0, 0), (2240, 1260), (0, 0, 0, 0)));
+}

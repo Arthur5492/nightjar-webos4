@@ -227,12 +227,12 @@ fn perform(offer: Offer) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn offers() -> Vec<Offer> {
     Vec::new()
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn perform(_offer: Offer) -> Result<(), String> {
     Err("Device power actions are not supported on iOS.".into())
 }

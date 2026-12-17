@@ -7,6 +7,7 @@
 
 use std::ffi::{c_int, c_uint, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 // Windows (non-unix): POLL_SLICE uses Duration.
 #[cfg(not(unix))]
 use std::time::Duration;
@@ -32,6 +33,168 @@ const POLL_SLICE_US: i64 = 2_000;
 const POLL_SLICE: Duration = Duration::from_millis(2);
 
 const _: () = assert!(std::mem::size_of::<AtomicI32>() == std::mem::size_of::<c_int>());
+
+const MAX_POOLED_ISO_RAW: usize = 32;
+const MAX_POOLED_ISO_BUFFERS: usize = 32;
+const MAX_POOLED_ISO_COMPLETED: usize = 32;
+const MAX_POOLED_SCRATCH: usize = 8;
+const MAX_POOLED_BUF_BYTES: usize = 512 * 1024;
+
+struct PooledRawTransfer {
+    raw: *mut rusb::ffi::libusb_transfer,
+    cap_packets: usize,
+}
+
+// SAFETY: `PooledRawTransfer` holds an idle, unsubmitted `libusb_transfer` exclusively owned by the
+// pool; nothing aliases or accesses it concurrently while parked in `IsoTransferPool`.
+unsafe impl Send for PooledRawTransfer {}
+
+impl Drop for PooledRawTransfer {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: idle pooled transfer with no in-flight kernel/libusb reference.
+            unsafe { rusb::ffi::libusb_free_transfer(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Bounded per-device pool of reusable isochronous libusb transfers, payload buffers, and
+/// per-packet completion scratch vectors.
+#[derive(Default)]
+pub(crate) struct IsoTransferPool {
+    raw: Vec<PooledRawTransfer>,
+    buffers: Vec<Vec<u8>>,
+    completed: Vec<Vec<CompletedPacket>>,
+}
+
+impl IsoTransferPool {
+    pub(crate) fn take_raw(
+        &mut self,
+        min_packets: usize,
+    ) -> Option<(*mut rusb::ffi::libusb_transfer, usize)> {
+        if let Some(idx) = self.raw.iter().rposition(|slot| slot.cap_packets >= min_packets) {
+            let mut slot = self.raw.swap_remove(idx);
+            let raw = slot.raw;
+            let cap = slot.cap_packets;
+            slot.raw = std::ptr::null_mut();
+            return Some((raw, cap));
+        }
+        // SAFETY: caller guarantees `1..=MAX_ISO_PACKETS` fits `c_int`.
+        let raw = unsafe { rusb::ffi::libusb_alloc_transfer(min_packets as c_int) };
+        if raw.is_null() {
+            None
+        } else {
+            Some((raw, min_packets))
+        }
+    }
+
+    pub(crate) fn put_raw(&mut self, raw: *mut rusb::ffi::libusb_transfer, cap_packets: usize) {
+        if raw.is_null() {
+            return;
+        }
+        if cap_packets > 0 && self.raw.len() < MAX_POOLED_ISO_RAW {
+            self.raw.push(PooledRawTransfer { raw, cap_packets });
+        } else {
+            // SAFETY: unpooled surplus or non-iso transfer is freed immediately.
+            unsafe { rusb::ffi::libusb_free_transfer(raw) };
+        }
+    }
+
+    pub(crate) fn take_buffer(
+        &mut self,
+        direction: Direction,
+        total: usize,
+        out_data: &[u8],
+    ) -> Vec<u8> {
+        let mut buf = self
+            .buffers
+            .iter()
+            .rposition(|b| b.capacity() >= total)
+            .map(|idx| self.buffers.swap_remove(idx))
+            .or_else(|| self.buffers.pop())
+            .unwrap_or_default();
+        buf.clear();
+        match direction {
+            Direction::In => buf.resize(total, 0),
+            Direction::Out => buf.extend_from_slice(&out_data[..total]),
+        }
+        buf
+    }
+
+    pub(crate) fn put_buffer(&mut self, mut buf: Vec<u8>) {
+        if self.buffers.len() < MAX_POOLED_ISO_BUFFERS && buf.capacity() <= MAX_POOLED_BUF_BYTES {
+            buf.clear();
+            self.buffers.push(buf);
+        }
+    }
+
+    pub(crate) fn take_completed(&mut self, min_packets: usize) -> Vec<CompletedPacket> {
+        let mut completed = self
+            .completed
+            .iter()
+            .rposition(|c| c.capacity() >= min_packets)
+            .map(|idx| self.completed.swap_remove(idx))
+            .unwrap_or_else(|| Vec::with_capacity(min_packets));
+        completed.clear();
+        completed
+    }
+
+    pub(crate) fn put_completed(&mut self, mut completed: Vec<CompletedPacket>) {
+        if self.completed.len() < MAX_POOLED_ISO_COMPLETED
+            && completed.capacity() <= MAX_ISO_PACKETS
+        {
+            completed.clear();
+            self.completed.push(completed);
+        }
+    }
+}
+
+struct IsoScratch {
+    buffer: Vec<u8>,
+    done: Box<AtomicI32>,
+    completed: Vec<CompletedPacket>,
+}
+
+fn scratch_pool() -> MutexGuard<'static, Vec<IsoScratch>> {
+    static POOL: OnceLock<Mutex<Vec<IsoScratch>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn take_scratch(total: usize, packets: usize) -> IsoScratch {
+    let mut pool = scratch_pool();
+    let mut scratch = pool
+        .iter()
+        .rposition(|s| s.buffer.capacity() >= total && s.completed.capacity() >= packets)
+        .map(|idx| pool.swap_remove(idx))
+        .or_else(|| pool.pop())
+        .unwrap_or_else(|| IsoScratch {
+            buffer: Vec::with_capacity(total),
+            done: Box::new(AtomicI32::new(0)),
+            completed: Vec::with_capacity(packets),
+        });
+    drop(pool);
+    scratch.done.store(0, Ordering::Release);
+    scratch.buffer.clear();
+    scratch.completed.clear();
+    scratch
+}
+
+fn put_scratch(mut scratch: IsoScratch) {
+    if scratch.buffer.capacity() > MAX_POOLED_BUF_BYTES
+        || scratch.completed.capacity() > MAX_ISO_PACKETS
+    {
+        return;
+    }
+    scratch.buffer.clear();
+    scratch.completed.clear();
+    let mut pool = scratch_pool();
+    if pool.len() < MAX_POOLED_SCRATCH {
+        pool.push(scratch);
+    }
+}
 
 /// Outcome of one completed isochronous packet inside a contiguous transfer buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,21 +340,25 @@ pub fn libusb_iso_transfer(
         Ok(total) => total,
         Err(status) => return Reply::failed(status),
     };
-    let mut buffer = match transfer.direction {
-        Direction::In => vec![0u8; total],
-        Direction::Out => transfer.data[..total].to_vec(),
-    };
     let count = transfer.iso.len();
-    // SAFETY: `count` is in 1..=MAX_ISO_PACKETS; `raw` is freed before `buffer` and `done` drop.
+    let mut scratch = take_scratch(total, count);
+    match transfer.direction {
+        Direction::In => scratch.buffer.resize(total, 0),
+        Direction::Out => scratch.buffer.extend_from_slice(&transfer.data[..total]),
+    }
+    // SAFETY: `count` is in 1..=MAX_ISO_PACKETS; `raw` is freed before `scratch` drops or returns.
     let raw = unsafe { rusb::ffi::libusb_alloc_transfer(count as c_int) };
     if raw.is_null() {
+        put_scratch(scratch);
         return Reply::failed(wire::EPROTO);
     }
-    let done = Box::new(AtomicI32::new(0));
-    let done_ptr = (&*done as *const AtomicI32).cast_mut().cast::<c_void>();
+    let done_ptr = (&*scratch.done as *const AtomicI32)
+        .cast_mut()
+        .cast::<c_void>();
 
-    // SAFETY: `raw` was freshly allocated with `count` iso packet descriptors, `buffer` stays
-    // alive and unmoved until after `libusb_free_transfer(raw)`, and `done` is heap-pinned.
+    // SAFETY: `raw` was freshly allocated with `count` iso packet descriptors, `scratch.buffer`
+    // stays alive and unmoved until after `libusb_free_transfer(raw)`, and `scratch.done` is
+    // heap-pinned inside `Box<AtomicI32>`.
     unsafe {
         (*raw).dev_handle = handle.as_raw();
         (*raw).flags = 0;
@@ -199,7 +366,7 @@ pub fn libusb_iso_transfer(
         (*raw).transfer_type = LIBUSB_TRANSFER_TYPE_ISOCHRONOUS;
         (*raw).timeout = ISO_TIMEOUT_MS;
         (*raw).length = total as c_int;
-        (*raw).buffer = buffer.as_mut_ptr();
+        (*raw).buffer = scratch.buffer.as_mut_ptr();
         (*raw).num_iso_packets = count as c_int;
         (*raw).callback = on_iso_complete;
         (*raw).user_data = done_ptr;
@@ -217,6 +384,7 @@ pub fn libusb_iso_transfer(
     if submit < 0 {
         // SAFETY: submission failed synchronously; libusb does not hold `raw`.
         unsafe { rusb::ffi::libusb_free_transfer(raw) };
+        put_scratch(scratch);
         if submit == LIBUSB_ERROR_NOT_SUPPORTED && !warned_unsupported.swap(true, Ordering::SeqCst) {
             eprintln!("nightjar: USB {busid}: libusb reported isochronous transfers unsupported on this driver");
         }
@@ -224,25 +392,24 @@ pub fn libusb_iso_transfer(
     }
 
     let mut cancel_sent = false;
-    while done.load(Ordering::Acquire) == 0 {
+    while scratch.done.load(Ordering::Acquire) == 0 {
         if !cancel_sent && (cancelled.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst)) {
             cancel_sent = true;
             // SAFETY: `raw` is in flight; libusb ignores cancel if completion raced ahead.
             let _ = unsafe { rusb::ffi::libusb_cancel_transfer(raw) };
         }
-        pump_events(handle, &done);
+        pump_events(handle, &scratch.done);
     }
 
     // SAFETY: `on_iso_complete` has executed (Acquire pairs with callback's Release), so libusb
-    // will not touch `raw` or `buffer` again.
-    let (overall, completed) = unsafe {
+    // will not touch `raw`, `scratch.buffer`, or `scratch.done` again.
+    let overall = unsafe {
         let overall = (*raw).status;
         let descs = (*raw).iso_packet_desc.as_ptr();
-        let mut completed = Vec::with_capacity(count);
         let mut offset = 0usize;
         for (i, packet) in transfer.iso.iter().enumerate() {
             let desc = &*descs.add(i);
-            completed.push(CompletedPacket {
+            scratch.completed.push(CompletedPacket {
                 offset,
                 actual_length: desc.actual_length,
                 status: libusb_transfer_status(desc.status),
@@ -250,14 +417,90 @@ pub fn libusb_iso_transfer(
             offset += packet.length as usize;
         }
         rusb::ffi::libusb_free_transfer(raw);
-        (overall, completed)
+        overall
     };
 
-    if cancel_sent || overall == LIBUSB_TRANSFER_CANCELLED {
-        return Reply::failed(wire::ECONNRESET);
+    let reply = if cancel_sent || overall == LIBUSB_TRANSFER_CANCELLED {
+        Reply::failed(wire::ECONNRESET)
+    } else if overall != LIBUSB_TRANSFER_COMPLETED {
+        Reply::failed(libusb_transfer_status(overall))
+    } else {
+        pack_iso_reply(
+            transfer.direction,
+            transfer.length,
+            &transfer.iso,
+            &scratch.completed,
+            &scratch.buffer,
+        )
+    };
+    put_scratch(scratch);
+    reply
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use nightjar_core::usb::Direction;
+
+    use super::{put_scratch, take_scratch, CompletedPacket, IsoTransferPool};
+
+    #[test]
+    fn iso_transfer_pool_reuses_raw_buffers_and_completed_scratch() {
+        let mut pool = IsoTransferPool::default();
+
+        let (raw1, cap1) = pool.take_raw(8).expect("allocates 8 iso descriptors");
+        assert!(!raw1.is_null());
+        assert_eq!(cap1, 8);
+        pool.put_raw(raw1, cap1);
+
+        let (raw2, cap2) = pool.take_raw(4).expect("reuses >=4 packet slot");
+        assert_eq!(raw2, raw1);
+        assert_eq!(cap2, 8);
+
+        let (raw3, cap3) = pool.take_raw(16).expect("allocates larger 16 packet slot when empty");
+        assert_eq!(cap3, 16);
+        pool.put_raw(raw2, cap2);
+        pool.put_raw(raw3, cap3);
+
+        let (raw4, cap4) = pool.take_raw(12).expect("selects slot with >=12 capacity");
+        assert_eq!(raw4, raw3);
+        assert_eq!(cap4, 16);
+        pool.put_raw(raw4, cap4);
+
+        let buf1 = pool.take_buffer(Direction::In, 4096, &[]);
+        assert_eq!(buf1.len(), 4096);
+        let ptr1 = buf1.as_ptr();
+        let cap_b1 = buf1.capacity();
+        pool.put_buffer(buf1);
+
+        let out_payload = vec![0xA5u8; 2048];
+        let buf2 = pool.take_buffer(Direction::Out, 2048, &out_payload);
+        assert_eq!(buf2.len(), 2048);
+        assert_eq!(buf2.as_ptr(), ptr1);
+        assert_eq!(buf2.capacity(), cap_b1);
+        assert_eq!(&buf2[..], &out_payload[..]);
+        pool.put_buffer(buf2);
+
+        let mut comp1 = pool.take_completed(8);
+        let comp_ptr1 = comp1.as_ptr();
+        let comp_cap1 = comp1.capacity();
+        comp1.push(CompletedPacket {
+            offset: 0,
+            actual_length: 64,
+            status: 0,
+        });
+        pool.put_completed(comp1);
+
+        let comp2 = pool.take_completed(4);
+        assert!(comp2.is_empty());
+        assert_eq!(comp2.as_ptr(), comp_ptr1);
+        assert_eq!(comp2.capacity(), comp_cap1);
+        pool.put_completed(comp2);
+
+        let s1 = take_scratch(1024, 4);
+        let s_done_ptr = &*s1.done as *const _;
+        put_scratch(s1);
+        let s2 = take_scratch(512, 4);
+        assert_eq!(&*s2.done as *const _, s_done_ptr);
+        put_scratch(s2);
     }
-    if overall != LIBUSB_TRANSFER_COMPLETED {
-        return Reply::failed(libusb_transfer_status(overall));
-    }
-    pack_iso_reply(transfer.direction, transfer.length, &transfer.iso, &completed, &buffer)
 }

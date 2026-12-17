@@ -187,6 +187,9 @@ impl Streaming {
             true,
             crate::sdl::video_driver() == "wayland",
             crate::handheld::gamescope(),
+        ) && !super::wl_scanout::vrr_tearing(
+            settings.vrr_tear_free,
+            super::wl_scanout::env_on(super::wl_scanout::VRR_TEARING_ENV),
         );
         #[cfg(not(target_os = "linux"))]
         let keeps_mailbox = false;
@@ -199,7 +202,7 @@ impl Streaming {
         );
         let sync_env = std::env::var("NIGHTJAR_VRR_SYNC").ok();
         let vrr_sync = if connecting.plan.vrr {
-            present::VrrSync::choose(sync_env.as_deref(), true, cfg!(windows))
+            present::VrrSync::choose(sync_env.as_deref(), settings.vrr_tear_free, cfg!(windows))
         } else {
             present::VrrSync::Off
         };
@@ -278,6 +281,12 @@ impl Streaming {
             }),
             Instant::now(),
         );
+        let color_lut = lut::StreamLut::new(
+            connecting.plan.color_lut_store.clone(),
+            connecting.plan.lut_assets_dir.clone(),
+            connecting.plan.display_id.clone(),
+            connecting.plan.display_name.clone(),
+        );
         let mut streaming = Self {
             usb,
             usb_refused,
@@ -302,15 +311,15 @@ impl Streaming {
                 .with_host_frame_times(false),
             texture: VideoTexture::new(connecting.settings.upscaling == config::Upscaling::Bilinear, hdr_stream),
             upscaler: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             metalfx: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             metalfx_blocked: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             macos_display_link: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             macos_display_link_probed: false,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             _macos_activity: macos_activity::LatencyActivity::begin(),
             #[cfg(windows)]
             enhancer: None,
@@ -328,6 +337,7 @@ impl Streaming {
             #[cfg(target_os = "linux")]
             phase_first_miss_us: None,
             phase: phase::Phase::default(),
+            phase_reported: false,
             race_probe: None,
             // The sync interval as `App::begin_stream` set it.
             vrr: vrr_pacing,
@@ -356,7 +366,7 @@ impl Streaming {
             scan_waits: (0, 0),
             scan_tally: scan_sync::Tally::default(),
             scan_query: scan_sync::DrawQuery::new(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             last_output_size: (0, 0),
             scan_settles: env_flag("NIGHTJAR_VRR_SETTLE") != Some(false),
             keeper: None,
@@ -382,6 +392,7 @@ impl Streaming {
             pipeline_rates: None,
             // A PC that set up no microphone gives Microphone only nothing to do.
             exit: mic_refused.then(|| Exit::Ended(Some(trf(MSG_MIC_NOT_ACCEPTED, &[&facts_host])))),
+            render_device_lost: false,
             toast: None,
             network_lost: false,
             network_moved: false,
@@ -396,7 +407,7 @@ impl Streaming {
             cursor_warning: false,
             text_field: text_field::TextField::default(),
             ime_guard: ime_guard::StreamImeGuard::default(),
-            keyboard_layout: None,
+            keyboard_layout: text_field::KeyboardLayoutState::default(),
             clipboard_busy: false,
             clipboard_sync: None,
             clipboard_async_tx: None,
@@ -404,6 +415,8 @@ impl Streaming {
             last_command: None,
             audio_status: ([0; 16], Instant::now() - Duration::from_secs(1)),
             controller_mouse_active: false,
+            controller_mouse_next_tick: None,
+            session_locked: false,
             guide_menu: false,
             guide_waiting: false,
             host_audio: Default::default(),
@@ -436,6 +449,7 @@ impl Streaming {
             mode_before: None,
             stream_sizes: render::StreamSizes::new((i32::from(mode.width), i32::from(mode.height))),
             display_change: None,
+            panel_size: (connecting.plan.display.width, connecting.plan.display.height),
             last_arrival: None,
             taken_frames: VecDeque::new(),
             jitter_ms: -1.0,
@@ -478,6 +492,7 @@ impl Streaming {
             last_probe: Instant::now(),
             window: Window::default(),
             last_counters: (0, 0, 0, 0, 0, 0, 0),
+            last_decode_samples: 0,
             last_video_bytes: 0,
             last_wire_bytes: 0,
             last_audio_bytes: 0,
@@ -494,6 +509,7 @@ impl Streaming {
             hdr_output: hdr_stream.then(|| HdrOutput::new(true)),
             timings: VecDeque::new(),
             frame_warp: warp_presenter,
+            lut: color_lut,
         };
         streaming.report_keyboard_layout();
         streaming.query_quick_suspend();
@@ -563,12 +579,12 @@ impl Streaming {
         self.taken_frames.clear();
         clear_shared_pictures(&self.shared);
         self.upscaler = None;
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             self.metalfx = None;
             self._macos_activity = None;
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let ui_win = crate::ios_bridge::uikit_window(window);
             crate::ios_bridge::stop_haptics();
@@ -580,6 +596,7 @@ impl Streaming {
         {
             self.enhancer = None;
         }
+        self.lut.destroy();
         self.texture.destroy();
         if self.facts.format & VIDEO_FORMAT_MASK_PYROWAVE != 0 {
             eprintln!("nightjar: decoder {}", lock(&self.shared.decoder_name));
@@ -663,14 +680,14 @@ impl Streaming {
         let session = self.session;
         (
             self.host_abr_stop.take(),
-            spawn_background(move || session.stop()),
+            reap_session(session),
         )
     }
 
     /// Advances mobile touch momentum, Audio-to-Haptics DSP -> CoreHaptics, CoreMotion gyro
     /// fallback, Apple Pencil double-taps, and CoreAudio route-change detection.
     pub fn tick_mobile(&mut self, window: *mut SDL_Window, pads: &mut Gamepads) {
-        if !cfg!(target_os = "ios") {
+        if !cfg!(any(target_os = "ios", target_os = "tvos")) {
             return;
         }
         let now_ms = self.started.elapsed().as_millis() as u64;
@@ -755,7 +772,8 @@ impl Streaming {
     /// IDR keyframe when iOS returns to the foreground.
     pub fn resume_from_foreground(&mut self, window: *mut SDL_Window) {
         self.shared.background_muted.store(false, Ordering::Relaxed);
-        #[cfg(target_os = "ios")]
+        self.mobile.resumed_at = Some(Instant::now());
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let with_mic = self.settings.microphone
                 && !self.microphone_muted
@@ -775,6 +793,7 @@ impl Streaming {
             crate::ios_bridge::set_device_motion_enabled(true);
         }
         crate::ios_bridge::request_orientation(ui_window, self.settings.stream_orientation);
+        self.mobile.turn_lock.forget();
         self.session.request_idr_frame();
         self.needs_redraw = true;
     }
@@ -803,6 +822,7 @@ mod pipeline_finish_cleanup_tests {
             hold_us: 0,
             late: false,
             uploaded: false,
+            phase_sampled: false,
         });
 
         clear_shared_pictures(&shared);

@@ -33,6 +33,13 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
+# Only the TV package trades extra link time for size. Android release builds
+# need their native symbols for Google Play crash reports.
+[profile.webos]
+inherits = "release"
+lto = "fat"
+strip = "symbols"
+
 # Fast local debug APK profile (-PrustProfile=android-dev): optimized enough for smooth streaming
 # without thin-LTO / single-CGU link times. Release APKs stay on [profile.release].
 [profile.android-dev]
@@ -111,4 +118,9 @@ opt-level = 2
 [profile.dev.package.sonora-ns]
 opt-level = 2
 [profile.dev.package.sonora-simd]
+opt-level = 2
+
+# Optimize the desktop UI crate in dev/test (while keeping debug assertions) so regular
+# builds, unit tests, and ignored CPU screenshot tests share one compiled profile.
+[profile.dev.package.nightjar-desktop-ui]
 opt-level = 2

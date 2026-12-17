@@ -25,8 +25,12 @@ pub struct Pad {
     pub(super) raw_buttons: u32,
     pub(super) raw_axes: [i16; 6],
     /// USB vendor and product SDL reports (0 when it has none), sent as the controller's
-    /// identity before its arrival.
+    /// identity before its arrival. On SteamOS with `virtualgamepadinfo.txt`, Steam Virtual
+    /// Gamepad reports the physical device's VID/PID here rather than `28de:11ff`.
     pub(super) usb_id: (u16, u16),
+    /// True when SDL's underlying joystick GUID identifies this pad as Steam Input's virtual
+    /// gamepad (`28de:11ff`), even when `virtualgamepadinfo.txt` rewrites `usb_id`.
+    pub(super) steam_virtual: bool,
     /// The Switch 2 controllers' C button (SDL's Misc 2) is down. It sits outside the button
     /// mapping and goes as `button::C`, which only a host that takes controller identities
     /// gets (its flag is a Steam Controller's left grip touch, nightjar#125).
@@ -181,6 +185,12 @@ impl Pad {
             ls: self.ls,
             rs: self.rs,
         }
+    }
+
+    /// Whether this controller is Steam Input's virtual gamepad (`28de:11ff`), including when
+    /// `virtualgamepadinfo.txt` rewrites [`Self::usb_id`] to the physical controller's VID/PID.
+    pub(super) fn is_steam_virtual(&self) -> bool {
+        self.steam_virtual || super::is_steam_virtual_gamepad(self.usb_id.0, self.usb_id.1)
     }
 
     pub(super) fn has_deck_imu(&self) -> bool {

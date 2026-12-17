@@ -21,10 +21,16 @@ impl PlanesPass {
         if state.is_null() {
             return Err("no picture's planes to draw".into());
         }
+        let key = state as usize;
+        let bits = UniformsBits::of(uniforms);
+        if self.last_uniforms.get(&key) == Some(&bits) {
+            return Ok(());
+        }
         // SAFETY: `state` is a live SDL_GPURenderState on the calling thread and `uniforms` is valid.
         if !unsafe { SDL_SetGPURenderStateFragmentUniforms(state, 0, (uniforms as *const Uniforms).cast(), std::mem::size_of::<Uniforms>() as u32) } {
             return Err(format!("the plane constants cannot be set: {}", crate::sdl::error()));
         }
+        self.last_uniforms.insert(key, bits);
         Ok(())
     }
 
@@ -162,6 +168,40 @@ pub struct Uniforms {
     pub warp_lens: [f32; 4],
     /// Its edge fill and HUD probe (`WarpDraw::v2_row`), read only beside a row that shifts.
     pub warp_v2: [f32; 4],
+}
+
+/// Bitwise snapshot of [`Uniforms`] used to skip redundant `SDL_SetGPURenderStateFragmentUniforms`
+/// calls when constants are unchanged across frames (avoids float NaN/`-0.0` pitfalls without
+/// unsafe padding casts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UniformsBits {
+    parameters: [u32; 8],
+    destination: [u32; 4],
+    picture: [u32; 4],
+    output_scale: u32,
+    tonemap: [u32; 2],
+    unused: u32,
+    encoding: [u32; 4],
+    warp: [u32; 4],
+    warp_lens: [u32; 4],
+    warp_v2: [u32; 4],
+}
+
+impl UniformsBits {
+    pub(super) fn of(u: &Uniforms) -> Self {
+        Self {
+            parameters: u.parameters,
+            destination: u.destination.map(f32::to_bits),
+            picture: u.picture.map(f32::to_bits),
+            output_scale: u.output_scale.to_bits(),
+            tonemap: u.tonemap.map(f32::to_bits),
+            unused: u.unused.to_bits(),
+            encoding: u.encoding.map(f32::to_bits),
+            warp: u.warp.map(f32::to_bits),
+            warp_lens: u.warp_lens.map(f32::to_bits),
+            warp_v2: u.warp_v2.map(f32::to_bits),
+        }
+    }
 }
 
 /// The shader's flag for a draw straight into the target rectangle.

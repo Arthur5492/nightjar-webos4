@@ -155,6 +155,13 @@ impl Peer {
 /// Each open tunnel by its path tag, with the device session it was opened for.
 type Tunnels = HashMap<[u8; 8], ([u8; 16], Tunnel)>;
 
+/// A host tunnel's inner source address (the peer address our own services see) mapped to its
+/// tunnel for read-mostly outer-peer/family queries.
+struct OuterRoute {
+    inner_ip: IpAddr,
+    tunnel: Tunnel,
+}
+
 /// Why a device's path did not start, by its tag: (device name, words, when).
 type PathErrors = HashMap<[u8; 8], (String, String, Millis)>;
 
@@ -171,6 +178,11 @@ struct Shared {
     /// Incremented under `tunnels.write()` on every mutation so the single receive thread
     /// caches active tunnels without locking `tunnels` or cloning `Arc`s on the media hot path.
     tunnels_version: AtomicU64,
+    /// Read-mostly inner-IP -> tunnel snapshot for the host's outer peer/family queries.
+    /// Replaced only when the tunnel set changes, never touched on steady-state media.
+    outer_routes: RwLock<Vec<OuterRoute>>,
+    /// Monotonic revision for outer peer connect/roam/disconnect and tunnel replacement/removal.
+    outer_route_revision: Arc<AtomicU64>,
     /// Snapshot of active tunnels used by the single `Node` receive thread (zero contention on
     /// steady-state media) and cleared directly on close/prune/stop so no `Arc` cycle can form
     /// through `Node`'s handler and closed tunnels drop immediately.
@@ -217,6 +229,12 @@ impl ReceiveCache {
     }
 }
 
+enum ExistingDispatch {
+    Handled,
+    MarkEnded { session: [u8; 16], epoch: u64 },
+    Punch { replacing: Option<u64> },
+}
+
 #[derive(Clone)]
 pub struct HostService {
     shared: Arc<Shared>,
@@ -232,6 +250,8 @@ impl HostService {
             devices: Mutex::new(Vec::new()),
             tunnels: RwLock::new(HashMap::new()),
             tunnels_version: AtomicU64::new(0),
+            outer_routes: RwLock::new(Vec::new()),
+            outer_route_revision: Arc::new(AtomicU64::new(0)),
             receive_cache: Mutex::new(ReceiveCache::default()),
             status: Mutex::new(Status::default()),
             path_errors: Mutex::new(HashMap::new()),
@@ -305,6 +325,7 @@ impl HostService {
             });
             if !ended_closed.is_empty() {
                 self.shared.tunnels_version.fetch_add(1, Ordering::Release);
+                self.refresh_outer_routes(&tunnels);
             }
         }
         let cleared = !ended_closed.is_empty();
@@ -313,6 +334,69 @@ impl HostService {
         }
         if cleared {
             self.clear_receive_cache();
+        }
+    }
+
+    /// The connected outer peer address of the host tunnel whose inner source address is
+    /// `inner_ip` (canonicalized), or None when no connected tunnel uses that inner address.
+    /// Locks only the read-mostly route snapshot, never `status()` or any tunnel state lock.
+    pub fn outer_peer_for_inner_ip(&self, inner_ip: IpAddr) -> Option<SocketAddr> {
+        let inner_ip = inner_ip.to_canonical();
+        let tunnel = {
+            let routes = self.shared.outer_routes.read().unwrap();
+            routes
+                .iter()
+                .find(|route| route.inner_ip == inner_ip)
+                .map(|route| route.tunnel.clone())
+        };
+        tunnel.and_then(|tunnel| tunnel.outer_peer())
+    }
+
+    /// Whether the outer peer for `inner_ip` is IPv6: `Some(true)` for IPv6, `Some(false)` for
+    /// IPv4, `None` when no connected tunnel uses that inner address. Lock-free family snapshot.
+    pub fn outer_is_ipv6_for_inner_ip(&self, inner_ip: IpAddr) -> Option<bool> {
+        let inner_ip = inner_ip.to_canonical();
+        let tunnel = {
+            let routes = self.shared.outer_routes.read().unwrap();
+            routes
+                .iter()
+                .find(|route| route.inner_ip == inner_ip)
+                .map(|route| route.tunnel.clone())
+        };
+        tunnel.and_then(|tunnel| tunnel.outer_is_ipv6())
+    }
+
+    /// Monotonic revision of outer routes and outer peers: connect, roam, disconnect and tunnel
+    /// replacement/removal all advance it. Read-mostly cache invalidation token.
+    pub fn outer_route_revision(&self) -> u64 {
+        self.shared.outer_route_revision.load(Ordering::Acquire)
+    }
+
+    /// Rebuilds the read-mostly inner-IP route snapshot under the tunnels lock. Allocation only
+    /// happens here on tunnel add/remove, never on query or packet paths.
+    fn refresh_outer_routes(&self, tunnels: &Tunnels) {
+        let mut routes: Vec<OuterRoute> = Vec::with_capacity(tunnels.len());
+        for (_, tunnel) in tunnels.values() {
+            if tunnel.is_closed() {
+                continue;
+            }
+            if let Some(inner_ip) = tunnel.host_source() {
+                routes.push(OuterRoute {
+                    inner_ip,
+                    tunnel: tunnel.clone(),
+                });
+            }
+        }
+        routes.sort_by_key(|route| route.inner_ip);
+        {
+            let mut guard = self.shared.outer_routes.write().unwrap();
+            *guard = routes;
+            // Publish the new revision only while still under the write guard and after the
+            // replacement table is installed, so a reader that sees the new revision cannot
+            // observe the old route snapshot.
+            self.shared
+                .outer_route_revision
+                .fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -383,6 +467,7 @@ impl HostService {
             let drained: Vec<_> = tunnels.drain().collect();
             if !drained.is_empty() {
                 self.shared.tunnels_version.fetch_add(1, Ordering::Release);
+                self.refresh_outer_routes(&tunnels);
             }
             drained
         };
@@ -431,7 +516,9 @@ impl HostService {
             .ended
             .lock()
             .unwrap()
-            .insert((tag, client), expires);
+            .entry((tag, client))
+            .and_modify(|existing| *existing = (*existing).max(expires))
+            .or_insert(expires);
     }
 
     fn is_ended(&self, tag: [u8; 8], client: [u8; 16]) -> bool {
@@ -484,13 +571,14 @@ impl HostService {
             ports: self.shared.config.ports,
             device: peer.device.id.clone(),
         };
-        let tunnel = match Tunnel::start(
+        let tunnel = match Tunnel::start_with_revision(
             self.shared.node.clone(),
             Role::Host,
             keys,
             client,
             candidates.clone(),
             bridge,
+            Some(self.shared.outer_route_revision.clone()),
         ) {
             Ok(tunnel) => tunnel,
             Err(error) => {
@@ -532,8 +620,17 @@ impl HostService {
             self.waits(peer);
             return None;
         }
+        if let Some((_, existing)) = tunnels.get(&peer.tag)
+            && !existing.is_closed()
+            && epoch <= existing.epoch()
+        {
+            drop(tunnels);
+            tunnel.close("a newer session already started");
+            return None;
+        }
         let old = tunnels.insert(peer.tag, (client, tunnel.clone()));
         self.shared.tunnels_version.fetch_add(1, Ordering::Release);
+        self.refresh_outer_routes(&tunnels);
         drop(tunnels);
         if let Some((old_session, old)) = old {
             self.clear_receive_cache();
@@ -544,6 +641,30 @@ impl HostService {
         Some(tunnel)
     }
 
+    fn classify_existing(
+        session: &[u8; 16],
+        tunnel: &Tunnel,
+        punch_session: Option<[u8; 16]>,
+        datagram: &mut [u8],
+        from: SocketAddr,
+    ) -> ExistingDispatch {
+        if !tunnel.is_closed() && punch_session.is_none_or(|punched| punched == *session) {
+            tunnel.receive(datagram, from);
+            return ExistingDispatch::Handled;
+        }
+        if tunnel.is_closed() && punch_session == Some(*session) {
+            return ExistingDispatch::MarkEnded {
+                session: *session,
+                epoch: tunnel.epoch(),
+            };
+        }
+        // Protect every active tunnel (both `State::Punching` and `State::Connected`) from being
+        // clobbered by older, stale, or unstamped punches.
+        ExistingDispatch::Punch {
+            replacing: (!tunnel.is_closed()).then(|| tunnel.epoch()),
+        }
+    }
+
     /// Hot-path datagram dispatch using the receive thread's versioned tunnel snapshot so
     /// media packets avoid locking `tunnels` or cloning `Arc<Tunnel>` on every packet.
     fn receive_cached(&self, datagram: &mut [u8], from: SocketAddr) {
@@ -551,28 +672,25 @@ impl HostService {
             return;
         };
         let punch_session = wire::punch_session(datagram);
-        let mut replacing: Option<u64> = None;
-        {
+        let dispatch = {
             let mut cache = self.shared.receive_cache.lock().unwrap();
             cache.refresh(&self.shared);
-            if let Some((session, tunnel)) = cache.find(&tag) {
-                if !tunnel.is_closed() && punch_session.is_none_or(|punched| punched == *session) {
-                    tunnel.receive(datagram, from);
-                    return;
-                }
-                if tunnel.is_closed() && punch_session == Some(*session) {
-                    let session = *session;
-                    let epoch = tunnel.epoch();
-                    drop(cache);
-                    self.mark_ended(tag, session, epoch);
-                    return;
-                }
-                if !tunnel.is_closed() && matches!(tunnel.state(), State::Connected(_)) {
-                    replacing = Some(tunnel.epoch());
-                }
+            cache.find(&tag).map(|(session, tunnel)| {
+                Self::classify_existing(session, tunnel, punch_session, datagram, from)
+            })
+        };
+        match dispatch {
+            Some(ExistingDispatch::Handled) => {}
+            Some(ExistingDispatch::MarkEnded { session, epoch }) => {
+                self.mark_ended(tag, session, epoch);
+            }
+            Some(ExistingDispatch::Punch { replacing }) => {
+                self.receive_punch(tag, punch_session, replacing, datagram, from);
+            }
+            None => {
+                self.receive_punch(tag, punch_session, None, datagram, from);
             }
         }
-        self.receive_punch(tag, punch_session, replacing, datagram, from);
     }
 
     /// Takes a datagram for a path; an open path decrypts it in place.
@@ -582,8 +700,6 @@ impl HostService {
             return;
         };
         let punch_session = wire::punch_session(datagram);
-        // Set when this punch would replace a connected path: when that path's session began.
-        let mut replacing: Option<u64> = None;
         // The map is read-locked only for the lookup, never through the tunnel's handling: a
         // writer (a path starting or ending) then waits for a hash lookup, not for the slowest
         // datagram in flight, and every datagram behind it does not wait for that writer.
@@ -594,23 +710,21 @@ impl HostService {
             .unwrap()
             .get(&tag)
             .map(|(session, tunnel)| (*session, tunnel.clone()));
-        if let Some((session, tunnel)) = &existing {
-            if !tunnel.is_closed() && punch_session.is_none_or(|punched| punched == *session) {
-                tunnel.receive(datagram, from);
-                return;
+        let dispatch = existing.as_ref().map(|(session, tunnel)| {
+            Self::classify_existing(session, tunnel, punch_session, datagram, from)
+        });
+        match dispatch {
+            Some(ExistingDispatch::Handled) => {}
+            Some(ExistingDispatch::MarkEnded { session, epoch }) => {
+                self.mark_ended(tag, session, epoch);
             }
-            if tunnel.is_closed() && punch_session == Some(*session) {
-                self.mark_ended(tag, *session, tunnel.epoch());
-                return;
+            Some(ExistingDispatch::Punch { replacing }) => {
+                self.receive_punch(tag, punch_session, replacing, datagram, from);
             }
-            // A new session replaces a connected path only once the old one is gone, or by a
-            // punch that proves its device started again (below): an old punch replayed by
-            // someone on the way can't break a working stream.
-            if !tunnel.is_closed() && matches!(tunnel.state(), State::Connected(_)) {
-                replacing = Some(tunnel.epoch());
+            None => {
+                self.receive_punch(tag, punch_session, None, datagram, from);
             }
         }
-        self.receive_punch(tag, punch_session, replacing, datagram, from);
     }
 
     fn receive_punch(
@@ -638,19 +752,27 @@ impl HostService {
         let Some(opened) = wire::Opener::new(&keys.client_to_host, keys.tag).open(datagram) else {
             return;
         };
-        // The device's clock, from a punch of a device that sends it.
-        let stamp = (opened.kind == wire::Kind::Punch)
-            .then(|| wire::punch_time(&opened.payload))
-            .flatten();
+        if opened.kind != wire::Kind::Punch {
+            return;
+        }
+        // The device's clock, from a punch of a device that sends it. Stamped punches must be
+        // fresh unconditionally (even when `replacing` is `None`), or a captured punch could be
+        // replayed after `ended` expires to spawn ghost tunnels or abort an active handshake.
+        let stamp = wire::punch_time(&opened.payload);
+        if !opened.payload.is_empty() && stamp.is_none() {
+            return;
+        }
+        if let Some(time) = stamp
+            && unix_now().abs_diff(time) > record::CLIENT_FRESH_SECONDS
+        {
+            return;
+        }
         if let Some(current) = replacing {
-            // A connected path whose device started again is replaced at once, without waiting
-            // for the old one to time out. Only a punch sealed with this device's keys, sent
-            // lately and after the old session began, counts: a captured older punch cannot
-            // break a working stream, and one from the current session is no replay of another.
-            let fresh = stamp.is_some_and(|time| {
-                time > current && unix_now().abs_diff(time) <= record::CLIENT_FRESH_SECONDS
-            });
-            if !fresh {
+            // An active path whose device started again is replaced at once, without waiting
+            // for the old one to time out. Only a fresh punch sealed with this device's keys
+            // and sent after the active session began counts: a captured older or unstamped
+            // punch cannot break an in-progress handshake or working stream.
+            if !stamp.is_some_and(|time| time > current) {
                 return;
             }
         }

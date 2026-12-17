@@ -117,9 +117,31 @@ impl DiscoveryState {
 
     /// Records that `candidate` answered a probe, replacing any earlier answered entry with
     /// the same `name` so moving back to an earlier address is probed again.
-    pub fn mark_answered(&mut self, candidate: CandidateKey) {
+    pub fn mark_answered(&mut self, candidate: CandidateKey, generation: u64) {
+        // Network I/O runs outside the cache lock. A lost service or stopped
+        // discovery must not come back just because that older probe finished.
+        if generation != self.generation || !self.computers.contains(&candidate) {
+            return;
+        }
         self.answered.retain(|existing| existing.name != candidate.name);
         self.answered.push(candidate);
+    }
+
+    /// Once the bounded recheck has failed, let the next announcement retry
+    /// this exact endpoint. Other interfaces of the same PC may still work.
+    pub fn mark_unreachable(&mut self, candidate: &CandidateKey, generation: u64) {
+        if generation == self.generation && !self.answered.contains(candidate) {
+            self.computers.retain(|c| c != candidate);
+        }
+    }
+
+    /// A goodbye ends the lifetime of this service, even when the next
+    /// announcement has exactly the same addresses. Saved PCs are separate.
+    pub fn service_lost(&mut self, name: &str, generation: u64) {
+        if generation == self.generation {
+            self.computers.retain(|c| c.name != name);
+            self.answered.retain(|c| c.name != name);
+        }
     }
 
     /// Clears remembered answered hosts (e.g. when a user deletes a PC).

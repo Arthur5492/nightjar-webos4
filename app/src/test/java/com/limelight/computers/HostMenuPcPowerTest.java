@@ -59,9 +59,14 @@ public class HostMenuPcPowerTest {
     }
 
     private static String capabilities(String features, boolean restartShutdown, boolean hostControl) {
+        return capabilities(features, restartShutdown, hostControl, false);
+    }
+
+    private static String capabilities(String features, boolean restartShutdown, boolean hostControl, boolean sleep) {
         return "{\"ok\":{\"api_version\":1,\"host\":{\"name\":\"PC\",\"version\":\"3.3.0\",\"unique_id\":\"U\"},"
                 + "\"features\":[" + features + "],\"permissions\":{\"list\":true,\"view\":true,\"launch\":true,"
-                + "\"host_control\":" + hostControl + ",\"restart_shutdown\":" + restartShutdown + "}}}";
+                + "\"host_control\":" + hostControl + ",\"restart_shutdown\":" + restartShutdown
+                + ",\"sleep\":" + sleep + "}}}";
     }
 
     private static NativeApiClient api(String envelope) {
@@ -224,6 +229,44 @@ public class HostMenuPcPowerTest {
             restart.performClick();
             Shadows.shadowOf(Looper.getMainLooper()).idle();
             assertEquals(List.of(HostMenu.RESTART), chosen);
+        }
+    }
+
+    @Test
+    public void hibernateFollowsPowerHibernateFeatureAndSleepGrant() throws Exception {
+        try (ActivityController<ToolbarIconTintTest.Screen> controller =
+                     Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
+            ToolbarIconTintTest.Screen screen = controller.get();
+            String hibernateLabel = screen.getString(R.string.host_menu_hibernate);
+
+            // Enabled when host lists power.hibernate and grants sleep (even without restart_shutdown).
+            List<Integer> chosen = new ArrayList<>();
+            read(capabilities("\"power.hibernate\"", false, false, true));
+            ActionSheet enabledMenu = HostMenu.build(screen, pc(), READY, null, chosen::add);
+            enabledMenu.show();
+            MaterialButton hib = row(enabledMenu, hibernateLabel);
+            assertNotNull(hib);
+            assertEquals(1f, hib.getAlpha(), 0f);
+            hib.performClick();
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(List.of(HostMenu.HIBERNATE), chosen);
+            enabledMenu.dismiss();
+
+            // Dimmed with sleep permission reason when sleep grant is off and Sleep PC is absent.
+            read(capabilities("\"power.hibernate\"", false, false, false));
+            ActionSheet dimmedMenu = HostMenu.build(screen, pc(), READY, null, id -> { });
+            dimmedMenu.show();
+            MaterialButton dimmed = row(dimmedMenu, hibernateLabel);
+            assertNotNull(dimmed);
+            assertEquals(HostMenu.DISABLED_ALPHA, dimmed.getAlpha(), 0f);
+            dimmedMenu.dismiss();
+
+            // Hidden when host does not advertise power.hibernate.
+            read(capabilities("\"power.restart\"", true, false, true));
+            ActionSheet hiddenMenu = HostMenu.build(screen, pc(), READY, null, id -> { });
+            hiddenMenu.show();
+            assertNull(row(hiddenMenu, hibernateLabel));
+            hiddenMenu.dismiss();
         }
     }
 

@@ -328,4 +328,44 @@ public class PadStudioInspectorTest extends ModernControllerHarness {
         assertEquals("Keep Haptics together", 1, tool(R.id.pad_editor_haptics).getLineCount());
         controller.destroy();
     }
+
+    @Test public void dragAimSwitchShowsOnlyForControllerButtonsAndSupportsUndo() {
+        open();
+        com.google.android.material.materialswitch.MaterialSwitch dragAim =
+                editor.findViewById(R.id.pad_editor_drag_aim);
+        assertNotNull(dragAim);
+        assertEquals(frame.getContext().getString(R.string.pad_kbm_drag_aim), dragAim.getText().toString());
+        assertFalse("Hidden with nothing selected", shows(R.id.pad_editor_drag_aim));
+
+        // Sticks, D-pad, face cluster, and pointer pad do not show Aim while holding.
+        for (PadLayout.Control nonButton : new PadLayout.Control[] {
+                PadLayout.Control.LEFT_STICK, PadLayout.Control.RIGHT_STICK,
+                PadLayout.Control.DPAD, PadLayout.Control.FACE}) {
+            editor.select(nonButton);
+            settle();
+            assertFalse(nonButton + " must not show Aim while holding", shows(R.id.pad_editor_drag_aim));
+        }
+
+        // Single controller buttons (RT, RB, L3, split A) show Aim while holding and record Undo.
+        editor.select(PadLayout.Control.RT);
+        settle();
+        assertTrue(shows(R.id.pad_editor_drag_aim));
+        assertFalse(dragAim.isChecked());
+        dragAim.toggle();
+        settle();
+        assertTrue(dragAim.isChecked());
+        assertTrue(editor.draft().spec(PadLayout.Control.RT).dragAim);
+        assertTrue(tool(R.id.pad_studio_undo).isEnabled());
+        assertTrue(tool(R.id.pad_studio_undo).performClick());
+        settle();
+        assertFalse(editor.draft().spec(PadLayout.Control.RT).dragAim);
+        assertFalse(dragAim.isChecked());
+
+        // Re-enable and save with Done.
+        dragAim.toggle();
+        controller.finishEditing(true);
+        assertTrue(controller.layout().spec(PadLayout.Control.RT).dragAim);
+        assertTrue(controller.view(PadLayout.Control.RT).isDragAim());
+        controller.destroy();
+    }
 }

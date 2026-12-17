@@ -11,11 +11,10 @@
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::core::{implement, Interface, GUID, PCWSTR};
-use windows::Win32::Foundation::{E_INVALIDARG, PROPERTYKEY};
+use windows::Win32::Foundation::{CloseHandle, E_INVALIDARG, HANDLE, PROPERTYKEY, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2,
     IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
@@ -26,6 +25,7 @@ use windows::Win32::Media::DxMediaObjects::{
     IMediaBuffer, IMediaBuffer_Impl, IMediaObject, DMO_MEDIA_TYPE, DMO_OUTPUT_DATA_BUFFER, DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject, INFINITE};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
@@ -277,6 +277,7 @@ impl DrainTracker {
 #[implement(IMMNotificationClient)]
 struct DefaultDeviceWatch {
     changed: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -291,7 +292,7 @@ impl IMMNotificationClient_Impl for DefaultDeviceWatch_Impl {
         Ok(())
     }
     fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows::core::Result<()> {
-        if (flow == eRender || flow == eCapture) && role == eConsole {
+        if !self.stopped.load(Ordering::Acquire) && (flow == eRender || flow == eCapture) && role == eConsole {
             self.changed.store(true, Ordering::Release);
             if let Some(wake) = &self.wake {
                 wake();
@@ -310,8 +311,12 @@ struct NotificationRegistration {
 }
 
 impl NotificationRegistration {
-    fn install(changed: Arc<AtomicBool>, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Option<Self> {
-        let client: IMMNotificationClient = DefaultDeviceWatch { changed, wake }.into();
+    fn install(
+        changed: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Self> {
+        let client: IMMNotificationClient = DefaultDeviceWatch { changed, stopped, wake }.into();
         // SAFETY: COM is initialized on the calling thread; paired with unregister on drop.
         unsafe {
             let enumerator: IMMDeviceEnumerator =
@@ -332,49 +337,81 @@ impl Drop for NotificationRegistration {
     }
 }
 
+struct StopEvent(HANDLE);
+
+// SAFETY: Win32 manual-reset events created via `CreateEventW` are kernel objects valid across threads.
+unsafe impl Send for StopEvent {}
+unsafe impl Sync for StopEvent {}
+
+impl StopEvent {
+    fn new() -> Option<Self> {
+        // SAFETY: creating a plain unnamed manual-reset event owned by `StopEvent`.
+        unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok().map(Self)
+    }
+
+    fn signal(&self) {
+        // SAFETY: `self.0` is a live Win32 event handle owned by `StopEvent`.
+        let _ = unsafe { SetEvent(self.0) };
+    }
+
+    fn wait(&self, timeout_ms: u32) -> bool {
+        // SAFETY: `self.0` is a live Win32 event handle owned by `StopEvent`.
+        unsafe { WaitForSingleObject(self.0, timeout_ms) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for StopEvent {
+    fn drop(&mut self) {
+        // SAFETY: created in StopEvent::new and closed once.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
 /// Standalone default-device watcher thread for `MicEcho::Auto` when plain SDL capture is active
 /// (e.g. headphones were plugged in at open, then unplugged mid-stream).
+///
+/// `Drop` disarms the callback and signals the watcher thread to exit without calling
+/// `thread.join()` on the UI thread, because `UnregisterEndpointNotificationCallback` can block
+/// while MMDevApi is dispatching endpoint transitions (nightjar#376).
 pub struct DefaultAudioWatch {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    stopped: Arc<AtomicBool>,
+    stop: Arc<StopEvent>,
 }
 
 impl DefaultAudioWatch {
     pub fn start(changed: Arc<AtomicBool>, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(StopEvent::new()?);
+        let thread_stopped = stopped.clone();
         let thread_stop = stop.clone();
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("nightjar-mic-watch".into())
             .spawn(move || {
                 let _com = Com::init();
-                let Some(_reg) = NotificationRegistration::install(changed, Some(wake)) else {
+                let Some(_reg) = NotificationRegistration::install(changed, thread_stopped, Some(wake)) else {
                     return;
                 };
-                while !thread_stop.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                let _ = thread_stop.wait(INFINITE);
             })
             .ok()?;
-        Some(Self {
-            stop,
-            thread: Some(thread),
-        })
+        Some(Self { stopped, stop })
     }
 }
 
 impl Drop for DefaultAudioWatch {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.stopped.store(true, Ordering::Release);
+        self.stop.signal();
     }
 }
 
-/// The capture thread: started once the DSP is set up, stopped and joined on drop.
+/// The capture thread: started once the DSP is set up, stopped non-blockingly on drop while
+/// background opens serialize COM teardown via [`super::microphone::CompletionSignal`]
+/// (nightjar#376).
 pub struct VoiceCapture {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    stop_event: Option<Arc<StopEvent>>,
+    completion: super::microphone::CompletionSignal,
 }
 
 impl VoiceCapture {
@@ -388,14 +425,27 @@ impl VoiceCapture {
         failed: impl FnOnce(String) + Send + 'static,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_event = StopEvent::new().map(Arc::new);
+        let completion = super::microphone::CompletionSignal::new();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let thread_stop = stop.clone();
-        let thread = std::thread::Builder::new()
+        let thread_stop_event = stop_event.clone();
+        let thread_completion = completion.clone();
+        std::thread::Builder::new()
             .name("nightjar-voice-capture".into())
             .spawn(move || {
+                // Declared first so `_done` drops last — after `dsp`, `_watch`, and `_com`.
+                let _done = super::microphone::CompletionGuard::new(thread_completion);
                 let _com = Com::init();
                 let default_changed = Arc::new(AtomicBool::new(false));
-                let _watch = NotificationRegistration::install(default_changed.clone(), None);
+                let wake_on_change = thread_stop_event.clone().map(|event| {
+                    Arc::new(move || event.signal()) as Arc<dyn Fn() + Send + Sync>
+                });
+                let _watch = NotificationRegistration::install(
+                    default_changed.clone(),
+                    thread_stop.clone(),
+                    wake_on_change,
+                );
                 // SAFETY: the DSP lives and is used on this thread only.
                 let dsp = match unsafe { open_dsp(choice) } {
                     Ok(dsp) => {
@@ -414,17 +464,30 @@ impl VoiceCapture {
                 let mut drain = DrainTracker::default();
                 let mut rebind = false;
                 let error = 'run: loop {
-                    if thread_stop.load(Ordering::Relaxed) {
+                    if thread_stop.load(Ordering::Acquire) {
                         break None;
                     }
                     if default_changed.load(Ordering::Acquire) {
                         rebind = true;
                         break None;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    match &thread_stop_event {
+                        Some(event) => {
+                            if event.wait(10) {
+                                if thread_stop.load(Ordering::Acquire) {
+                                    break None;
+                                }
+                                if default_changed.load(Ordering::Acquire) {
+                                    rebind = true;
+                                    break None;
+                                }
+                            }
+                        }
+                        None => std::thread::sleep(Duration::from_millis(10)),
+                    }
                     drain.begin_wake();
                     loop {
-                        if thread_stop.load(Ordering::Relaxed) {
+                        if thread_stop.load(Ordering::Acquire) {
                             break 'run None;
                         }
                         if default_changed.load(Ordering::Acquire) {
@@ -456,7 +519,7 @@ impl VoiceCapture {
                             }
                             let _ = buffer.SetLength(0);
                         }
-                        match drain.step(more, length, thread_stop.load(Ordering::Relaxed)) {
+                        match drain.step(more, length, thread_stop.load(Ordering::Acquire)) {
                             DrainAction::Continue => {}
                             DrainAction::Done => break,
                             DrainAction::Stop => break 'run None,
@@ -474,28 +537,42 @@ impl VoiceCapture {
                     }
                     samples.drain(..start);
                 };
-                // SAFETY: as above.
-                let _ = unsafe { dsp.FreeStreamingResources() };
-                if rebind && !thread_stop.load(Ordering::Relaxed) {
+                // Notify before COM teardown so a hang in `FreeStreamingResources`, `dsp.Release`,
+                // or `UnregisterEndpointNotificationCallback` during Bluetooth/USB removal still
+                // triggers recovery; the background `nightjar-mic-open` thread waits bounded on
+                // `_done` (fired after COM teardown finishes) without blocking the UI thread.
+                if rebind && !thread_stop.load(Ordering::Acquire) {
                     device_changed();
-                } else if let Some(error) = error {
+                } else if let Some(error) = error
+                    && !thread_stop.load(Ordering::Acquire)
+                {
                     failed(error);
                 }
+                // SAFETY: as above.
+                let _ = unsafe { dsp.FreeStreamingResources() };
             })
             .map_err(|error| format!("Could not start the microphone: {error}"))?;
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(Ok(())) => Ok(Self { stop, thread: Some(thread) }),
+            Ok(Ok(())) => Ok(Self { stop, stop_event, completion }),
             Ok(Err(error)) => {
-                let _ = thread.join();
+                if !completion.wait_timeout(Duration::from_secs(2)) {
+                    super::microphone::note_voice_retiring(completion);
+                }
                 Err(error)
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // Ask the thread to stop and let it go: joining could wait as long as it is stuck.
-                stop.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Release);
+                if let Some(ev) = &stop_event {
+                    ev.signal();
+                }
+                super::microphone::note_voice_retiring(completion);
                 Err("the voice capture thread (nightjar-voice-capture) did not start within 10 s".into())
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = thread.join();
+                if !completion.wait_timeout(Duration::from_secs(2)) {
+                    super::microphone::note_voice_retiring(completion);
+                }
                 Err("the voice capture thread ended before it started".into())
             }
         }
@@ -504,9 +581,12 @@ impl VoiceCapture {
 
 impl Drop for VoiceCapture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        self.stop.store(true, Ordering::Release);
+        if let Some(ev) = &self.stop_event {
+            ev.signal();
+        }
+        if !self.completion.is_finished() {
+            super::microphone::note_voice_retiring(self.completion.clone());
         }
     }
 }
@@ -574,6 +654,20 @@ mod tests {
         }
         stalled.begin_wake();
         assert_eq!(stalled.step(true, 0, false), DrainAction::Stalled, "sustained empty INCOMPLETE stalls");
+    }
+
+    #[test]
+    fn stop_event_wakes_wait_immediately() {
+        let stop = Arc::new(StopEvent::new().expect("manual-reset Win32 event"));
+        let thread_stop = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(thread_stop.wait(INFINITE));
+        });
+        stop.signal();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(stop.wait(0));
+        handle.join().unwrap();
     }
 
     /// Opens the DSP on this PC's default devices for half a second: needs a microphone and

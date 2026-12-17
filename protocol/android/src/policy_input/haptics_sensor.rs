@@ -1,7 +1,7 @@
-//! JNI exports for `nightjar_policy::rumble` and `nightjar_policy::controller::haptics_sensor`.
+//! JNI exports for `nightjar_policy::controller::haptics_sensor`.
 
 use jni::JNIEnv;
-use jni::objects::{JByteArray, JClass, JFloatArray, JIntArray, JLongArray, JString};
+use jni::objects::{JByteArray, JClass, JFloatArray, JIntArray, JLongArray};
 use jni::sys::{JNI_FALSE, jboolean, jbyte, jfloat, jint, jlong, jshort};
 use nightjar_policy::controller::haptics_sensor::{
     DeviceVibratorAction, GyroLivenessTracker, GyroMapping, MotionFilter, PauseTransition,
@@ -12,81 +12,9 @@ use nightjar_policy::controller::haptics_sensor::{
 use nightjar_policy::controller::steam_haptics::{
     DeviceHapticEvent, DevicePulseKind, decode_steam_haptic,
 };
-use nightjar_policy::rumble::{
-    RumbleFeel, pwm_timings, scale_motor, shape, shape_amplitude, single_motor_amplitude,
-};
+use nightjar_policy::rumble::RumbleFeel;
 
 use super::{MOTION_FILTER_SLAB, RUMBLE_SLAB, jbool, write_floats, write_ints, write_longs};
-use crate::string;
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_rumbleFeelFromKey(
-    mut env: JNIEnv,
-    _: JClass,
-    key: JString,
-) -> jint {
-    let key = string(&mut env, &key);
-    RumbleFeel::from_key(key.as_deref()).ordinal()
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_rumbleShapeMotor(
-    _: JNIEnv,
-    _: JClass,
-    motor: jshort,
-    feel_ordinal: jint,
-) -> jshort {
-    shape(motor as u16, RumbleFeel::from_ordinal(feel_ordinal)) as jshort
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_rumbleShapeAmplitude(
-    _: JNIEnv,
-    _: JClass,
-    amplitude: jint,
-    feel_ordinal: jint,
-) -> jint {
-    shape_amplitude(amplitude, RumbleFeel::from_ordinal(feel_ordinal))
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_rumbleScaleMotor(
-    _: JNIEnv,
-    _: JClass,
-    motor: jshort,
-    strength_percent: jint,
-) -> jshort {
-    scale_motor(motor as u16, strength_percent) as jshort
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_rumbleSingleMotorAmplitude(
-    _: JNIEnv,
-    _: JClass,
-    low_freq_motor: jshort,
-    high_freq_motor: jshort,
-    feel_ordinal: jint,
-    strength_percent: jint,
-) -> jint {
-    single_motor_amplitude(
-        low_freq_motor as u16,
-        high_freq_motor as u16,
-        RumbleFeel::from_ordinal(feel_ordinal),
-        strength_percent,
-    )
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_rumblePwmTimings(
-    mut env: JNIEnv,
-    _: JClass,
-    amplitude: jint,
-    feel_ordinal: jint,
-    out: JLongArray,
-) {
-    let (on, off) = pwm_timings(amplitude, RumbleFeel::from_ordinal(feel_ordinal));
-    write_longs(&mut env, &out, &[on, off]);
-}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_rumbleStateCreate(
@@ -375,12 +303,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_gyroLive
     state: JLongArray,
 ) -> jboolean {
     let mut buf = [0i64; 3];
-    if state.is_null()
-        || !env
-            .get_array_length(&state)
-            .is_ok_and(|len| len >= buf.len() as i32)
-        || env.get_long_array_region(&state, 0, &mut buf).is_err()
-    {
+    if !crate::bridge::read_longs(&env, &state, &mut buf) {
         return jbool(false);
     }
     let mut tracker = GyroLivenessTracker {
@@ -488,35 +411,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_validate
         Ok(m) => i32::from(m.identity) << 8,
         Err(err) => err as jint,
     }
-}
-
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_transformGyro(
-    mut env: JNIEnv,
-    _: JClass,
-    x: jfloat,
-    y: jfloat,
-    z: jfloat,
-    x_axis: jint,
-    y_axis: jint,
-    z_axis: jint,
-    x_sign: jint,
-    y_sign: jint,
-    z_sign: jint,
-    h_sens: jfloat,
-    v_sens: jfloat,
-    out: JFloatArray,
-) {
-    let mapping = GyroMapping::validate(
-        [x_axis, y_axis, z_axis],
-        [x_sign, y_sign, z_sign],
-        h_sens,
-        v_sens,
-    )
-    .unwrap_or_default();
-    let res = mapping.transform([x, y, z]);
-    write_floats(&mut env, &out, &res);
 }
 
 #[unsafe(no_mangle)]
@@ -645,14 +539,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_decodeSt
     report: JByteArray,
     out: JIntArray,
 ) -> jint {
-    if out.is_null() || !env.get_array_length(&out).is_ok_and(|n| n >= 7) {
+    if !crate::bridge::array_len(&env, &out).is_some_and(|n| n >= 7) {
         return 0;
     }
-    if report.is_null() {
-        write_ints(&mut env, &out, &[0, 0, 0, 0, 0, 0, 0]);
-        return 0;
-    }
-    let Ok(bytes) = env.convert_byte_array(&report) else {
+    let Some(bytes) = crate::bridge::byte_array_vec(&env, &report) else {
         write_ints(&mut env, &out, &[0, 0, 0, 0, 0, 0, 0]);
         return 0;
     };

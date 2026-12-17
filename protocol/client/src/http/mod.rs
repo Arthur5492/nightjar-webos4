@@ -120,9 +120,9 @@ pub use rubylight_native_api as native_api;
 
 pub(crate) mod capabilities {
     #[cfg(test)]
-    pub use nightjar_policy::http::{Availability, Evidence, Reason, parse_rubylight_version};
+    pub use nightjar_policy::http::{Availability, Evidence, Family, Reason, parse_rubylight_version};
     pub use nightjar_policy::http::{
-        Family, Feature, HostCapabilities, PYROWAVE_BANDWIDTH_PROBE_BYTES,
+        Feature, HostCapabilities, PYROWAVE_BANDWIDTH_PROBE_BYTES,
     };
 }
 pub(crate) mod apps {

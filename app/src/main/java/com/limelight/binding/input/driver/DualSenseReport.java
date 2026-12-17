@@ -26,6 +26,10 @@ import com.limelight.nvstream.jni.MoonBridge;
 
 import java.util.Arrays;
 
+/**
+ * PlayStation DualSense USB HID input/output report parsers, IMU calibration math, and adaptive
+ * trigger encoders.
+ */
 final class DualSenseReport {
     static final int INPUT_SIZE = 64;
     static final int EFFECT_SIZE = 10;

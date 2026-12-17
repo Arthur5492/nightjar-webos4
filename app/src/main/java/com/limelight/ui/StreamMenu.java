@@ -35,7 +35,7 @@ public final class StreamMenu {
         KEYBOARD, PC_KEYBOARD, OVERLAY, MICROPHONE, NIGHT_MODE, HEADPHONE_SURROUND, PARTY_MIX,
         AUDIO_HAPTICS, MIC_INPUT_DEVICE, WAVEFORM_HAPTICS,
         TOUCH_MODE, MOUSE_CURSOR, CONTROLLER_MOUSE, ONSCREEN_CONTROLS, CONTROLS_LAYOUT, MIC_BUTTON, MENU_BUTTON, GAME_CONTROLS, KEYBOARD_KEYS,
-        VIDEO_SCALING, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
+        VIDEO_SCALING, COLOR_LUT, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
         BITRATE, RATE_CHANGE, AUTOMATIC_QUALITY, AUTOMATIC_BITRATE,
         HOST_MENU, SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, IMAGE_CLIPBOARD_SEND, IMAGE_CLIPBOARD_RECEIVE,
         USB_DEVICES, CONTROLLER_SETTINGS, GUESTS, FILES, HOST_WEB_UI, HOST_STATUS, UPDATE_HOST,
@@ -131,6 +131,8 @@ public final class StreamMenu {
         public Runnable padPresetSwitch;
         /** Stretching can change live: local MediaCodec video without an upscaler. */
         public boolean scalingAvailable;
+        /** Session-only 3D color LUT A/B toggle when a LUT-capable presenter has a LUT loaded. */
+        public boolean colorLutAvailable, colorLutEnabled;
         /** The picture can be moved by hand, and a landscape window flipped over: video on this phone's own screen. */
         public boolean picturePositionAvailable, flipAvailable;
         public boolean zoomEnabled;
@@ -210,7 +212,8 @@ public final class StreamMenu {
 
         /** Quick toggles change in place; everything else closes the menu or opens a page. */
         public boolean keepsMenuOpen() {
-            return item == Item.OVERLAY || item == Item.MICROPHONE || item == Item.NIGHT_MODE || item == Item.HEADPHONE_SURROUND;
+            return item == Item.OVERLAY || item == Item.MICROPHONE || item == Item.NIGHT_MODE
+                    || item == Item.HEADPHONE_SURROUND || item == Item.COLOR_LUT;
         }
 
         public boolean opensPage() {
@@ -757,12 +760,14 @@ public final class StreamMenu {
     public void refresh() {
         if (page != Page.MAIN || !dock.isShowing()) return;
         Options o = options.get();
+        List<Entry> currentOffered = offered(o);
         StepSlider slider = modulePage.bitrateSlider();
         boolean sliding = slider != null && (slider.isTouching() || slider.isPressed());
-        if (StreamMenuCatalog.items(offered(o)).equals(offeredItems) && modulePage.notesMatch(module, o)) {
-            if (!sliding) refreshToggles(o);
+        if (StreamMenuCatalog.items(currentOffered).equals(offeredItems) && modulePage.notesMatch(module, o)) {
+            if (!sliding) refreshToggles(currentOffered);
             showHeader(o);
             modulePage.showEncoderLoad(o.encoderLoad);
+            if (ControlCenterModel.QUICK.equals(module)) modulePage.showDvr(o.dvr);
         } else if (!sliding) {
             int scrollY = view.scroll().getScrollY();
             boolean onRail = dock.railFocused();
@@ -771,6 +776,20 @@ public final class StreamMenu {
             if (onRail) dock.focusRail();
             view.scroll().scrollTo(0, scrollY);
             view.scroll().post(() -> view.scroll().scrollTo(0, scrollY));
+        }
+    }
+
+    /**
+     * Updates dynamic Stream DVR status/timer labels in place without re-evaluating full menu options
+     * or rebuilding the Control Center page, falling back to {@link #refresh()} if structure changed.
+     */
+    public void refreshDvr(StreamMenuDvrSection dvr) {
+        if (page != Page.MAIN || !dock.isShowing() || dvr == null) return;
+        if (!ControlCenterModel.QUICK.equals(module)) return;
+        if (modulePage.dvrStructureMatches(dvr)) {
+            modulePage.showDvr(dvr);
+        } else {
+            refresh();
         }
     }
 
@@ -786,7 +805,8 @@ public final class StreamMenu {
     private void showHeader(Options o) {
         String[] header = header(o);
         if (!android.text.TextUtils.equals(dock.heading(), header[0])) dock.setHeading(header[0]);
-        dock.setSubtitle(header[1]);
+        CharSequence wantedSub = header[1] != null ? header[1] : "";
+        if (!android.text.TextUtils.equals(dock.subtitle().getText(), wantedSub)) dock.setSubtitle(header[1]);
     }
 
     /** The line saying the host's audio settings could not be read, or null when the page has none. */
@@ -813,8 +833,7 @@ public final class StreamMenu {
             }
         }
         if (radeon != null) {
-            // The panel builds its rows with a sheet's own calls: this sheet only makes them, into the page, and never shows.
-            radeonView = new RadeonPanelView(new ActionSheet(dock.getContext(), "", true), view.addGroup(), radeon::write);
+            radeonView = new RadeonPanelView(view.addGroup(), radeon::write);
             radeon.start(radeonView::show);
         }
     }
@@ -827,12 +846,13 @@ public final class StreamMenu {
             return;
         }
         listener.onStreamMenuItem(entry.item);
-        if (entry.keepsMenuOpen()) refreshToggles(options.get());
+        if (entry.keepsMenuOpen()) refreshToggles(offered(options.get()));
     }
 
     // A switch changes in place: show its new state without rebuilding the page or moving focus.
-    private void refreshToggles(Options o) {
-        for (Entry entry : mainPage(o)) {
+    private void refreshToggles(List<Entry> currentOffered) {
+        for (Entry entry : currentOffered) {
+            if (entry.section == Section.SESSION && entry.destructive) continue;
             MaterialButton button = rows.get(entry.item);
             if (entry.checked == null || button == null || modulePage.refresh(entry, button)) continue;
             boolean checked = Boolean.TRUE.equals(entry.checked);
