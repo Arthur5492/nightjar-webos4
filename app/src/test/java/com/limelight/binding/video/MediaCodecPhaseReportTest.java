@@ -243,6 +243,91 @@ public class MediaCodecPhaseReportTest {
         }
     }
 
+    @Test public void highRefreshLongLeadKeepsNextTurnSeparateFromPendingHeldTurn() {
+        // Reproduces Retroid Pocket 6 (120 Hz, 8.33 ms refresh, 10.42 ms presentation lead > 1 refresh):
+        // after a burst frame is held onto V+3, the next on-time frame targeting V+4 arrives while
+        // previousTargetNs (V+2.5) is still in the future. It must keep its own V+4 target (V+3.5)
+        // instead of clamping to previousTargetNs + 1 (which would overwrite V+3 in SurfaceFlinger).
+        long period = 8_333_333L;
+        long leadNs = 10_420_000L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(120_000);
+            renderer.vsyncIntervalNs = period;
+            renderer.refreshSlotsEnabled = true;
+            long present = VSYNC_NS + 2 * period;
+            renderer.onFrameTimeline(VSYNC_NS, present, present - leadNs);
+
+            // Frame 1 at V+0.0p -> earliest V+2p, immediate.
+            long f1 = VSYNC_NS + 100_000L;
+            assertEquals(f1, renderer.vsyncPacer.latencyDisplayNs(f1));
+
+            // Frame 2 (burst) at V+0.4p -> collides with V+2p, held to V+3p (target = V+2.5p).
+            long f2 = VSYNC_NS + 3_300_000L;
+            long stamp2 = renderer.vsyncPacer.latencyDisplayNs(f2);
+            long expected2 = VSYNC_NS + 3 * period - period / 2;
+            assertEquals(expected2, stamp2);
+            assertEquals(f2 + period, renderer.vsyncPacer.refreshSlotHandoffNs(f2, stamp2));
+
+            // Frame 3 (normal) at V+1.8p -> earliest V+4p (hold = 0), while stamp2 (V+2.5p) > f3!
+            long sync2 = VSYNC_NS + period;
+            long present2 = sync2 + 2 * period;
+            renderer.onFrameTimeline(sync2, present2, present2 - leadNs);
+            long f3 = VSYNC_NS + period + 6_700_000L;
+            assertTrue("previousTargetNs is still ahead of f3", stamp2 > f3);
+            long stamp3 = renderer.vsyncPacer.latencyDisplayNs(f3);
+            long expected3 = VSYNC_NS + 4 * period - period / 2;
+            assertEquals("must target V+4p, never stamp2 + 1 ns", expected3, stamp3);
+            assertEquals("no extra hold beyond earliest reachable V+4p",
+                    f3, renderer.vsyncPacer.refreshSlotHandoffNs(f3, stamp3));
+
+            // Subsequent on-time turns must shed back to immediate releaseNs rather than
+            // self-sustaining future targets indefinitely once the held frame clears.
+            long sync3 = VSYNC_NS + 2 * period;
+            renderer.onFrameTimeline(sync3, sync3 + 2 * period, sync3 + 2 * period - leadNs);
+            long f4 = sync3 + 6_700_000L;
+            long stamp4 = renderer.vsyncPacer.latencyDisplayNs(f4);
+            assertEquals(expected3 + 1, stamp4);
+
+            long sync4 = VSYNC_NS + 3 * period;
+            renderer.onFrameTimeline(sync4, sync4 + 2 * period, sync4 + 2 * period - leadNs);
+            long f5 = sync4 + 6_700_000L;
+            assertEquals("must return to immediate releaseNs after clearing pending held turn",
+                    f5, renderer.vsyncPacer.latencyDisplayNs(f5));
+        }
+    }
+
+    @Test public void liveDeadlineDropAfterProtectedTurnNeverReversesHeldTimestamp() {
+        // Reproduces H11 counterexample: after Frame 3 keeps V+4p on a 10.42 ms lead,
+        // a live presentation-deadline drop to 5.30 ms resets latency history while
+        // Frame 4 retains the timestamp floor and Frame 5 enters a held turn.
+        // Every emitted timestamp must remain strictly monotonic.
+        long period = 8_333_333L;
+        long longLeadNs = 10_420_000L;
+        long shortLeadNs = 5_300_000L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(120_000);
+            renderer.vsyncIntervalNs = period;
+            renderer.refreshSlotsEnabled = true;
+
+            renderer.onFrameTimeline(VSYNC_NS, VSYNC_NS + 2 * period, VSYNC_NS + 2 * period - longLeadNs);
+            long s1 = renderer.vsyncPacer.latencyDisplayNs(VSYNC_NS + 100_000L);
+            long s2 = renderer.vsyncPacer.latencyDisplayNs(VSYNC_NS + 3_300_000L);
+            long s3 = renderer.vsyncPacer.latencyDisplayNs(VSYNC_NS + 15_033_333L);
+
+            long sync2 = VSYNC_NS + 2 * period;
+            renderer.onFrameTimeline(sync2, sync2 + 2 * period, sync2 + 2 * period - shortLeadNs);
+            long s4 = renderer.vsyncPacer.latencyDisplayNs(VSYNC_NS + 17_200_000L);
+            long s5 = renderer.vsyncPacer.latencyDisplayNs(VSYNC_NS + 19_400_000L);
+
+            assertTrue("s2 must follow s1", s2 > s1);
+            assertTrue("s3 must follow s2", s3 > s2);
+            assertTrue("s4 must follow s3", s4 > s3);
+            assertTrue("s5 (" + s5 + ") must not reverse behind s4 (" + s4 + ")", s5 > s4);
+        }
+    }
+
     @Test public void fastPanelBurstRestartAfterAHeldTurnDoesNotReverseTimestamp() {
         try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
             for (int rate : new int[] {120_000, 144_000}) {
