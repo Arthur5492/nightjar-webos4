@@ -279,8 +279,10 @@ fn the_go_hint_names_what_the_control_does() {
     f.l.go(Screen::Game { host: pc, app: 1000 });
     f.settle();
     tab_until(&mut f, "Play", "Play");
-    // A running game: Resume, and its Quit game by its name.
+    // A running game of this device's (serverinfo names it to its owner): Resume, and its Quit
+    // game by its name.
     Arc::make_mut(f.hosts.list[0].native.library.as_mut().unwrap()).games[0].running = true;
+    f.hosts.list[0].info.as_mut().unwrap().current_game = 1000;
     f.settle();
     tab_until(&mut f, "Resume", "Resume");
     f.l.go(Screen::Home);
@@ -701,4 +703,33 @@ fn behind_a_page_without_art_is_the_stage_and_nothing_else() {
             assert!((ground.calc_bounds().bottom() - screen.bottom()).abs() < 0.5 && ground.calc_bounds().width() >= screen.width() - 0.5, "{what}: the page colour to the window's foot");
         }
     }
+}
+
+#[test]
+fn another_devices_running_game_offers_play_and_quit_not_a_resume_the_pc_refuses() {
+    // Desktop left running by a laptop: the library marks it running for every device, while
+    // serverinfo tells this one nothing runs, and a resume from here is refused.
+    let mut f = home_with_games(1);
+    let pc = &mut f.hosts.list[0];
+    let id = pc.id;
+    Arc::make_mut(pc.native.library.as_mut().unwrap()).games[0].running = true;
+    pc.info = Some(answer(true, 0));
+    pc.apps = Apps::Loaded(Arc::new(vec![nightjar_policy::http::App {
+        name: "Game 00".into(),
+        uuid: "install-0".into(),
+        ..game(1000)
+    }]));
+    f.l.go(Screen::Game { host: id, app: 1000 });
+    no_start(&f.settle());
+    assert!(!shows(&f, "Resume") && shows(&f, "Play") && shows(&f, "Quit game"), "{:?}", f.drawn);
+    let play = f.placed.iter().find(|(t, ..)| t == "Play").map(|p| p.1).expect("Play");
+    let commands = f.click_at(play.center(), egui::PointerButton::Primary);
+    assert!(
+        commands.iter().any(|c| matches!(c, Command::Launch { app: 1000, resume: false, .. })),
+        "Play starts it, not a resume"
+    );
+    // Its Quit game asks first, then names no running app: the app's recheck lets it go ahead.
+    let quit = f.placed.iter().find(|(t, ..)| t == "Quit game").map(|p| p.1).expect("Quit game");
+    f.click_at(quit.center(), egui::PointerButton::Primary);
+    assert!(matches!(&f.l.dialog, Dialog::ConfirmQuit { start: None, named: None, .. }));
 }

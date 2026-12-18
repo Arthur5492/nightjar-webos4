@@ -104,13 +104,19 @@ impl App {
                 }
             }
             Command::QuitApp { host, named } => {
-                let now = self.hosts.get(host).and_then(|h| h.running_app());
-                match console::recheck_running(named, now) {
+                let pc = self.hosts.get(host);
+                let now = pc.and_then(|h| h.running_app());
+                // Another device's game is in the library alone: serverinfo names it to its owner.
+                let library_running = pc
+                    .and_then(|h| h.library())
+                    .is_some_and(|library| library.games.iter().any(|g| g.running));
+                match console::recheck_quit(named, now, library_running) {
                     console::Running::Changed => self.launcher.message(
                         tr("The running app changed"),
                         tr("The PC runs another app now. Check the screen and try again."),
                     ),
-                    console::Running::Gone => {}
+                    // It quit meanwhile: read the PC again so its Quit game goes too.
+                    console::Running::Gone => self.hosts.poll_one(host),
                     console::Running::Same => self.hosts.quit_app(host),
                 }
             }

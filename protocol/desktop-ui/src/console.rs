@@ -19,7 +19,7 @@ use crate::strings::{tr, trf};
 
 pub use policy::{
     classic_app, classic_library, effective_sort_for_filter, entry_key_of, fit_row,
-    library_filters, neighbour, offered_groups, offered_sorts, recheck_running, same_collection,
+    library_filters, neighbour, offered_groups, offered_sorts, recheck_quit, recheck_running, same_collection,
     saved_classic_app, shown_group, store_name, stream_summary, Copy, Detail, EndAction, Entry,
     FilterChip, GameState, LibraryFilter, Playing, Recently, RowKind, Running, Starred,
     CLASSIC_REVISION,
@@ -190,6 +190,11 @@ pub fn favourite_for(sources: &[Source<'_>], host: u64, app_id: u32) -> Option<F
 
 pub fn detail(source: &Source<'_>, app_id: u32, native: bool) -> Detail {
     policy::detail(&source.as_policy(), app_id, native)
+}
+
+/// [`policy::runs_for_another_device`]: `serverinfo_running` is None before serverinfo was read.
+pub fn runs_for_another_device(source: &Source<'_>, app_id: u32, serverinfo_running: Option<Option<i32>>) -> bool {
+    policy::runs_for_another_device(&source.as_policy(), app_id, serverinfo_running)
 }
 
 pub fn active(source: &Source<'_>) -> bool {

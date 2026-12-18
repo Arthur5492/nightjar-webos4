@@ -281,6 +281,8 @@ fn hiding_on_a_pcs_page_moves_the_focus_only_when_the_card_goes() {
 fn a_running_hidden_game_stays_under_continue_playing_and_can_be_shown_again() {
     let mut f = home_with_stores(&[("Alpha", "steam", true), ("Beta", "steam", true)]);
     Arc::make_mut(f.hosts.list[0].native.library.as_mut().unwrap()).games[0].running = true;
+    // This device's game: serverinfo names it to its owner.
+    f.hosts.list[0].info.as_mut().unwrap().current_game = 1000;
     let id = f.hosts.list[0].id;
     let keys = {
         let sources: Vec<crate::console::Source> = f.hosts.list.iter().map(crate::console::Source::of).collect();

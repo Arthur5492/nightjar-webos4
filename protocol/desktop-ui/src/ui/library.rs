@@ -1244,7 +1244,7 @@ impl Launcher {
     /// Home's hero read the same answer.
     pub(super) fn play_state(&self, host: &Host, source: &Source<'_>, game: &rubylight_native_api::library::Game) -> PlayState {
         let app_id = game.app_id;
-        let detail = console::detail(source, app_id, host.native_api());
+        let mut detail = console::detail(source, app_id, host.native_api());
         let classic = match &host.apps {
             Apps::Loaded(apps) => {
                 let pairs: Vec<(i32, &str)> = apps.iter().map(|a| (a.id, a.uuid.as_str())).collect();
@@ -1253,6 +1253,19 @@ impl Launcher {
             _ => None,
         };
         let online = host.reach == Reach::Online;
+        if online
+            && console::runs_for_another_device(
+                source,
+                app_id,
+                host.info.as_ref().map(|info| (info.current_game != 0).then_some(info.current_game)),
+            )
+        {
+            // Another device left it running: the library marks it for every device, serverinfo
+            // only for its owner, and a resume from here is refused as no longer running. Play
+            // joins or takes it over on the PC; Quit game stays.
+            detail.state = GameState::Idle;
+            detail.can_start &= detail.installed;
+        }
         // The classic app list can know a run the native session does not.
         let classic_running = online
             && classic.as_ref().zip(host.running_app()).is_some_and(|(app, running)| app.matches_running_app(running, None));
