@@ -110,7 +110,7 @@ fn an_sdr_slice_of_a_decoder_array_draws_as_sdl_draws_it() {
     let picture = Picture { texture: texture.as_raw(), slice: 2, size: (96, 32), ten_bit: false, full_range: false, matrix: 1, transfer: Transfer::Sdr, centred_chroma: false };
     // SAFETY: The test's device, on this thread.
     let mut pass = unsafe { Direct::new(&device) }.unwrap();
-    let output = Output { linear: false, color_scale: 1.0, headroom: 1.0 };
+    let output = Output { linear: false, dither_8bit: false, color_scale: 1.0, headroom: 1.0 };
     let pixels = render(&device, &context, &mut pass, &picture, (192, 64), DXGI_FORMAT_R8G8B8A8_UNORM, output, Tone::default());
     for (band, want) in [[1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]].into_iter().enumerate() {
         let got = pixels[32 * 192 + band * 64 + 32];
@@ -120,7 +120,7 @@ fn an_sdr_slice_of_a_decoder_array_draws_as_sdl_draws_it() {
     let bottom = pixels[63 * 192 + 32];
     assert!(bottom.iter().all(|c| *c > 0.97), "bottom edge {bottom:?}");
     // On an HDR display (scRGB, SDR white at 2.5 x 80 nits) white is 2.5.
-    let output = Output { linear: true, color_scale: 2.5, headroom: 4.0 };
+    let output = Output { linear: true, dither_8bit: false, color_scale: 2.5, headroom: 4.0 };
     let pixels = render(&device, &context, &mut pass, &picture, (96, 32), DXGI_FORMAT_R16G16B16A16_FLOAT, output, Tone::default());
     assert!(pixels[16 * 96 + 16].iter().all(|c| (c - 2.5).abs() < 0.02), "{:?}", pixels[16 * 96 + 16]);
 }
@@ -134,8 +134,8 @@ fn a_ten_bit_sdr_picture_converts_as_gamma_not_pq() {
     let picture = Picture { texture: texture.as_raw(), slice: 0, size: (64, 32), ten_bit: true, full_range: false, matrix: 2, transfer: Transfer::Sdr, centred_chroma: false };
     // SAFETY: The test's device, on this thread.
     let mut pass = unsafe { Direct::new(&device) }.unwrap();
-    // What `convert` draws for SDL: gamma-coded, unscaled.
-    let output = Output { linear: false, color_scale: 1.0, headroom: 1.0 };
+    // What `convert` draws for SDL: gamma-coded, unscaled (plus dithered 8-bit check).
+    let output = Output { linear: false, dither_8bit: true, color_scale: 1.0, headroom: 1.0 };
     let pixels = render(&device, &context, &mut pass, &picture, (64, 32), DXGI_FORMAT_R8G8B8A8_UNORM, output, Tone::default());
     assert!(pixels[16 * 64 + 16].iter().all(|c| *c > 0.98), "white {:?}", pixels[16 * 64 + 16]);
     // As PQ the grey would be about 92 nits; as gamma it stays half.
@@ -153,7 +153,7 @@ fn hdr_pictures_follow_the_frames_peak_and_measure_it_without_hdr10_plus() {
     // SAFETY: The test's device, on this thread.
     let mut pass = unsafe { Direct::new(&device) }.unwrap();
     // SDR white 200 nits (2.5 x 80), a 400-nit display: headroom 2.
-    let output = Output { linear: true, color_scale: 2.5, headroom: 2.0 };
+    let output = Output { linear: true, dither_8bit: false, color_scale: 2.5, headroom: 2.0 };
     let white_nits = 200.0;
     let at = |pixels: &[[f32; 3]], x: usize, y: usize| pixels[y * 64 + x][1] * 80.0;
     // HDR10+ says 1000 nits: the block lands on the display's 400 nits.
@@ -193,7 +193,7 @@ fn hlg_pictures_are_drawn_for_the_display_never_as_pq() {
     let mut pass = unsafe { Direct::new(&device) }.unwrap();
     let code = |luma: u16| f64::from(luma - 64) / 876.0;
     // An HDR display (scRGB): 200-nit SDR white (2.5 x 80), 800-nit peak.
-    let output = Output { linear: true, color_scale: 2.5, headroom: 4.0 };
+    let output = Output { linear: true, dither_8bit: false, color_scale: 2.5, headroom: 4.0 };
     let tone = Tone { white_nits: 200.0, ..Tone::default() };
     let pixels = render(&device, &context, &mut pass, &picture, (64, 32), DXGI_FORMAT_R16G16B16A16_FLOAT, output, tone);
     let display = hlg_display(4.0, 200.0);
@@ -219,7 +219,7 @@ fn hlg_pictures_are_drawn_for_the_display_never_as_pq() {
     };
     assert!((converted[16 * 64 + 16][1] * 2.5 - pixels[16 * 64 + 16][1]).abs() < 0.02, "{:?} {:?}", converted[16 * 64 + 16], pixels[16 * 64 + 16]);
     // An SDR display: reference white at SDR white, highlights tone-mapped into it like PQ's.
-    let output = Output { linear: false, color_scale: 1.0, headroom: 1.0 };
+    let output = Output { linear: false, dither_8bit: false, color_scale: 1.0, headroom: 1.0 };
     let pixels = render(&device, &context, &mut pass, &picture, (64, 32), DXGI_FORMAT_R8G8B8A8_UNORM, output, Tone { white_nits: 80.0, ..Tone::default() });
     let reference = hlg_display(1.0, 80.0);
     let (a, b) = tonemap_factors(reference.peak, reference.white, 1.0).unwrap();
@@ -263,7 +263,7 @@ fn chroma_is_drawn_on_the_left_luma_sample_of_its_pair() {
     let picture = Picture { texture: texture.as_raw(), slice: 0, size: (16, 8), ten_bit: false, full_range: false, matrix: 1, transfer: Transfer::Sdr, centred_chroma: false };
     // SAFETY: The test's device, on this thread.
     let mut pass = unsafe { Direct::new(&device) }.unwrap();
-    let output = Output { linear: false, color_scale: 1.0, headroom: 1.0 };
+    let output = Output { linear: false, dither_8bit: false, color_scale: 1.0, headroom: 1.0 };
     let pixels = render(&device, &context, &mut pass, &picture, (16, 8), DXGI_FORMAT_R8G8B8A8_UNORM, output, Tone::default());
     let red: Vec<f32> = (0..16).map(|x| pixels[4 * 16 + x][0] - pixels[4 * 16 + x][1]).collect();
     assert!(red[4] > 0.3, "the sample's own column is not fully red: {red:?}");
@@ -466,7 +466,7 @@ fn hdr10_peak_measurement_reads_the_bound_slice_when_slice_is_nonzero() {
     };
     // SAFETY: Test device used on this thread.
     let mut pass = unsafe { Direct::new(&device) }.unwrap();
-    let output = Output { linear: true, color_scale: 2.5, headroom: 2.0 };
+    let output = Output { linear: true, dither_8bit: false, color_scale: 2.5, headroom: 2.0 };
     // Without static/measured peak yet, the picture draws un-tone-mapped: slice 1's 1000-nit block,
     // not slice 0's 10-nit dark pixels.
     let plain = render(
@@ -529,7 +529,7 @@ fn pending_histogram_generation_filtering_and_reset_invalidation() {
     };
     // SAFETY: Test device used on this thread.
     let mut pass = unsafe { Direct::new(&device) }.unwrap();
-    let output = Output { linear: true, color_scale: 2.5, headroom: 2.0 };
+    let output = Output { linear: true, dither_8bit: false, color_scale: 2.5, headroom: 2.0 };
     let measure_tone = Tone { white_nits: 200.0, dolby_vision: None, hdr10_plus: None, static_peak: Some(4000.0) };
     // Unexecuted submit never queues a staging slot.
     let target_desc = D3D11_TEXTURE2D_DESC {

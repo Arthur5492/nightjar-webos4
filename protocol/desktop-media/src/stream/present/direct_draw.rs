@@ -605,8 +605,9 @@ impl VideoTexture {
             picture.size = (w as u32, h as u32);
         }
         // SAFETY: `target_texture` is a live pooled SDL_Texture on `renderer`.
-        let (target_w, target_h, raw_target) = unsafe {
+        let (target_format, target_w, target_h, raw_target) = unsafe {
             (
+                (*target_texture).format,
                 (*target_texture).w,
                 (*target_texture).h,
                 SDL_GetPointerProperty(
@@ -635,6 +636,7 @@ impl VideoTexture {
         };
         let output = super::super::direct::Output {
             linear: target_linear,
+            dither_8bit: !target_linear && picture.ten_bit && target_format == SDL_PIXELFORMAT_RGBA32,
             // Intermediate RGB targets store 1.0 == white_nits; SDL applies SDR white point on present.
             color_scale: 1.0,
             headroom: target_headroom.max(1.0),
