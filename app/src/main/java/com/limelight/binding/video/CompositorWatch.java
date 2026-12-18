@@ -55,6 +55,11 @@ public final class CompositorWatch implements AutoCloseable {
         NightjarPolicyJni.compositorWatchOp(2, handle, handoffNs, renderNs, false);
     }
 
+    /** A callback arrived, but the codec supplied no independent presentation time. */
+    synchronized void onUntimedCallback(long releaseNs) {
+        if (!closed) NightjarPolicyJni.compositorWatchOp(7, handle, releaseNs, 0, false);
+    }
+
     /** Polls once per second for keepalive action ({@link #ACTION_NONE}..{@link #ACTION_STOP}). */
     public synchronized int poll(long nowNs, boolean overlayVisible, boolean manualKeepaliveOn) {
         if (closed) return ACTION_NONE;

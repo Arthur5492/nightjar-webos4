@@ -111,6 +111,44 @@ public class FrameLatencyStatsTest {
         assertEquals(8_000_000, stats.lastCaptureSubmitNs);
     }
 
+    @Test public void futureTimestampEchoInvalidatesOnlyDisplayEvidenceUntilDecoderReset() throws Exception {
+        FrameLatencyStats stats = new FrameLatencyStats();
+        stats.setPresentJitterEnabled(true);
+        for (int i = 0; i < 4; i++) {
+            long t = 20_000_000L * i;
+            stats.onFrameReceived(t + 1_000_000);
+            stats.onDecoderInput(i + 1, i + 1, t + 1_000_000, t + 2_000_000, t + 3_000_000, (char) 0);
+            stats.onDecoderOutput(0, i + 1, t + 5_000_000);
+            stats.onOutputHandedOff(0, t + 6_000_000, t + 12_000_000, true);
+            // A late callback alone proves nothing. Frame 2 proves the codec echoes the
+            // requested time. Later callbacks need not arrive early to be unreliable.
+            stats.onFrameRendered(i + 1, t + 12_000_000, t + (i == 1 ? 7_000_000 : 15_000_000));
+            if (i == 0) assertTrue(stats.getFrameRates(16_000_000)[FrameLatencyStats.PRESENTED_STAGE] > 0);
+        }
+        float[] rates = stats.getFrameRates(90_000_000);
+        assertTrue(rates[FrameLatencyStats.RENDERED_STAGE] > 0);
+        assertEquals(-1, rates[FrameLatencyStats.PRESENTED_STAGE], 0);
+        assertEquals(4, stats.summarize()[2][0], 0);
+        assertEquals(0, stats.summarize()[FrameLatencyStats.SCREEN_STAGE][0], 0);
+        assertTrue(stats.presentJitter(10_000_000).releaseTime);
+        assertNull(stats.takeScanoutLatency());
+        assertEquals(0, stats.getPresentDrops());
+        StringWriter csv = new StringWriter();
+        stats.writeCsv(csv);
+        String[] echo = csv.toString().split("\n")[1].split(",", -1);
+        assertEquals("32000000", echo[5]);
+        assertEquals("27000000", echo[30]);
+        assertEquals("render_time_unverified", echo[7]);
+        for (int field : new int[] {10, 11, 14, 15, 22}) assertEquals("", echo[field]);
+
+        stats.discardPending("reset");
+        decodedAndReleased(stats, 5);
+        stats.onOutputHandedOff(0, 6_000_000, 12_000_000, true);
+        stats.onFrameRendered(5, 15_000_000, 20_000_000);
+        assertTrue(stats.getFrameRates(20_000_000)[FrameLatencyStats.PRESENTED_STAGE] > 0);
+        assertNotNull(stats.takeScanoutLatency());
+    }
+
     @Test public void ourStackCountsOnlyTheQueueAndDisplayWaitsWorthReporting() throws Exception {
         FrameLatencyStats stats = new FrameLatencyStats();
         stats.onFrameReceived(1_000_000);
