@@ -75,6 +75,8 @@ pub struct PlanesPass {
     wrapped: Option<Wrapped>,
     /// The set the shown picture is sampled from, in place (`PlaneHandoff::Sample`).
     handover: Handover<Lease>,
+    #[cfg(pyrowave_metal)]
+    metal_held: Option<Lease>,
     /// The render states drawing the wrapped images of VA-API pictures sampled in place
     /// (`vulkan_video::Planes::sample`), by their luma texture, made on first use, with the
     /// textures they draw. The textures belong to the presenter's planes, which outlive the pass.
@@ -222,6 +224,10 @@ impl PlanesPass {
     /// Whether the pass reads `planes` the way it was made for (`for_planes`): in place, or from
     /// its own textures.
     pub fn suits(&self, planes: &Planes) -> bool {
+        #[cfg(pyrowave_metal)]
+        if let Some(held) = &self.metal_held {
+            return std::ptr::eq(held.planes().as_ref(), planes);
+        }
         samples_in_place(planes) == self.textures[0].is_null()
     }
 
@@ -340,13 +346,17 @@ impl PlanesPass {
     /// As `draw_bound`, and `textures` live textures of the renderer's device that outlive the pass.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub unsafe fn draw_sampled_textures(&mut self, renderer: *mut SDL_Renderer, target: *mut SDL_Texture, textures: [*mut SDL_GPUTexture; 2], parameters: &[u32; 8]) -> Result<(), String> {
+        // SAFETY: NV12 binds the same interleaved chroma texture to both chroma samplers.
+        unsafe { self.draw_sampled_planes(renderer, target, [textures[0], textures[1], textures[1]], parameters) }
+    }
+
+    unsafe fn draw_sampled_planes(&mut self, renderer: *mut SDL_Renderer, target: *mut SDL_Texture, textures: [*mut SDL_GPUTexture; 3], parameters: &[u32; 8]) -> Result<(), String> {
         let key = textures[0] as usize;
         // SAFETY: Caller guarantees `renderer`, `target`, and `textures` are live and outlive the pass.
         unsafe {
             let state = match self.sampled_states.get(&key) {
                 Some(&(state, _)) => state,
                 None => {
-                    let textures = [textures[0], textures[1], textures[1]];
                     let state = self.make_state(renderer, textures)?;
                     self.sampled_states.insert(key, (state, textures));
                     state
@@ -391,6 +401,8 @@ impl PlanesPass {
         let mut pass = Self {
             renderer, device, shader: ptr::null_mut(), sampler: ptr::null_mut(), textures: [ptr::null_mut(); 3],
             transfer: ptr::null_mut(), state: ptr::null_mut(), bound: [ptr::null_mut(); 3], sizes, sample_bytes, semi_planar: false,
+            #[cfg(pyrowave_metal)]
+            metal_held: None,
             wrapped: None, handover: Handover::default(), sampled_states: Default::default(), sampled_active: ptr::null_mut(),
             last_uniforms: Default::default(),
             mask: ptr::null_mut(), mask_made: None, mask_failed: false, decode_watchdog: DecodeWatchdog::default(),
@@ -503,6 +515,21 @@ impl PlanesPass {
     /// # Safety
     /// `renderer` and `target` must be live and the pass the one made on this renderer.
     pub unsafe fn draw(&mut self, renderer: *mut SDL_Renderer, target: *mut SDL_Texture, lease: &Lease, decode_value: u64, parameters: &[u32; 8], stages: &mut Stages<2>) -> Result<(), String> {
+        #[cfg(pyrowave_metal)]
+        if let Some(textures) = lease.planes().metal_textures() {
+            // Flush draws of the previous set before returning its lease. SDL cycles textures
+            // still referenced by a command buffer. The decode is already on SDL's Metal queue.
+            // SAFETY: The lease keeps this decoder's textures alive across redraws and the
+            // renderer owns the device on which they were created.
+            unsafe {
+                if !SDL_FlushRenderer(renderer) { return Err(crate::sdl::error()); }
+                self.metal_held = Some(lease.hand_over().ok_or("the Metal plane set was already returned")?);
+                let step = Instant::now();
+                self.draw_sampled_planes(renderer, target, textures.set(lease.set()), parameters)?;
+                stages.add(super::pyrowave_gpu::PASSES, step);
+                return Ok(());
+            }
+        }
         if let Some(images) = lease.planes().images() {
             let images = images.clone();
             if !self.suits(lease.planes()) {
@@ -797,6 +824,8 @@ impl PlanesPass {
 
 /// Whether the presenter samples `planes` in place (images on the renderer's device, not copied).
 fn samples_in_place(planes: &Planes) -> bool {
+    #[cfg(pyrowave_metal)]
+    if planes.metal_textures().is_some() { return true; }
     planes.images().is_some_and(|images| images.handoff() == PlaneHandoff::Sample)
 }
 

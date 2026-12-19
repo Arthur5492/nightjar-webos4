@@ -27,7 +27,8 @@ use crate::gamepad_types::MAX_PADS;
 use crate::usb_arbitration::{self, Registry};
 
 use super::hid::{
-    OpenFailureOutcome, OpenFailureTracker, collect_sc26_candidate, is_sc26_hid_ids_for_os,
+    OpenFailureOutcome, OpenFailureTracker, collect_sc26_candidate,
+    is_linux_hidraw_permission_error, is_sc26_hid_ids_for_os,
 };
 
 #[derive(Default)]
@@ -1779,6 +1780,7 @@ fn sc26_open_failure_notifies_once_and_rearms_only_on_a_granted_open() {
         OpenFailureOutcome {
             logged: true,
             emit_permission_notice: true,
+            emit_hidraw_permission_notice: false,
         }
     );
     assert_eq!(backend.request_calls.load(Ordering::Acquire), 0, "explained first, prompt deferred");
@@ -1793,6 +1795,7 @@ fn sc26_open_failure_notifies_once_and_rearms_only_on_a_granted_open() {
         OpenFailureOutcome {
             logged: false,
             emit_permission_notice: false,
+            emit_hidraw_permission_notice: false,
         }
     );
     assert_eq!(backend.request_calls.load(Ordering::Acquire), 1, "prompted on the next attempt");
@@ -1914,6 +1917,229 @@ fn sc26_open_failure_notifies_once_and_rearms_only_on_a_granted_open() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(async_mgr.count(), 1);
+    assert_eq!(async_mgr.take_permission_notice(), None);
+    async_mgr.shutdown();
+}
+
+#[test]
+fn linux_hidraw_permission_denial_notifies_once_without_prompting() {
+    use std::sync::atomic::AtomicUsize;
+
+    assert!(is_linux_hidraw_permission_error(
+        "hidraw open /dev/hidraw4 failed: Permission denied (os error 13)"
+    ));
+    assert!(is_linux_hidraw_permission_error(
+        "hidraw open /dev/hidraw4 failed: Operation not permitted (os error 1)"
+    ));
+    assert!(is_linux_hidraw_permission_error("PERMISSION DENIED"));
+    assert!(is_linux_hidraw_permission_error("open failed (os error 13)"));
+    assert!(is_linux_hidraw_permission_error("open failed (os error 1)"));
+    assert!(!is_linux_hidraw_permission_error(
+        "hidraw open /dev/hidraw4 failed: No such device or address (os error 19)"
+    ));
+    assert!(!is_linux_hidraw_permission_error(
+        "hidraw open /dev/hidraw4 failed: Device or resource busy (os error 16)"
+    ));
+    assert!(!is_linux_hidraw_permission_error("open failed (os error 10)"));
+    assert!(!is_linux_hidraw_permission_error("open failed (os error 11)"));
+    assert!(!is_linux_hidraw_permission_error("open failed (os error 130)"));
+    assert!(!is_linux_hidraw_permission_error(
+        "hidraw open /dev/hidraw4 failed: No such file or directory (os error 2)"
+    ));
+
+    struct LinuxPermissionBackendState {
+        fail_error: Option<String>,
+        open_calls: usize,
+    }
+
+    struct LinuxPermissionBackend {
+        state: Mutex<LinuxPermissionBackendState>,
+        request_calls: AtomicUsize,
+    }
+
+    impl HidBackend for LinuxPermissionBackend {
+        fn enumerate_sc26(&self) -> Vec<HidDeviceInfo> {
+            vec![HidDeviceInfo {
+                path: "/dev/hidraw4".into(),
+                vid: VALVE_VENDOR_ID,
+                pid: SC26_PUCK_PRODUCT_ID,
+                usage_page: 0,
+                interface_number: 2,
+                busid: Some("3-3".into()),
+            }]
+        }
+
+        fn open(&self, _path: &str) -> Result<Box<dyn HidDevice>, String> {
+            let mut st = self.state.lock().unwrap();
+            st.open_calls += 1;
+            if let Some(err) = &st.fail_error {
+                return Err(err.clone());
+            }
+            Ok(Box::new(MockHidDevice {
+                state: Arc::new(Mutex::new(MockState::default())),
+            }))
+        }
+
+        fn checks_input_monitoring(&self) -> bool {
+            false
+        }
+
+        fn checks_hidraw_permission(&self) -> bool {
+            true
+        }
+
+        fn input_monitoring_missing(&self) -> bool {
+            false
+        }
+
+        fn request_input_monitoring(&self) {
+            self.request_calls.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let backend = Arc::new(LinuxPermissionBackend {
+        state: Mutex::new(LinuxPermissionBackendState {
+            fail_error: Some("hidraw open /dev/hidraw4 failed: Permission denied (os error 13)".into()),
+            open_calls: 0,
+        }),
+        request_calls: AtomicUsize::new(0),
+    });
+
+    // 1. Direct tracker check: non-permission errors do not emit a notice; EACCES notifies once
+    // without calling macOS request_input_monitoring().
+    let mut tracker = OpenFailureTracker::default();
+    let other_err = tracker.note_failed(
+        "/dev/hidraw4",
+        "hidraw open /dev/hidraw4 failed: No such device or address (os error 19)",
+        backend.as_ref(),
+    );
+    assert_eq!(
+        other_err,
+        OpenFailureOutcome {
+            logged: true,
+            emit_permission_notice: false,
+            emit_hidraw_permission_notice: false,
+        }
+    );
+
+    let first = tracker.note_failed(
+        "/dev/hidraw4",
+        "hidraw open /dev/hidraw4 failed: Permission denied (os error 13)",
+        backend.as_ref(),
+    );
+    assert_eq!(
+        first,
+        OpenFailureOutcome {
+            logged: true,
+            emit_permission_notice: false,
+            emit_hidraw_permission_notice: true,
+        }
+    );
+    let repeat = tracker.note_failed(
+        "/dev/hidraw4",
+        "hidraw open /dev/hidraw4 failed: Permission denied (os error 13)",
+        backend.as_ref(),
+    );
+    assert_eq!(
+        repeat,
+        OpenFailureOutcome {
+            logged: false,
+            emit_permission_notice: false,
+            emit_hidraw_permission_notice: false,
+        }
+    );
+    tracker.retain_present(&[]);
+    let after_vanish = tracker.note_failed(
+        "/dev/hidraw4",
+        "hidraw open /dev/hidraw4 failed: Permission denied (os error 13)",
+        backend.as_ref(),
+    );
+    assert!(after_vanish.logged);
+    assert!(!after_vanish.emit_hidraw_permission_notice);
+    assert!(!after_vanish.emit_permission_notice);
+    assert_eq!(backend.request_calls.load(Ordering::Acquire), 0);
+
+    // Once an open succeeds, the tracker re-arms for a future denial.
+    tracker.note_opened("/dev/hidraw4", backend.as_ref());
+    let after_ok = tracker.note_failed(
+        "/dev/hidraw4",
+        "hidraw open /dev/hidraw4 failed: Operation not permitted (os error 1)",
+        backend.as_ref(),
+    );
+    assert!(after_ok.logged && after_ok.emit_hidraw_permission_notice);
+    assert!(!after_ok.emit_permission_notice);
+    assert_eq!(backend.request_calls.load(Ordering::Acquire), 0);
+
+    // 2. End-to-end sync Sc26Manager check.
+    let reg = Registry::default();
+    let mut mgr = Sc26Manager::with_backend(Arc::clone(&backend) as Arc<dyn HidBackend>);
+    mgr.scan(&reg, &[], false, 4, true);
+    let notice = mgr
+        .take_permission_notice()
+        .expect("first denied Linux hidraw open emits notice");
+    assert!(notice.contains("/dev/hidraw4"), "{notice}");
+    assert!(
+        notice.contains("70-nightjar-steam-controller.rules"),
+        "{notice}"
+    );
+    assert!(notice.contains("input"), "{notice}");
+    assert!(!notice.contains("Input Monitoring"), "{notice}");
+
+    mgr.scan(&reg, &[], false, 4, true);
+    mgr.scan(&reg, &[], false, 4, true);
+    assert_eq!(mgr.take_permission_notice(), None);
+    assert_eq!(backend.request_calls.load(Ordering::Acquire), 0);
+
+    backend.state.lock().unwrap().fail_error = None;
+    mgr.scan(&reg, &[], false, 4, true);
+    assert_eq!(mgr.open_count(), 1);
+    assert_eq!(mgr.take_permission_notice(), None);
+
+    // 3. End-to-end async worker Sc26Manager check.
+    {
+        let mut st = backend.state.lock().unwrap();
+        st.fail_error = Some("hidraw open /dev/hidraw4 failed: Permission denied (os error 13)".into());
+        st.open_calls = 0;
+    }
+    let mut async_mgr = Sc26Manager::with_worker_backend_intervals(
+        Arc::clone(&backend) as Arc<dyn HidBackend>,
+        Duration::from_millis(10),
+        Duration::from_secs(1),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut worker_notice = None;
+    while Instant::now() < deadline {
+        async_mgr.scan(&reg, &[], false, 4, false);
+        if let Some(n) = async_mgr.take_permission_notice() {
+            worker_notice = Some(n);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        worker_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("/dev/hidraw4")
+                && n.contains("70-nightjar-steam-controller.rules")
+                && !n.contains("Input Monitoring")),
+        "worker must emit Linux hidraw permission notice once: {worker_notice:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while backend.state.lock().unwrap().open_calls < 3 {
+        assert!(Instant::now() < deadline, "worker did not retry the denied open");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    async_mgr.scan(&reg, &[], false, 4, true);
+    assert_eq!(async_mgr.take_permission_notice(), None);
+    assert_eq!(backend.request_calls.load(Ordering::Acquire), 0);
+
+    backend.state.lock().unwrap().fail_error = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && async_mgr.open_count() == 0 {
+        async_mgr.scan(&reg, &[], false, 4, true);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(async_mgr.open_count(), 1);
     assert_eq!(async_mgr.take_permission_notice(), None);
     async_mgr.shutdown();
 }

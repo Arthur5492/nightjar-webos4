@@ -2222,3 +2222,4 @@
 ["Keep Wi-Fi awake turned on for this stream", "Удержание Wi-Fi включено для этого стрима"]
 ["Keep Wi-Fi awake turned off", "Удержание Wi-Fi выключено"]
 ["Wi-Fi streaming mode was refused by {} (error {}). Windows may still run background Wi-Fi scans during the stream, causing periodic frame drops. Update the Wi-Fi driver or lower Roaming Aggressiveness in Device Manager.", "Режим потоковой передачи Wi-Fi отклонён адаптером {0} (ошибка {1}). Windows может продолжать фоновое сканирование Wi-Fi во время стрима, вызывая периодические потери кадров. Обновите драйвер Wi-Fi или снизьте агрессивность роуминга в Диспетчере устройств."]
+["No permission to open {} for your Steam Controller. Install 70-nightjar-steam-controller.rules or add your user to the input group, then reconnect it.", "Нет прав на открытие {0} для Steam Controller. Установите 70-nightjar-steam-controller.rules или добавьте пользователя в группу input, затем переподключите его."]

@@ -168,8 +168,8 @@ impl Gamepads {
         })
     }
 
-    /// Takes a one-time notice when macOS denied raw HID access to a physical SC26 controller
-    /// due to missing Input Monitoring permission (`nightjar#336`).
+    /// Takes a one-time notice when raw HID access to a physical SC26 controller was denied
+    /// (macOS Input Monitoring, `nightjar#336`, or Linux `/dev/hidraw*` permissions, `nightjar#410`).
     pub fn take_sc26_permission_notice(&mut self) -> Option<String> {
         self.sc26.take_permission_notice()
     }

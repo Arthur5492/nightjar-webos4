@@ -39,6 +39,8 @@ mod unix;
 pub use unix::*;
 #[cfg(target_os = "macos")]
 pub mod own_vulkan;
+#[cfg(pyrowave_metal)]
+pub mod metal;
 // Unix (Linux and macOS) plus tests on every platform so the deadline logic is tested on every host.
 #[cfg(any(unix, test))]
 mod watchdog;

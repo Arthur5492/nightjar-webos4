@@ -115,6 +115,8 @@ pub(super) enum WorkerEvent {
     },
     PermissionRequired {
         epoch: u64,
+        /// `Some(path)` for Linux `/dev/hidraw*` permission denials; `None` for macOS Input Monitoring.
+        linux_hidraw_path: Option<String>,
     },
 }
 
@@ -131,7 +133,7 @@ impl WorkerEvent {
             | Self::Input { epoch, .. }
             | Self::Battery { epoch, .. }
             | Self::Disconnected { epoch, .. }
-            | Self::PermissionRequired { epoch } => *epoch,
+            | Self::PermissionRequired { epoch, .. } => *epoch,
         }
     }
 }
@@ -1035,7 +1037,21 @@ fn run_sc26_worker(
                             );
                         }
                         if outcome.emit_permission_notice {
-                            push_worker_event(&shared, WorkerEvent::PermissionRequired { epoch });
+                            push_worker_event(
+                                &shared,
+                                WorkerEvent::PermissionRequired {
+                                    epoch,
+                                    linux_hidraw_path: None,
+                                },
+                            );
+                        } else if outcome.emit_hidraw_permission_notice {
+                            push_worker_event(
+                                &shared,
+                                WorkerEvent::PermissionRequired {
+                                    epoch,
+                                    linux_hidraw_path: Some(info.path),
+                                },
+                            );
                         }
                         continue;
                     }

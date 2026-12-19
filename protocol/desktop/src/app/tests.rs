@@ -12,14 +12,25 @@ fn windows_only_uses_scrgb_swapchain_for_hdr_10bit_sdr_and_ai_on_hdr_display() {
         ..default.clone()
     };
     let ai = config::Settings { upscaling: config::Upscaling::Ai, ..default.clone() };
+    let sdr10 = config::Settings { sdr_10bit: true, ..default.clone() };
     for display_hdr in [false, true] {
         assert!(!windows_needs_linear(&default, display_hdr), "default SDR stream uses 8-bit BGRA swapchain");
         for upscaling in [config::Upscaling::Bilinear, config::Upscaling::Fsr1, config::Upscaling::Sgsr1] {
             assert!(!windows_needs_linear(&config::Settings { upscaling, ..sdr_shaders.clone() }, display_hdr));
         }
         assert!(windows_needs_linear(&config::Settings { hdr: true, ..default.clone() }, display_hdr));
-        assert!(windows_needs_linear(&config::Settings { sdr_10bit: true, ..default.clone() }, display_hdr));
     }
+    // 10-bit SDR stays on 8-bit BGRA (dithered) when Windows HDR is off, and uses scRGB only on
+    // HDR-active displays without hybrid Optimus mismatch.
+    assert!(!windows_needs_linear(&sdr10, false));
+    assert!(windows_needs_linear(&sdr10, true));
+    assert!(!win_renderer::windows_sdr10_uses_scrgb(false, false, None));
+    assert!(!win_renderer::windows_sdr10_uses_scrgb(true, true, None));
+    assert!(win_renderer::windows_sdr10_uses_scrgb(true, false, None));
+    assert!(win_renderer::windows_sdr10_uses_scrgb(false, true, Some("1")));
+    assert!(!win_renderer::windows_sdr10_uses_scrgb(true, false, Some("0")));
+    assert!(!win_renderer::windows_needs_linear_with(&sdr10, true, false));
+    assert_eq!(win_renderer::WINDOWS_SDR10_SCRGB_ENV, "NIGHTJAR_WINDOWS_SDR10_SCRGB");
     // RTX Video HDR needs the linear swapchain, only where the display shows HDR.
     assert!(windows_needs_linear(&ai, true));
     assert!(!windows_needs_linear(&ai, false));

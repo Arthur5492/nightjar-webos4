@@ -100,8 +100,9 @@ final class HomeHero {
     static GameDetailModel modelOf(HomeModel.GameCard card, ComputerDetails host, ConsoleSnapshot snapshot) {
         String stableId = card.source != null ? card.source.stableId() : "";
         boolean nativeHost = host.caps.has(HostCapabilities.Feature.NATIVE_API);
+        boolean online = host.state == ComputerDetails.State.ONLINE;
         return GameDetailModel.of(snapshot, card.hostUuid, OpenPlay.listedAs(snapshot.host(card.hostUuid), stableId, card.appId),
-                card.title, host.displayName(), host.state == ComputerDetails.State.ONLINE, nativeHost, false);
+                card.title, host.displayName(), online, nativeHost, false, online ? host.hasRunningGame() : null);
     }
 
     /**

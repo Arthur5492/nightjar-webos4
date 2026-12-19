@@ -116,11 +116,13 @@ pub struct Picture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transfer { Sdr, Pq, Hlg }
 
-/// What the back buffer wants: scRGB (`linear`) or sRGB, SDL's color scale (with the SDR white
-/// level) and the display's headroom over SDR white.
+/// What the back buffer wants: scRGB (`linear`) or sRGB (with optional 8-bit ordered dither
+/// for 10-bit pictures), SDL's color scale (with the SDR white level) and the display's headroom
+/// over SDR white.
 #[derive(Clone, Copy)]
 pub struct Output {
     pub linear: bool,
+    pub dither_8bit: bool,
     pub color_scale: f32,
     pub headroom: f32,
 }
@@ -267,6 +269,7 @@ fn flags(picture: &Picture, output: &Output, tonemap: bool) -> u32 {
     u32::from(picture.ten_bit) | u32::from(picture.full_range) << 1 | (picture.matrix & 3) << 2
         | u32::from(picture.transfer == Transfer::Pq) << 4 | u32::from(output.linear) << 5 | u32::from(tonemap) << 6
         | u32::from(picture.transfer == Transfer::Hlg) << 7 | u32::from(picture.centred_chroma) << 8
+        | u32::from(!output.linear && output.dither_8bit) << 9
 }
 
 /// Decoder texture descriptions, asked once per texture and cached across the shared texture ring.
@@ -494,7 +497,12 @@ impl Direct {
             self.facts.clear();
         }
         let hlg = picture.transfer == Transfer::Hlg;
-        let output = Output { linear: hlg || linear, color_scale: 1.0, headroom: if hlg { headroom } else { 1.0 } };
+        let output = Output {
+            linear: hlg || linear,
+            dither_8bit: false,
+            color_scale: 1.0,
+            headroom: if hlg { headroom } else { 1.0 },
+        };
         let tone = Tone { white_nits, ..Tone::default() };
         // SAFETY: caller upholds `draw` contract.
         unsafe { self.draw(target, [0.0, 0.0, size.0 as f32, size.1 as f32], picture, output, tone, lock) }
@@ -740,8 +748,10 @@ impl Direct {
             let target = target.ok_or("no back buffer view")?;
             let mut scale = 1.0;
             SDL_GetRenderColorScale(renderer, &mut scale);
+            let linear = SDL_GetNumberProperty(properties, SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER, i64::from(SDL_COLORSPACE_SRGB.0)) == i64::from(SDL_COLORSPACE_SRGB_LINEAR.0);
             let output = Output {
-                linear: SDL_GetNumberProperty(properties, SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER, i64::from(SDL_COLORSPACE_SRGB.0)) == i64::from(SDL_COLORSPACE_SRGB_LINEAR.0),
+                linear,
+                dither_8bit: !linear && picture.ten_bit,
                 color_scale: scale * SDL_GetFloatProperty(properties, SDL_PROP_RENDERER_SDR_WHITE_POINT_FLOAT, 1.0),
                 headroom: SDL_GetFloatProperty(properties, SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT, 1.0),
             };
@@ -849,10 +859,13 @@ mod tests {
     #[test]
     fn transfers_set_their_own_shader_flags() {
         let picture = |transfer| Picture { texture: std::ptr::null_mut(), slice: 0, size: (1, 1), ten_bit: true, full_range: false, matrix: 2, transfer, centred_chroma: false };
-        let output = Output { linear: true, color_scale: 1.0, headroom: 4.0 };
+        let output = Output { linear: true, dither_8bit: true, color_scale: 1.0, headroom: 4.0 };
         assert_eq!(flags(&picture(Transfer::Pq), &output, false) & (1 << 4 | 1 << 7), 1 << 4);
         assert_eq!(flags(&picture(Transfer::Hlg), &output, false) & (1 << 4 | 1 << 7), 1 << 7, "HLG is never drawn as PQ");
         assert_eq!(flags(&picture(Transfer::Sdr), &output, false) & (1 << 4 | 1 << 7), 0);
+        assert_eq!(flags(&picture(Transfer::Sdr), &output, false) & (1 << 9), 0, "linear scRGB never enables 8-bit dither");
+        let srgb_dither = Output { linear: false, dither_8bit: true, color_scale: 1.0, headroom: 1.0 };
+        assert_eq!(flags(&picture(Transfer::Sdr), &srgb_dither, false) & (1 << 9), 1 << 9, "8-bit sRGB target enables ordered dither flag");
     }
 
     #[test]
@@ -1062,7 +1075,7 @@ mod tests {
                 transfer: Transfer::Sdr,
                 centred_chroma: false,
             };
-            let output = Output { linear: true, color_scale: 1.0, headroom: 1.0 };
+            let output = Output { linear: true, dither_8bit: false, color_scale: 1.0, headroom: 1.0 };
             let viewport = [0.0, 0.0, 16.0, 16.0];
             for _ in 0..2 {
                 pass.draw(&rtv, viewport, &picture, output, Tone::default(), |f| f()).unwrap();

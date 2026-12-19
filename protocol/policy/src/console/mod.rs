@@ -27,7 +27,7 @@ pub use merge::{
 pub use projections::{
     active, classic_app, continue_playing, detail, entry_key_of, favourite_for, favourite_games,
     favourite_of, has_live_library, host_line, is_starred, last_played, live, neighbour,
-    recheck_running, recently_shown, saved_classic_app, stream_summary, Continue, Detail,
+    recheck_quit, recheck_running, recently_shown, runs_for_another_device, saved_classic_app, stream_summary, Continue, Detail,
     EndAction, GameState, HostLine, Playing, Recently, Running, Starred,
 };
 

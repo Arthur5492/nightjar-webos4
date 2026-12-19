@@ -540,6 +540,34 @@ pub fn recheck_running(named: Option<i32>, now: Option<i32>) -> Running {
     }
 }
 
+/// [`recheck_running`] for a confirmed Quit game. A prompt opened for a game only the library
+/// marks running names nothing (`named` None, serverinfo shows it to its owner alone), and the
+/// PC still runs it while the library says so: the quit goes ahead rather than doing nothing.
+pub fn recheck_quit(named: Option<i32>, now: Option<i32>, library_running: bool) -> Running {
+    match recheck_running(named, now) {
+        Running::Gone if named.is_none() && library_running => Running::Same,
+        running => running,
+    }
+}
+
+/// Whether `app_id` runs on the PC for another device only: the library marks the PC's current
+/// game running whoever owns it, while serverinfo names it only to its owner. With serverinfo read
+/// (`serverinfo_running` Some) and nothing in it for this device, and no session of the game here,
+/// there is nothing of this device's to resume: a `/resume` is refused as no longer running.
+pub fn runs_for_another_device(source: &Source<'_>, app_id: u32, serverinfo_running: Option<Option<i32>>) -> bool {
+    let Some(None) = serverinfo_running else {
+        return false;
+    };
+    let library_running = source
+        .library
+        .and_then(|l| l.games.iter().find(|g| g.app_id == app_id))
+        .is_some_and(|g| g.running);
+    let session_active = source.session.is_some_and(|s| {
+        matches!(s.state, State::Preparing | State::Launching | State::Streaming | State::Suspended)
+    });
+    source.online && source.paired && library_running && !session_active
+}
+
 /// Adjacent index when removing an item at `index` from a list of length `len`.
 pub fn neighbour(len: usize, index: usize) -> Option<usize> {
     if len <= 1 || index >= len {

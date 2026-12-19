@@ -591,21 +591,84 @@ fn tab_walks_the_header_left_to_right_and_the_actions_sit_at_the_right_edge() {
     // search and the PC capsule are elsewhere.
     let mut f = Frames::new(record("Paired", true, false), Reach::Online);
     let stops = header_stops(&mut f);
-    assert_eq!(stops.len(), 5, "Home, PCs, Settings, Help and Add PC: {stops:?}");
+    assert_eq!(stops.len(), 6, "Home, PCs, Settings, Help, Add PC and Power: {stops:?}");
     assert!(stops.windows(2).all(|w| w[0].right() <= w[1].left()), "in reading order: {stops:?}");
     assert!(stops[3].right() < 640.0, "the destinations sit at the left: {stops:?}");
-    assert!(1280.0 - stops[4].right() < 80.0, "Add PC is at the right edge: {:?}", stops[4]);
+    assert!(1280.0 - stops[5].right() < 80.0, "Power is at the right edge: {:?}", stops[5]);
     assert!(shows(&f, "Add PC") && !shows(&f, "Ctrl K"), "{:?}", f.drawn);
     // Hit targets a finger or a pointer finds: no destination is shorter than 36 points.
     assert!(stops.iter().all(|r| r.height() >= 36.0), "{stops:?}");
 
-    // Home shows all four destinations in order, one after the other.
+    // Home shows all four destinations in order, one after the other, then Search, PC and Power.
     let mut f = Frames::new(record("Paired", true, false), Reach::Online);
     f.l.go(Screen::Home);
     f.settle();
     let stops = header_stops(&mut f);
-    assert_eq!(stops.len(), 6, "Home, PCs, Settings, Help, the search and the PC: {stops:?}");
+    assert_eq!(stops.len(), 7, "Home, PCs, Settings, Help, the search, the PC and Power: {stops:?}");
     assert!(stops[..4].windows(2).all(|w| w[0].right() <= w[1].left() && w[1].left() - w[0].right() < 12.0), "in reading order, together: {stops:?}");
+    assert!(stops.windows(2).all(|w| w[0].right() <= w[1].left()), "in reading order: {stops:?}");
+}
+
+#[test]
+fn top_bar_power_button_opens_confirm_exit_across_desktop_screens_and_hides_on_ios_and_tv() {
+    let power_rect = |f: &Frames| f.ctx.read_response(Id::unique("top-power")).map(|r| r.rect);
+
+    // Home, PCs, and Settings all offer the 48×48 touch-sized power capsule opening ConfirmExit.
+    for screen in [Screen::Home, Screen::Hosts, Screen::Settings] {
+        let mut f = Frames::new(record("Paired", true, false), Reach::Online);
+        f.l.go(screen);
+        f.settle();
+        let rect = power_rect(&f).unwrap_or_else(|| panic!("{screen:?}: power button is drawn"));
+        assert!(rect.width() >= 48.0 && rect.height() >= 48.0, "{screen:?}: touch target {rect:?}");
+        let commands = f.click_at(rect.center(), egui::PointerButton::Primary);
+        assert!(commands.is_empty(), "{screen:?}: tapping power asks before quitting");
+        assert!(matches!(f.l.dialog, Dialog::ConfirmExit), "{screen:?}: opens ConfirmExit");
+        assert!(shows(&f, "Close Nightjar?") && shows(&f, "Close Nightjar"), "{:?}", f.drawn);
+        // Confirming Close Nightjar emits Command::Quit.
+        let quit = f.press(Key::Enter);
+        assert!(quit.iter().any(|c| matches!(c, Command::Quit)), "{screen:?}: confirms quit");
+    }
+
+    // First-run PCs screen also keeps the power button reachable.
+    let mut f = first_run_frames(Vec::new());
+    f.l.go(Screen::Hosts);
+    f.settle();
+    let rect = power_rect(&f).expect("first-run PCs power button");
+    f.click_at(rect.center(), egui::PointerButton::Primary);
+    assert!(matches!(f.l.dialog, Dialog::ConfirmExit));
+
+    // Keyboard/gamepad activation opens ConfirmExit and Escape restores focus to top-power.
+    let mut f = Frames::new(record("Paired", true, false), Reach::Online);
+    f.l.go(Screen::Home);
+    f.settle();
+    f.ctx.memory_mut(|m| m.request_focus(Id::unique("top-power")));
+    f.settle();
+    assert_eq!(f.ctx.memory(|m| m.focused()), Some(Id::unique("top-power")));
+    f.press(Key::Enter);
+    assert!(matches!(f.l.dialog, Dialog::ConfirmExit));
+    f.press(Key::Escape);
+    assert!(f.no_dialog());
+    assert_eq!(f.ctx.memory(|m| m.focused()), Some(Id::unique("top-power")));
+
+    // Narrow 150%-zoom window in German keeps the power button separated from the PC capsule.
+    let mut f = Frames::new(record("Wohnzimmer-PC mit Radeon RX 7900 XT 20GB", true, false), Reach::Online);
+    fit_150(&mut f);
+    f.l.go(Screen::Home);
+    f.settle();
+    assert_fits(&f, "Home at 150% with power button", false);
+    let power = power_rect(&f).expect("power button at 150%");
+    let pc = f.ctx.read_response(Id::unique("top-pc")).expect("pc capsule at 150%").rect;
+    assert!(pc.right() < power.left(), "PC capsule {pc:?} clears power button {power:?}");
+
+    // Hidden on iOS and TV, where quitting via a top-bar button is not platform convention.
+    for (ios, tv) in [(true, false), (false, true)] {
+        let mut f = Frames::new(record("Paired", true, false), Reach::Online);
+        f.l.ios = ios;
+        f.l.tv = tv;
+        f.l.go(Screen::Home);
+        f.settle();
+        assert!(power_rect(&f).is_none(), "ios={ios} tv={tv}: power button stays hidden");
+    }
 }
 
 /// The page shown marks its destination in the top bar, below the top level too: a PC's library

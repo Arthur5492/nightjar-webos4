@@ -103,6 +103,13 @@ struct Slot {
     native_picture: Option<NativePicture>,
 }
 
+/// Whether `vk_wrapped` should evict its cached entries to return pinned frames to FFmpeg's pool
+/// before falling back permanently to plane copies.
+const MAX_VK_EVICTIONS: u32 = 2;
+const fn should_evict_vk_wrapped(entries: usize, limit: usize, evictions: u32) -> bool {
+    entries >= limit && evictions < MAX_VK_EVICTIONS
+}
+
 /// What `Planes` keeps to sample pictures in place.
 pub(super) struct Sampling {
     switched_on: bool,
@@ -131,6 +138,8 @@ pub(super) struct Sampling {
     /// is probed once, not per picture).
     vk_wrapped: HashMap<(usize, usize), VkWrapped>,
     vk_probe: HashMap<(usize, usize), bool>,
+    /// Number of times `vk_wrapped` was evicted to return pinned frames to FFmpeg's pool.
+    vk_evictions: u32,
     /// Sampling a Vulkan-video picture failed on the device: such pictures are copied from now on.
     vk_off: bool,
     said_vk_sample: bool,
@@ -179,6 +188,7 @@ impl Sampling {
             vk_locks: None,
             vk_wrapped: HashMap::new(),
             vk_probe: HashMap::new(),
+            vk_evictions: 0,
             vk_off: false,
             said_vk_sample: false,
             said_vk_copy: false,
@@ -1275,6 +1285,24 @@ impl Planes {
                 return Ok(None);
             }
             let Some(textures) = self.wrap_vk_video(frame, images, separate) else {
+                // Release any previously sampled Vulkan-video picture before falling back to copy
+                // so the last wrapped frame is not kept pinned until `Planes::drop` (`nightjar#414`).
+                let held_vk = self
+                    .sampling
+                    .as_ref()
+                    .is_some_and(|s| s.vk_state.held() > 0);
+                if held_vk && !self.end_sampling() {
+                    if let Some(s) = self.sampling.as_mut() {
+                        s.vk_off = true;
+                    }
+                    return Err(
+                        "earlier sampled Vulkan-video pictures could not be released before falling back to copy"
+                            .into(),
+                    );
+                }
+                if let Some(s) = self.sampling.as_mut() {
+                    s.vk_off = true;
+                }
                 return Ok(None);
             };
             let held = av_frame_clone(frame);
@@ -1740,13 +1768,24 @@ impl Planes {
             return Some(wrapped.textures);
         }
         if sampling.vk_wrapped.len() >= WRAPPED_LIMIT {
-            if !sampling.said_vk_copy {
-                sampling.said_vk_copy = true;
-                note(
-                    "Vulkan-video pictures are copied into the presenter's planes: too many decoder pictures are wrapped",
-                );
+            if should_evict_vk_wrapped(
+                sampling.vk_wrapped.len(),
+                WRAPPED_LIMIT,
+                sampling.vk_evictions,
+            ) {
+                // SAFETY: Caller guarantees `self.gpu` and `self.device` are live on the presenting thread.
+                if !unsafe { self.evict_vk_wrapped() } {
+                    return None;
+                }
+            } else {
+                if !sampling.said_vk_copy {
+                    sampling.said_vk_copy = true;
+                    note(
+                        "Vulkan-video pictures are copied into the presenter's planes: too many decoder pictures are wrapped",
+                    );
+                }
+                return None;
             }
-            return None;
         }
         // SAFETY: Caller guarantees `self.gpu` is live and `images` belong to `self.gpu`'s Vulkan device.
         unsafe {
@@ -1954,6 +1993,47 @@ impl Planes {
         self.sampling
             .as_mut()
             .is_some_and(|s| std::mem::take(&mut s.wrapped_evicted))
+    }
+
+    /// Evicts FFmpeg Vulkan-video wrapped textures after `vk_wrapped` reaches `WRAPPED_LIMIT`
+    /// so pinned `AVFrame` clones return to FFmpeg's dynamic `AVBufferPool` instead of forcing
+    /// permanent plane-copy fallback (`nightjar#414`). Mirrors `evict_wrapped`.
+    unsafe fn evict_vk_wrapped(&mut self) -> bool {
+        // SAFETY: Caller guarantees `self.gpu` and `self.device` are live on the presenting thread.
+        unsafe {
+            if !self.end_sampling() {
+                if let Some(sampling) = self.sampling.as_mut() {
+                    sampling.vk_off = true;
+                }
+                return false;
+            }
+            let old = match self.sampling.as_mut() {
+                Some(sampling) => std::mem::take(&mut sampling.vk_wrapped),
+                None => return false,
+            };
+            for wrapped in old.values() {
+                for texture in wrapped.textures {
+                    SDL_ReleaseGPUTexture(self.gpu, texture);
+                }
+            }
+            let idle = SDL_WaitForGPUIdle(self.gpu);
+            if let Some(sampling) = self.sampling.as_mut() {
+                sampling.wrapped_evicted = true;
+                sampling.vk_evictions = sampling.vk_evictions.saturating_add(1);
+                if !idle {
+                    sampling.vk_off = true;
+                }
+            }
+            if !idle {
+                note(
+                    "the GPU did not go idle while retiring Vulkan-video wrapped textures; keeping their frames allocated",
+                );
+                std::mem::forget(old);
+                return false;
+            }
+            drop(old);
+            true
+        }
     }
 
     /// Evicts wrapped textures belonging to a retired VA-API surface pool after releasing any
@@ -2322,5 +2402,17 @@ mod swap_tests {
             barriers[1].new_layout.as_raw(),
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw()
         );
+    }
+
+    #[test]
+    fn vk_wrapped_evicts_at_limit_up_to_cap() {
+        assert!(!should_evict_vk_wrapped(WRAPPED_LIMIT - 1, WRAPPED_LIMIT, 0));
+        assert!(should_evict_vk_wrapped(WRAPPED_LIMIT, WRAPPED_LIMIT, 0));
+        assert!(should_evict_vk_wrapped(WRAPPED_LIMIT, WRAPPED_LIMIT, 1));
+        assert!(!should_evict_vk_wrapped(
+            WRAPPED_LIMIT,
+            WRAPPED_LIMIT,
+            MAX_VK_EVICTIONS
+        ));
     }
 }

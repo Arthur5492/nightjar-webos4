@@ -38,10 +38,15 @@ final class PreferenceReader {
 
     static StreamLayers.Input layerInput(Context context, PreferenceConfiguration main, String hostUuid,
                                          String appUuid, int appId) {
+        return layerInput(context, main, hostUuid, appUuid, null, appId);
+    }
+
+    static StreamLayers.Input layerInput(Context context, PreferenceConfiguration main, String hostUuid,
+                                         String appUuid, String stableId, int appId) {
         StreamLayers.Input input = new StreamLayers.Input();
         input.profiles = StreamProfiles.load(context);
         input.pcValues = HostStreamProfile.raw(context, hostUuid);
-        input.gameValues = AppStreamSettings.raw(context, hostUuid, appUuid, appId);
+        input.gameValues = AppStreamSettings.raw(context, hostUuid, appUuid, stableId, appId);
         input.mobileLimitKbps = main.mobileBitrateLimit;
         input.mainBitrate = main.bitrate;
         return input;
@@ -56,12 +61,18 @@ final class PreferenceReader {
     static PreferenceConfiguration readLayered(Context context, String hostUuid, HostCapabilities caps,
                                                String appUuid, int appId, StreamLayers.Network network,
                                                StreamScreen screen) {
+        return readLayered(context, hostUuid, caps, appUuid, null, appId, network, screen);
+    }
+
+    static PreferenceConfiguration readLayered(Context context, String hostUuid, HostCapabilities caps,
+                                               String appUuid, String stableId, int appId,
+                                               StreamLayers.Network network, StreamScreen screen) {
         PreferenceConfiguration config = readGlobal(context);
         if (hostUuid != null) config.applyLowerBitrate(AutoBitrateChoice.forPc(context, hostUuid));
         PreferenceConfiguration.FormatOption allPcsFormat = config.videoFormat;
         PreferenceMigrations.migratePcProfilesToOverrides(context);
         config.hostDisplay = hostUuid == null ? null : HostDisplayChoice.load(context, hostUuid);
-        StreamLayers.Input input = layerInput(context, config, hostUuid, appUuid, appId);
+        StreamLayers.Input input = layerInput(context, config, hostUuid, appUuid, stableId, appId);
         if (network == null) {
             StreamNetwork.fill(context, input);
         } else {

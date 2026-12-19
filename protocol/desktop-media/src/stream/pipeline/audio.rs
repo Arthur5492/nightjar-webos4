@@ -247,6 +247,13 @@ pub fn audio_renderer(
 
 /// How many stream-rate frames the SDL stream's bound output device pulls at once (0 when unknown).
 ///
+/// Never call it holding the stream's lock (`StreamLock`): `SDL_GetAudioDeviceFormat` takes the
+/// device's lock, and SDL takes the device's lock before the stream's when it moves a stream to a
+/// new default output (`SDL_DefaultAudioDeviceChanged`, on the OS's audio notification thread,
+/// CoreAudio's on macOS). Holding both once deadlocked the two on an output change mid-stream, and
+/// every later SDL audio call with them: the sound stopped, and leaving the stream froze the
+/// launcher on its first UI sound.
+///
 /// # Safety
 /// `stream` must be a live, non-null `SDL_AudioStream`.
 unsafe fn sdl_device_frames(stream: *mut SDL_AudioStream, sample_rate: u32) -> usize {
@@ -418,12 +425,7 @@ impl Audio {
             // SDL3 migrates `SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK` transparently on OS default
             // output or format changes (e.g. macOS speakers <-> Bluetooth), which can change
             // the device period without detaching the stream.
-            if let Some(playout) = self.playout.as_ref() {
-                let _locked = StreamLock::new(self.stream);
-                // SAFETY: `self.stream` was checked non-null above.
-                let device_frames = unsafe { sdl_device_frames(self.stream, self.sample_rate) };
-                lock(playout).set_device_frames(device_frames);
-            }
+            self.refresh_device_frames();
             return;
         }
         let wanted = if named {
@@ -436,16 +438,29 @@ impl Audio {
             && !detached
             && wanted == self.opened_device_id
         {
-            if let Some(playout) = self.playout.as_ref() {
-                let _locked = StreamLock::new(self.stream);
-                // SAFETY: `self.stream` was checked non-null above.
-                let device_frames = unsafe { sdl_device_frames(self.stream, self.sample_rate) };
-                lock(playout).set_device_frames(device_frames);
-            }
+            self.refresh_device_frames();
             return;
         }
         eprintln!("nightjar: audio output devices changed; reopening playback stream");
         self.open_sdl_stream(wanted);
+    }
+
+    /// Hands the playout the period of the device SDL now has the stream on, which a move to a
+    /// new default output or a format change can alter.
+    ///
+    /// The playout's lock alone, never the stream's around it: `sdl_device_frames` takes the
+    /// device's lock (see there). `conceal` takes the playout's lock inside the stream's, so
+    /// taking it alone keeps that order.
+    fn refresh_device_frames(&self) {
+        let Some(playout) = self.playout.as_ref() else {
+            return;
+        };
+        if self.stream.is_null() {
+            return;
+        }
+        // SAFETY: `self.stream` is non-null and open until cleanup, which runs on this thread.
+        let device_frames = unsafe { sdl_device_frames(self.stream, self.sample_rate) };
+        lock(playout).set_device_frames(device_frames);
     }
 
     /// Where `play` puts what it decoded, locked for the call: the output's lock first, as the

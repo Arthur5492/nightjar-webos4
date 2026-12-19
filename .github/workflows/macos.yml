@@ -62,10 +62,10 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: protocol/target/macos-native/*/prefix
-          key: macos-media-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/macos-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch') }}
+          key: macos-media-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/macos-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch', 'protocol/vendor/sdl3-src/patches/metal-gpu-textures.patch', 'protocol/desktop-media/pyrowave-sdk.pin') }}
       - name: Build the application and verify a relocated copy
         run: |
-          python3 desktop/package-macos.py --debug
+          python3 desktop/package-macos.py --debug ${{ runner.arch == 'ARM64' && '--pyrowave-metal' || '' }}
           python3 desktop/tests/verify_macos_bundle.py target/debug/Nightjar.app
       - name: Test and lint against the bundled media libraries
         run: |
@@ -94,8 +94,8 @@ jobs:
       - name: Build and verify the Apple Silicon DMG
         if: runner.arch == 'ARM64'
         run: |
-          python3 desktop/package-macos.py --arch arm64 --dmg "$RUNNER_TEMP/Nightjar-macos-arm64.dmg"
-          python3 desktop/tests/verify_macos_bundle.py --arch arm64 "$RUNNER_TEMP/Nightjar-macos-arm64.dmg"
+          python3 desktop/package-macos.py --arch arm64 --pyrowave-metal --dmg "$RUNNER_TEMP/Nightjar-macos-arm64.dmg"
+          python3 desktop/tests/verify_macos_bundle.py --arch arm64 --pyrowave-metal "$RUNNER_TEMP/Nightjar-macos-arm64.dmg"
       - name: Upload the Apple Silicon DMG
         if: runner.arch == 'ARM64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -118,6 +118,6 @@ jobs:
             --x86_64 "$RUNNER_TEMP/intel-archive/Nightjar.app" \
             --out-dir "$RUNNER_TEMP/universal"
           dmg=$(ls "$RUNNER_TEMP"/universal/Nightjar-*-macos-universal.dmg)
-          python3 desktop/tests/verify_macos_bundle.py --arch universal "$dmg"
+          python3 desktop/tests/verify_macos_bundle.py --arch universal --pyrowave-metal "$dmg"
           python3 -m unittest discover -s desktop/tests -p "test_package_macos_universal.py"
           python3 -m unittest discover -s ../scripts -p "test_gen_homebrew_cask.py"

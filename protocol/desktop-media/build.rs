@@ -36,10 +36,12 @@ fn main() {
             || target_arch == "x86_64");
     let mut ios_sdk_path: Option<String> = None;
 
+    println!("cargo:rustc-check-cfg=cfg(pyrowave_metal)");
+    println!("cargo:rerun-if-env-changed=NIGHTJAR_PYROWAVE_METAL");
     if target_os == "macos" {
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         let arch = if target_arch == "aarch64" { "arm64" } else { "x86_64" };
-        let objc_sources = [
+        let mut objc_sources = vec![
             ("metalfx", "src/stream/metalfx.m", false),
             ("macos_vt", "src/stream/macos_vt.m", true),
             ("macos_metal_present", "src/stream/macos_metal_present.m", true),
@@ -47,6 +49,12 @@ fn main() {
             ("macos_system_keys", "src/stream/macos_system_keys.m", true),
             ("vt444_presenter", "src/metal/vt444_presenter.m", false),
         ];
+        let metal = std::env::var("NIGHTJAR_PYROWAVE_METAL").as_deref() == Ok("1");
+        if metal {
+            assert_eq!(arch, "arm64", "the native PyroWave Metal decoder requires Apple silicon");
+            println!("cargo:rustc-cfg=pyrowave_metal");
+            objc_sources.push(("pyrowave_metal", "src/stream/pyrowave_sdk/metal.m", true));
+        }
         let mut objects = Vec::with_capacity(objc_sources.len());
         for (name, rel, strict) in objc_sources {
             let path = manifest_dir.join(rel);
@@ -54,6 +62,12 @@ fn main() {
             let obj = out.join(format!("{name}.o"));
             let mut cmd = std::process::Command::new("clang");
             cmd.args(["-fobjc-arc", "-arch", arch, "-mmacosx-version-min=13.0", "-c"]);
+            if name == "pyrowave_metal" {
+                let prefix = std::path::PathBuf::from(
+                    std::env::var_os("NIGHTJAR_FFMPEG_DIR").expect("macos-deps prefix"),
+                );
+                cmd.arg("-I").arg(prefix.join("include"));
+            }
             if objc_opt {
                 cmd.arg("-O2");
             }
@@ -70,13 +84,21 @@ fn main() {
             objects.push(obj);
         }
         let mut ar = std::process::Command::new("ar");
-        ar.arg("crs").arg(out.join("libnightjar_metalfx.a"));
+        // ar replaces members by name. Drop the optional bridge when switching builds.
+        let archive = out.join("libnightjar_metalfx.a");
+        if archive.exists() {
+            std::fs::remove_file(&archive).expect("replace macOS ObjC bridges");
+        }
+        ar.arg("crs").arg(archive);
         for obj in &objects {
             ar.arg(obj);
         }
         assert!(ar.status().unwrap().success(), "archive macOS ObjC bridges");
         println!("cargo:rustc-link-search=native={}", out.display());
         println!("cargo:rustc-link-lib=static=nightjar_metalfx");
+        if metal {
+            println!("cargo:rustc-link-lib=static=pyrowave-metal");
+        }
         for framework in [
             "AppKit",
             "AVFoundation",

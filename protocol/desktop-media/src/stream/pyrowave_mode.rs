@@ -1,15 +1,13 @@
 //! Which PyroWave decoder a stream gets and whether PyroWave is offered at all (brief G2).
 //!
-//! `cpu` is the Rust decoder with GPU wavelets in the presenter; `gpu` is the SDK's Vulkan decoder
+//! `cpu` is the Rust decoder with GPU wavelets in the presenter; `gpu` is the SDK's decoder
 //! writing planes the presenter draws. Each mode checks only its own requirements: `cpu` never
 //! loads the SDK's library, and on Windows and Linux `gpu` never falls back to `cpu`, so a missing
 //! piece is reported with its reason instead of being papered over.
 //!
-//! On macOS `gpu` decodes through the Vulkan loader and Mesa's KosmicKrisp driver bundled in
-//! Nightjar.app, which run on Apple silicon with macOS 26 or later only; elsewhere, or when the
-//! driver or the decoder does not start, the stream decodes on the processor and says why
-//! (`mac_choice`). The Mac's default is the processor (`config::PyroWaveDecoder`); `gpu` is a
-//! choice until a Mac measures it.
+//! On macOS the default is CPU. Choosing GPU on Apple silicon uses the SDK's native Metal
+//! decoder in release builds. A Vulkan build uses KosmicKrisp and requires macOS 26 or later.
+//! If the probe fails or the decoder cannot start, the stream uses the CPU and says why.
 
 use crate::config::PyroWaveDecoder;
 
@@ -44,7 +42,7 @@ pub const KOSMICKRISP_MACOS: u32 = 26;
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum MacChoice {
-    /// The SDK's decoder on the bundled Vulkan driver.
+    /// The SDK's GPU decoder.
     Gpu,
     /// The Rust decoder; with the reason when the setting asked for the GPU.
     Cpu(Option<String>),
@@ -58,7 +56,7 @@ pub fn mac_choice(setting: PyroWaveDecoder, arm64: bool, major: u32, probe: impl
     match setting {
         PyroWaveDecoder::Cpu => MacChoice::Cpu(None),
         PyroWaveDecoder::Gpu if !arm64 => MacChoice::Cpu(Some("GPU decoding needs a Mac with Apple silicon".to_owned())),
-        PyroWaveDecoder::Gpu if major < KOSMICKRISP_MACOS => {
+        PyroWaveDecoder::Gpu if !cfg!(pyrowave_metal) && major < KOSMICKRISP_MACOS => {
             MacChoice::Cpu(Some(format!("GPU decoding needs macOS {KOSMICKRISP_MACOS} or later, this Mac runs macOS {major}")))
         }
         PyroWaveDecoder::Gpu => match probe() {
@@ -121,6 +119,7 @@ pub fn this_mac(setting: PyroWaveDecoder, ten_bit: bool, device: *mut std::ffi::
 /// lines to `report` and returns the exit code: 0 when both pass, 2 when only the probe failed
 /// (no usable GPU, as on a CI runner), 1 when the library did not load.
 pub fn package_check(report: &std::path::Path) -> i32 {
+    #[cfg(not(pyrowave_metal))]
     let dir = super::pyrowave_sdk::dll_path().and_then(|dll| dll.parent().map(std::path::Path::to_path_buf)).unwrap_or_default();
     #[cfg(target_os = "macos")]
     {
@@ -128,13 +127,24 @@ pub fn package_check(report: &std::path::Path) -> i32 {
         let major = macos_major();
         eprintln!("nightjar: macOS {major}, {}", if arm64 { "Apple silicon" } else { "Intel" });
     }
+    #[cfg(pyrowave_metal)]
+    {
+        eprintln!("nightjar: PyroWave Metal decoder linked into the app");
+        package_result(Ok(()), report)
+    }
+    #[cfg(not(pyrowave_metal))]
     package_check_at(&dir, report)
 }
 
 /// `package_check` looking for the library in `dir` (the executable's folder in the real check;
 /// the probe, which only runs once the library loaded, always uses the executable's folder).
+#[cfg(any(not(pyrowave_metal), test))]
 fn package_check_at(dir: &std::path::Path, report: &std::path::Path) -> i32 {
     let load = super::pyrowave_sdk::Api::load_from(&dir.join(super::pyrowave_sdk::DLL_NAME)).map(drop);
+    package_result(load, report)
+}
+
+fn package_result(load: Result<(), String>, report: &std::path::Path) -> i32 {
     let probe = match &load {
         Ok(()) => {
             #[cfg(windows)]
@@ -142,7 +152,7 @@ fn package_check_at(dir: &std::path::Path, report: &std::path::Path) -> i32 {
             #[cfg(target_os = "linux")]
             let result = super::pyrowave_sdk::probe(false);
             #[cfg(target_os = "macos")]
-            let result = match mac_choice(PyroWaveDecoder::Gpu, this_mac_arm64(), macos_major(), || super::pyrowave_sdk::probe(false)) {
+            let result = match mac_choice(PyroWaveDecoder::Gpu, this_mac_arm64(), macos_major(), || mac_decoder_probe(false)) {
                 MacChoice::Gpu => Ok(()),
                 MacChoice::Cpu(reason) => Err(format!("the processor decodes: {}", reason.unwrap_or_default())),
             };
@@ -189,26 +199,39 @@ pub fn gpu_probe(device: *mut std::ffi::c_void, ten_bit: bool) -> Result<(), Str
     unsafe { super::planes_gpu::PlanesPass::compiles(device.cast(), ten_bit) }
 }
 
-/// Settings probe on Linux when `Renderer::Auto` is active on an OpenGL launcher: probes
-/// `pyrowave_sdk::probe` directly so PyroWave stays visible in Settings → Video codec, deferring
-/// `PlanesPass::compiles` until `switch_for_stream` creates the SDL GPU renderer.
-#[cfg(target_os = "linux")]
+/// With Auto, the launcher can check the decoder before `switch_for_stream` creates
+/// the GPU renderer. The stream checks its plane shader on the actual device.
+#[cfg(any(target_os = "linux", pyrowave_metal))]
 fn gpu_probe_deferred(device: *mut std::ffi::c_void, ten_bit: bool) -> Result<(), String> {
     if device.is_null() {
+        #[cfg(target_os = "linux")]
         return super::pyrowave_sdk::probe(ten_bit);
+        #[cfg(pyrowave_metal)]
+        return mac_decoder_probe(ten_bit);
     }
     gpu_probe(device, ten_bit)
 }
 
-/// The `gpu` mode's requirements on a Mac: the bundled Vulkan driver, a device of the decoder's own
-/// on it and the SDK decoder there (`pyrowave_sdk::probe`); the planes the decoder reads back are
-/// drawn with the Metal plane shader the processor's software pictures use already, which is built
-/// here whenever the caller has the renderer's device.
+/// The package check runs before a renderer exists.
+#[cfg(target_os = "macos")]
+fn mac_decoder_probe(ten_bit: bool) -> Result<(), String> {
+    #[cfg(pyrowave_metal)]
+    {
+        let _ = ten_bit;
+        super::pyrowave_sdk::metal::probe()
+    }
+    #[cfg(not(pyrowave_metal))]
+    super::pyrowave_sdk::probe(ten_bit)
+}
+
+/// Check the decoder and the Metal plane shader that draws its pictures.
 #[cfg(target_os = "macos")]
 pub fn gpu_probe(device: *mut std::ffi::c_void, ten_bit: bool) -> Result<(), String> {
-    super::pyrowave_sdk::probe(ten_bit)?;
+    if cfg!(pyrowave_metal) && device.is_null() {
+        return Err("PyroWave GPU decoding needs the Metal GPU renderer".to_owned());
+    }
+    mac_decoder_probe(ten_bit)?;
     if device.is_null() {
-        // `this_mac` checks before a renderer exists; the launch's own probe passes the device.
         return Ok(());
     }
     // SAFETY: A live device pointer from the renderer; shader creation is thread-safe in SDL.
@@ -239,9 +262,9 @@ fn settings_probe_state() -> &'static ProbeState {
 }
 
 /// Whether a settings probe on a null device should defer `PlanesPass::compiles` until
-/// `switch_for_stream` switches Linux's OpenGL launcher to the SDL GPU renderer.
+/// `switch_for_stream` switches the OpenGL or Metal launcher to the SDL GPU renderer.
 pub fn defer_gpu_probe(device: *mut std::ffi::c_void, auto_renderer: bool) -> bool {
-    cfg!(target_os = "linux") && auto_renderer && device.is_null()
+    cfg!(any(target_os = "linux", pyrowave_metal)) && auto_renderer && device.is_null()
 }
 
 /// `gpu_probe` for settings screens, on the renderer's device (so its adapter's LUID) and the plane
@@ -253,19 +276,18 @@ pub fn settings_probe(device: *mut std::ffi::c_void, ten_bit: bool) -> Option<Re
     settings_probe_with_auto(device, ten_bit, false)
 }
 
-/// [`settings_probe`] with `auto_renderer`: when `true` on Linux and `device` is null (OpenGL
-/// launcher with `Renderer::Auto`), probes `pyrowave_sdk::probe(ten_bit)` directly and defers the
-/// plane-shader compile check until `switch_for_stream` creates the GPU renderer.
+/// [`settings_probe`] with the launcher's renderer choice. Keep a deferred result
+/// separate from the check that requires a live GPU device.
 pub fn settings_probe_with_auto(
     device: *mut std::ffi::c_void,
     ten_bit: bool,
     auto_renderer: bool,
 ) -> Option<Result<(), String>> {
     let deferred = defer_gpu_probe(device, auto_renderer);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", pyrowave_metal))]
     let probe: fn(*mut std::ffi::c_void, bool) -> Result<(), String> =
         if deferred { gpu_probe_deferred } else { gpu_probe };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", pyrowave_metal)))]
     let probe: fn(*mut std::ffi::c_void, bool) -> Result<(), String> = gpu_probe;
     // Hold a reference on the D3D11 device for the probe thread's lifetime on Windows so a
     // driver reset or renderer remake cannot free it underneath the probe.
@@ -451,8 +473,8 @@ mod tests {
         }
         assert_eq!(
             defer_gpu_probe(std::ptr::null_mut(), true),
-            cfg!(target_os = "linux"),
-            "only Linux OpenGL launcher with Renderer::Auto defers shader compilation"
+            cfg!(any(target_os = "linux", pyrowave_metal)),
+            "Auto defers the plane shader until the GPU renderer exists"
         );
         assert!(!defer_gpu_probe(std::ptr::null_mut(), false));
         assert!(!defer_gpu_probe(0x60 as *mut std::ffi::c_void, true));
@@ -550,6 +572,8 @@ mod tests {
         assert!(done.clone().is_err());
         if cfg!(windows) {
             assert!(done.clone().unwrap_err().contains("Direct3D 11 renderer"));
+        } else if cfg!(pyrowave_metal) {
+            assert!(done.clone().unwrap_err().contains("Metal GPU renderer"));
         } else if cfg!(target_os = "linux") {
             assert!(done.clone().unwrap_err().contains("SDL GPU renderer"));
         }
@@ -583,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mac_decodes_on_the_gpu_only_with_apple_silicon_macos_26_and_a_passing_probe() {
+    fn a_mac_decodes_on_the_gpu_only_with_apple_silicon_and_a_passing_probe() {
         use PyroWaveDecoder::{Cpu, Gpu};
         let never = || -> Result<(), String> { panic!("the probe runs only where the GPU decoder can") };
         assert_eq!(mac_choice(Cpu, true, 26, never), MacChoice::Cpu(None), "a CPU choice is kept and probes nothing");
@@ -591,8 +615,12 @@ mod tests {
         assert_eq!(mac_choice(Gpu, true, 27, || Ok(())), MacChoice::Gpu);
         let MacChoice::Cpu(Some(intel)) = mac_choice(Gpu, false, 26, never) else { panic!("Intel decodes on the CPU") };
         assert!(intel.contains("Apple silicon"), "{intel}");
-        let MacChoice::Cpu(Some(old)) = mac_choice(Gpu, true, 15, never) else { panic!("macOS 15 decodes on the CPU") };
-        assert!(old.contains("macOS 26") && old.contains("macOS 15"), "{old}");
+        if cfg!(pyrowave_metal) {
+            assert_eq!(mac_choice(Gpu, true, 15, || Ok(())), MacChoice::Gpu);
+        } else {
+            let MacChoice::Cpu(Some(old)) = mac_choice(Gpu, true, 15, never) else { panic!("KosmicKrisp needs macOS 26") };
+            assert!(old.contains("macOS 26") && old.contains("macOS 15"), "{old}");
+        }
         assert_eq!(mac_choice(Gpu, true, 26, || Err("the bundled Vulkan driver finds no GPU it supports".into())),
             MacChoice::Cpu(Some("the bundled Vulkan driver finds no GPU it supports".into())), "the probe's reason is kept");
     }

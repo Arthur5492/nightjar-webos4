@@ -81,6 +81,41 @@ impl Launcher {
         }
     }
 
+    /// Top-bar power capsule: opens [`Dialog::ConfirmExit`] so touch-only desktop devices can
+    /// close Nightjar (or shut down, restart, or sleep when offered by the OS).
+    pub(super) fn power_capsule(&mut self, ui: &mut Ui, rect: Rect, sense: Sense) {
+        const ICON: f32 = 19.0;
+        let ctx = ui.ctx().clone();
+        let r = BAR_H / 2.0;
+        let mut out = Vec::new();
+        glass::surface(&mut out, &ctx, rect, r, glass::Material::Chrome);
+        extend(ui, out);
+        let response = ui.interact(rect, Id::unique("top-power"), sense);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                sense.is_focusable(),
+                tr("Close Nightjar"),
+            )
+        });
+        self.focus_chrome(&response, "top-power");
+        let feel = glass::feel(&ctx, &response, 1.0, 1.0);
+        hover_lift(ui, rect, r, feel);
+        let ink = if feel.hovered || feel.focused {
+            *ON_SURFACE
+        } else {
+            secondary()
+        };
+        let icon = Rect::from_center_size(rect.center(), Vec2::splat(ICON));
+        icons::paint(ui.painter(), Icon::Power, icon, ink);
+        focus_ring(ui, rect, &response, r as u8);
+        let clicked = response.clicked();
+        response.on_hover_text(tr("Close Nightjar"));
+        if clicked {
+            self.ask(Dialog::ConfirmExit);
+        }
+    }
+
     /// The PC the capsule speaks of: the page's, else the hero's, else the first that is up and
     /// paired, else the first.
     fn capsule_host<'a>(&self, view: &'a View<'_>) -> Option<&'a Host> {

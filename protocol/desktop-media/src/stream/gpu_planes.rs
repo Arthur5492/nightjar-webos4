@@ -15,6 +15,9 @@
 //! releases it as soon as the copy is queued with its reuse signal, as before. Or else the sets
 //! are CPU buffers the decoder reads the planes back into, which the presenter uploads while it
 //! holds the `Lease`, and dropping the lease frees the set.
+//!
+//! The optional Metal decoder writes SDL textures on the renderer's queue. The presenter
+//! holds the current lease for redraws and flushes before handing the set back to SDL for reuse.
 
 #![cfg_attr(target_os = "macos", allow(dead_code, reason = "the Vulkan PyroWave SDK uses these leases on Linux"))]
 
@@ -28,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Fence, ID3D11Texture2D};
 
 use super::pyrowave_sdk::GpuDecoder;
-// Linux (Vulkan zero-copy or CPU buffers) and macOS (MoltenVK CPU buffers) share the Unix PyroWave SDK types.
+// Linux and macOS share the Unix PyroWave SDK types for decoded planes.
 #[cfg(unix)]
 use super::pyrowave_sdk::{zero_copy::SharedImages, GpuConfig};
 
@@ -175,7 +178,7 @@ impl Drop for Lease {
 
 /// The decoder's output sets, shared by the decoder thread (which fills a set it holds a `Lease`
 /// on) and the presenter (which reads it while it holds the picture).
-// Linux and macOS (unix): Vulkan GPU image sets on Linux, CPU readback plane buffers on both.
+// Linux and macOS (unix): native GPU textures or CPU readback plane buffers.
 #[cfg(unix)]
 pub struct Planes {
     config: GpuConfig,
@@ -186,6 +189,8 @@ pub struct Planes {
 // Linux and macOS (unix): backing storage for Unix PyroWave decoded plane sets.
 #[cfg(unix)]
 enum Store {
+    #[cfg(pyrowave_metal)]
+    Metal(Arc<super::pyrowave_sdk::metal::Textures>),
     /// One CPU buffer per plane, which the decoder reads the planes back into.
     Buffers(Vec<Mutex<[Vec<u8>; 3]>>),
     /// The decoder's images on the renderer's device.
@@ -204,6 +209,16 @@ impl Planes {
         Arc::new(Self { config, store, pool: Mutex::new(Pool::new(gpu.slot_count())) })
     }
 
+    #[cfg(pyrowave_metal)]
+    pub fn metal(config: GpuConfig, textures: Arc<super::pyrowave_sdk::metal::Textures>) -> Arc<Self> {
+        Arc::new(Self { config, store: Store::Metal(textures), pool: Mutex::new(Pool::new(config.slots)) })
+    }
+
+    #[cfg(pyrowave_metal)]
+    pub fn metal_textures(&self) -> Option<&super::pyrowave_sdk::metal::Textures> {
+        if let Store::Metal(textures) = &self.store { Some(textures) } else { None }
+    }
+
     pub fn config(&self) -> GpuConfig {
         self.config
     }
@@ -212,7 +227,7 @@ impl Planes {
     pub fn images(&self) -> Option<&Arc<SharedImages>> {
         match &self.store {
             Store::Images(images) => Some(images),
-            Store::Buffers(_) => None,
+            _ => None,
         }
     }
 
@@ -258,7 +273,7 @@ impl Lease {
     pub fn with_buffers<R>(&self, f: impl FnOnce(&mut [Vec<u8>; 3]) -> R) -> Option<R> {
         match &self.planes.store {
             Store::Buffers(sets) => Some(f(&mut sets[self.set].lock().unwrap_or_else(|e| e.into_inner()))),
-            Store::Images(_) => None,
+            _ => None,
         }
     }
 

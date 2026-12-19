@@ -106,6 +106,13 @@ cbuffer Presentation : register(b1) {
 Texture2D<float> hudMask : register(t2);
 #include "frame_warp.hlsl"
 
+// A 4x4 ordered dither in (0, 1), matching pyrowave.hlsl's `orderedDither`.
+static const float bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+float orderedDither(float2 position) {
+    uint2 p = uint2(position) & 3;
+    return (bayer[p.y * 4 + p.x] + 0.5) / 16.0;
+}
+
 float3 reconstructRow(uint2 p, float weight) {
     if (packing == 2) return lerp(reconstruct(p), reconstruct(uint2(min(p.x + 1, width - 1), p.y)), weight);
     // Decode the even and odd samples together to avoid divergent packed-region reads.
@@ -140,6 +147,10 @@ float4 present(float4 position : SV_Position) : SV_Target {
         rgb = saturate(lerp(1.055 * pow(abs(rgb), 1.0 / 2.4) - 0.055,
                             rgb * 12.92, step(rgb, 0.0031308)));
     }
-    return float4(rgb * fade, 1);
+    rgb *= fade;
+    if (linearOutput == 0 && tenBit != 0) {
+        rgb = saturate(rgb + (orderedDither(position.xy) - 0.5) / 255.0);
+    }
+    return float4(rgb, 1);
 }
 #endif

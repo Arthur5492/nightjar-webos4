@@ -27,6 +27,24 @@ fn feed_second(
 }
 
 #[test]
+fn untimed_callbacks_prove_liveness_without_fabricating_frame_intervals() {
+    let mut watch = CompositorWatch::new();
+    let mut now = 10 * SEC_NS;
+    for _ in 0..15 {
+        for i in 1..=120 {
+            let release = now + i * FRAME_120_NS;
+            watch.on_released(release, true);
+            watch.on_untimed_callback(release);
+        }
+        assert!(watch.bucket.rendered >= 120);
+        assert!(watch.bucket.render_gaps_ns.is_empty());
+        now += SEC_NS;
+        assert_eq!(watch.poll(now, false, false), CompositorAction::None);
+    }
+    assert!(watch.take_event().is_none());
+}
+
+#[test]
 fn healthy_60_and_120_fps_stay_dormant() {
     for fps in [60u32, 120u32] {
         let gap = if fps == 60 { FRAME_60_NS } else { FRAME_120_NS };

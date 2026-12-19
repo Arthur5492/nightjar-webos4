@@ -380,6 +380,54 @@ fn home_projection_filters_searches_and_sorts() {
 }
 
 #[test]
+fn a_game_only_the_library_marks_running_is_another_devices() {
+    // Desktop left running by a laptop: the library marks it running for every device, and
+    // serverinfo names it only to the laptop.
+    let lib = Library {
+        revision: "r1".into(),
+        games: vec![game("d", 7, "Desktop", None, None, None, true), game("p", 10, "Portal", None, None, Some(true), false)],
+    };
+    let src = source(1, "pc-1", "Desk", true, &lib);
+    assert!(runs_for_another_device(&src, 7, Some(None)));
+    // Serverinfo names it to this device, not read yet, or another game is asked about.
+    assert!(!runs_for_another_device(&src, 7, Some(Some(7))));
+    assert!(!runs_for_another_device(&src, 7, None));
+    assert!(!runs_for_another_device(&src, 10, Some(None)));
+    // A PC that is away keeps an old library, and a session of the game here is this device's.
+    assert!(!runs_for_another_device(&source(1, "pc-1", "Desk", false, &lib), 7, Some(None)));
+    let session = Session {
+        revision: 1,
+        state: State::Suspended,
+        owner: Owner::You,
+        app: None,
+        game_running: true,
+        since_unix_ms: None,
+        suspended_until_unix_ms: None,
+        launcher: None,
+        radeon_profile: None,
+        microphone_busy: false,
+        playing_on: None,
+        moved_to: None,
+        owns_game: true,
+        press_failed: false,
+        actions: Vec::new(),
+    };
+    let mut own = source(1, "pc-1", "Desk", true, &lib);
+    own.session = Some(&session);
+    assert!(!runs_for_another_device(&own, 7, Some(None)));
+}
+
+#[test]
+fn a_confirmed_quit_of_another_devices_game_goes_ahead() {
+    assert_eq!(recheck_quit(None, None, true), Running::Same);
+    // Nothing runs any more, or the game the prompt named has gone: nothing to quit.
+    assert_eq!(recheck_quit(None, None, false), Running::Gone);
+    assert_eq!(recheck_quit(Some(7), None, true), Running::Gone);
+    assert_eq!(recheck_quit(Some(7), Some(8), true), Running::Changed);
+    assert_eq!(recheck_quit(Some(7), Some(7), false), Running::Same);
+}
+
+#[test]
 fn detail_identifies_other_device_and_classic_app_matching() {
     let lib = Library {
         revision: "r1".into(),

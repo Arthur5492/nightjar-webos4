@@ -103,6 +103,7 @@
 // instead), so a device missing one still renders.
 #define VK_OPTIONAL_DEVICE_FUNCTIONS(X) \
     X(vkGetSwapchainStatusKHR) \
+    X(vkGetImageSubresourceLayout2EXT) \
     X(vkSetHdrMetadataEXT) \
     X(vkGetPastPresentationTimingGOOGLE) \
     X(vkImportSemaphoreFdKHR) \

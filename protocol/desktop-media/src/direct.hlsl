@@ -26,8 +26,15 @@ Texture2D<float> hudMask : register(t2);
 
 // flags: bit 0 10-bit, bit 1 full range, bits 2-3 matrix (0 BT.601, 1 BT.709, 2 BT.2020),
 // bit 4 PQ, bit 5 linear (scRGB) output, bit 6 tone map, bit 7 HLG, bit 8 chroma centred between
-// two luma columns.
+// two luma columns, bit 9 8-bit ordered dither on sRGB output.
 bool flag(uint bit) { return (flags >> bit & 1) != 0; }
+
+// A 4x4 ordered dither in (0, 1), matching pyrowave.hlsl's `orderedDither`.
+static const float bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+float orderedDither(float2 position) {
+    uint2 p = uint2(position) & 3;
+    return (bayer[p.y * 4 + p.x] + 0.5) / 16.0;
+}
 
 float4 vertex(uint id : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {
     float2 p = float2((id << 1) & 2, id & 2);
@@ -103,7 +110,11 @@ float4 draw(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         if (flag(5)) rgb = float3(srgbToLinear(rgb.r), srgbToLinear(rgb.g), srgbToLinear(rgb.b));
         rgb *= colorScale;
     }
-    return float4(rgb * fade, 1);
+    rgb *= fade;
+    if (!flag(5) && flag(9)) {
+        rgb = saturate(rgb + (orderedDither(position.xy) - 0.5) / 255.0);
+    }
+    return float4(rgb, 1);
 }
 
 // A histogram of the PQ-coded maxRGB of every 4th pixel each way, 256 bins, reduced in

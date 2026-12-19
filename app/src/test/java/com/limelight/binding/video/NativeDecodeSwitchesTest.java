@@ -44,6 +44,20 @@ public class NativeDecodeSwitchesTest {
         assertTrue(after, after.contains("if (strcmp(syncFdWait, \"0\") != 0) {"));
     }
 
+    // The host C++ test exercises the driver calls. Pin the Android device negotiation here too.
+    @Test
+    public void vulkanTriesSharedPresentationWithoutCompressionControlBeforeGivingItUp() throws Exception {
+        String source = read("src/main/jni/vulkan/vulkan_renderer.cpp").replaceAll("\\s+", " ");
+        assertTrue(source.contains("if (hasSharedPresentExt_ && " +
+                "hasExtension(extensions, VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME) && " +
+                "hasExtension(extensions, VK_EXT_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_EXTENSION_NAME)) { " +
+                "deviceSetup_.compression.query("));
+        int disable = source.indexOf("deviceSetup_.compression.enabled = false;");
+        int retry = source.indexOf("result = createWithPriority();", disable);
+        int dropShared = source.indexOf("hasSharedPresentExt_ = false;", disable);
+        assertTrue(disable > 0 && retry > disable && dropShared > retry);
+    }
+
     // PyroWave early screen image was retired as a UI setting; the renderer receives false by
     // default while the debug.nightjar.pyro_preacquire system property can still override it.
     @Test

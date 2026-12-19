@@ -151,10 +151,21 @@ bool VulkanRenderer::createSwapchain(bool& triedShared) {
 
     triedShared = shared;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
-    VkResult result = vk_.vkCreateSwapchainKHR(device_, &info, nullptr, &swapchain);
-    destroySwapchain();
+    const auto& compression = deviceSetup_.compression;
+    const char* request = compression.enabled ? "disable" : "control unavailable";
+    const auto create = [&](const VkSwapchainCreateInfoKHR& attempt) {
+        swapchain = VK_NULL_HANDLE;
+        const VkResult result = vk_.vkCreateSwapchainKHR(device_, &attempt, nullptr, &swapchain);
+        if (attempt.oldSwapchain) destroySwapchain();
+        return result;
+    };
+    const VkResult result = compression.create(info, create, [&](VkResult error) {
+        ALOGW("Uncompressed front buffer refused (%d), retrying shared presentation with default compression", error);
+        request = "refused, retried with default";
+    });
     if (result != VK_SUCCESS) {
         ALOGE("vkCreateSwapchainKHR failed: %d", result);
+        if (result == VK_ERROR_DEVICE_LOST) noteFailure("creating the swapchain", result, kFatalFailures);
         return false;
     }
     swapchain_ = swapchain;
@@ -172,6 +183,8 @@ bool VulkanRenderer::createSwapchain(bool& triedShared) {
             return false;
         }
         sharedImage_ = images.front();
+        ALOGI("Front buffer compression request: %s, driver reports: %s", request,
+              compression.reported(vk_.vkGetImageSubresourceLayout2EXT, device_, sharedImage_));
     }
     surfaceFormat_ = chosen;
     presentMode_ = presentMode;

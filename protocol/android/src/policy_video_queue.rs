@@ -514,6 +514,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_composi
             4 => i64::from(w.is_locked_on()),
             5 => i64::from(w.start_remembered_probe(a.max(0) as u64)),
             6 => i64::from(w.is_callback_recovery_locked()),
+            7 => {
+                w.on_untimed_callback(a.max(0) as u64);
+                0
+            }
             _ => 0,
         })
         .unwrap_or(0)

@@ -134,3 +134,11 @@ fn nonblock_commit_retains_previous_picture_and_retired_fbs_until_next_commit() 
     assert_eq!(retention.prev_fb, 0);
     assert_eq!(dropped_b.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn late_commit_only_runs_for_fixed_refresh_blocking_flips() {
+    assert!(should_late_commit(false, false));
+    assert!(!should_late_commit(true, false));
+    assert!(!should_late_commit(false, true));
+    assert!(!should_late_commit(true, true));
+}

@@ -242,6 +242,20 @@ impl CompositorWatch {
         }
     }
 
+    /// A codec echoed the requested timestamp. The callback proves liveness only.
+    pub fn on_untimed_callback(&mut self, release_ns: u64) {
+        if release_ns == 0
+            || self
+                .remembered_probe_start()
+                .is_some_and(|start| release_ns < start)
+        {
+            return;
+        }
+        self.bucket.rendered = self.bucket.rendered.saturating_add(1);
+        self.prev_render_ns = None;
+        self.bucket.render_gaps_ns.clear();
+    }
+
     /// Records a delivered `OnFrameRendered` callback (`render_ns` presentation timestamp).
     pub fn on_rendered(&mut self, handoff_ns: u64, render_ns: u64, _now_ns: u64) {
         if let Some(start) = self.remembered_probe_start()

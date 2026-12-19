@@ -2222,3 +2222,4 @@
 ["Keep Wi-Fi awake turned on for this stream", "Bu yayın için Wi-Fi’yi uyanık tutma açıldı"]
 ["Keep Wi-Fi awake turned off", "Wi-Fi’yi uyanık tutma kapatıldı"]
 ["Wi-Fi streaming mode was refused by {} (error {}). Windows may still run background Wi-Fi scans during the stream, causing periodic frame drops. Update the Wi-Fi driver or lower Roaming Aggressiveness in Device Manager.", "Wi-Fi akış modu {0} tarafından reddedildi (hata {1}). Windows akış sırasında arka planda Wi-Fi taramaları yapmaya devam ederek periyodik kare kayıplarına yol açabilir. Wi-Fi sürücüsünü güncelleyin veya Aygıt Yöneticisi'nde Dolaşım Saldırganlığını düşürün."]
+["No permission to open {} for your Steam Controller. Install 70-nightjar-steam-controller.rules or add your user to the input group, then reconnect it.", "Steam Controller için {0} açma izni yok. 70-nightjar-steam-controller.rules dosyasını kurun veya kullanıcınızı input grubuna ekleyin, ardından yeniden bağlayın."]

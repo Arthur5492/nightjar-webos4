@@ -275,7 +275,7 @@ fn ffmpeg_d3d11va_decodes_on_separate_device_and_renders_on_renderer_device() {
                     &rtv,
                     [0.0, 0.0, 256.0, 256.0],
                     &pic,
-                    Output { linear: false, color_scale: 1.0, headroom: 1.0 },
+                    Output { linear: false, dither_8bit: false, color_scale: 1.0, headroom: 1.0 },
                     Tone { white_nits: 80.0, ..Tone::default() },
                     |submit| held.with_decoder_lock(submit),
                 )

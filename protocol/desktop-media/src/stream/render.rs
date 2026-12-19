@@ -597,6 +597,10 @@ impl Streaming {
         self.sync_keeper();
         if self.pacer.host_grid() { self.sync_host_grid(renderer); }
         let now = session::now_us();
+        #[cfg(target_os = "linux")]
+        if self.should_defer_kms_commit(now) {
+            return false;
+        }
         let overdue = self.skipped.take_due(now);
         let (picture, mut dropped) = self.pacer.take_due(now);
         let (mut picture, replaced) = present::take_over_kept(picture, &mut self.skipped_picture, overdue);
@@ -1040,6 +1044,9 @@ impl Streaming {
     #[cfg(target_os = "linux")]
     fn scanout_changed(&mut self, renderer: *mut SDL_Renderer, returning_to_sdl: bool) {
         self.kms_last_flip_us = None;
+        if let Some(kms) = self.kms.as_mut() {
+            kms.reset_late_commit();
+        }
         self.race_probe = None;
         self.phase.reset();
         (self.held_anchor, self.held_clock, self.held_stats) = Default::default();

@@ -872,10 +872,20 @@ impl Drop for VideoDecoder {
         if let Some(summary) = self.stages.as_ref().and_then(|stages| stage_summary(stages)) {
             eprintln!("nightjar: {} decode stages {summary} (wall time; sync waits for GPU decode)", self.name);
         }
+        #[cfg(target_os = "linux")]
+        let log_vk_close = self.name.ends_with("_vulkan");
+        #[cfg(target_os = "linux")]
+        if log_vk_close {
+            eprintln!("nightjar: closing {} decoder", self.name);
+        }
         unsafe {
             avcodec_free_context(&mut self.context);
             av_packet_free(&mut self.packet);
             av_buffer_pool_uninit(&mut self.pool);
+        }
+        #[cfg(target_os = "linux")]
+        if log_vk_close {
+            eprintln!("nightjar: closed {} decoder", self.name);
         }
     }
 }

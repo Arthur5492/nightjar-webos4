@@ -930,9 +930,7 @@ jobs:
     # architecture builds on its own runner, so the unpacked zip is verified and launched there.
     # The app carries an ad-hoc signature only (no Developer ID, not notarized): Gatekeeper asks
     # once on first start, as protocol/desktop/README.md#macos describes.
-    # The Apple silicon app also bundles the PyroWave SDK, the Vulkan loader and Mesa's KosmicKrisp
-    # (macos-vulkan.sh), so PyroWave can decode on the GPU on macOS 26 when the user picks it;
-    # KosmicKrisp builds against the macOS 26 SDK, hence that leg's runner. The Intel app has none.
+    # PyroWave defaults to CPU on both. Choosing GPU on Apple silicon uses native Metal.
     needs: preflight
     if: needs.preflight.outputs.promote_run == ''
     # Let the release audit report missing Apple packages and enforce stable completeness.
@@ -948,7 +946,6 @@ jobs:
             runner: macos-15-intel
             gpu-pyrowave: false
     runs-on: ${{ matrix.runner }}
-    # A tag run builds Mesa (about 30 minutes) and the PyroWave SDK from source.
     timeout-minutes: 150
     permissions:
       contents: read
@@ -958,8 +955,6 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
       # Pinned to the host's compiler (rust-toolchain.toml in the Rubylight repo), as ios.yml.
       RUSTUP_TOOLCHAIN: '1.98.1'
-      # The PyroWave patches the SDK build checks against (as desktop-linux's).
-      RUBYLIGHT_SHA: 957ace5a9cdb14b5f39cffbe662f0df1dcb41caf
     defaults:
       run:
         working-directory: protocol
@@ -971,62 +966,11 @@ jobs:
         run: |
           bash ../scripts/install-apple-build-tools.sh nasm
           rustup toolchain install 1.98.1 --profile minimal --no-self-update
-      - name: Rubylight host files for the PyroWave SDK
-        if: matrix.gpu-pyrowave
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: RamazanKara/Rubylight
-          ref: ${{ env.RUBYLIGHT_SHA }}
-          path: rubylight-host
-          sparse-checkout: |
-            rust/tools/build_pyrowave.sh
-            rust/codec-patches/pyrowave
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Install the KosmicKrisp and PyroWave SDK build tools
-        if: matrix.gpu-pyrowave
-        run: |
-          brew install bison flex libclc spirv-llvm-translator vulkan-headers
-          # LLVM 23, the major macos-vulkan.sh checks: llvm@23 once Homebrew's llvm moves past it.
-          brew install llvm@23 2>/dev/null || brew install llvm
-      # As desktop-linux's: dry runs on main use and save these caches; a tag run still rebuilds
-      # the Cargo target, while the SDK cache (every input hashed into its key) restores there too.
-      - name: KosmicKrisp cache
-        id: vulkan-cache
-        if: matrix.gpu-pyrowave && github.ref_type != 'tag'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: protocol/target/macos-vulkan/*/prefix
-          key: macos-vulkan-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/macos-vulkan.sh', 'protocol/desktop-media/macos-vulkan-requirements.txt') }}
-      - name: Build KosmicKrisp and the Vulkan loader
-        if: matrix.gpu-pyrowave
-        run: |
-          set -o pipefail
-          desktop-media/macos-vulkan.sh "$PWD/target/macos-vulkan" | tee "$RUNNER_TEMP/macos-vulkan.log"
-          prefix=$(tail -n1 "$RUNNER_TEMP/macos-vulkan.log")
-          echo "VULKAN_PREFIX=$prefix" >> "$GITHUB_ENV"
-          cat "$prefix/build-info.txt"
-      - name: PyroWave SDK cache
-        id: sdk-cache
-        if: matrix.gpu-pyrowave
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            pyrowave-sdk/libpyrowave-shared.dylib
-            pyrowave-sdk/build-info.txt
-            pyrowave-sdk/licenses
-          key: pyrowave-sdk-macos-${{ matrix.arch }}-${{ env.RUBYLIGHT_SHA }}-${{ hashFiles('protocol/desktop-media/pyrowave-sdk.pin', 'scripts/build-pyrowave-sdk.sh', 'scripts/pyrowave-macos/*.patch', 'app/src/main/jni/pyrowave-renderer/patches/*.patch') }}
-      - name: Build the PyroWave SDK
-        if: matrix.gpu-pyrowave && steps.sdk-cache.outputs.cache-hit != 'true'
-        working-directory: .
-        run: |
-          VULKAN_HEADERS_DIR="$(brew --prefix vulkan-headers)/include" \
-            bash scripts/build-pyrowave-sdk.sh -o "$GITHUB_WORKSPACE/pyrowave-sdk" -H "$GITHUB_WORKSPACE/rubylight-host"
       # The media libraries macos.yml caches on main; restored only, so a release never writes it.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: protocol/target/macos-native/*/prefix
-          key: macos-media-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/macos-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch') }}
+          key: macos-media-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/macos-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch', 'protocol/vendor/sdl3-src/patches/metal-gpu-textures.patch', 'protocol/desktop-media/pyrowave-sdk.pin') }}
       - name: Rust version
         id: rustc
         run: echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
@@ -1049,22 +993,14 @@ jobs:
           key: desktop-macos-${{ matrix.arch }}-${{ steps.rustc.outputs.version }}-${{ hashFiles('protocol/Cargo.lock', 'protocol/Cargo.toml') }}
           restore-keys: desktop-macos-${{ matrix.arch }}-${{ steps.rustc.outputs.version }}-
       - name: Build and zip the application
-        run: |
-          if [ "${{ matrix.gpu-pyrowave }}" = true ]; then
-            python3 desktop/package-macos.py --arch "$NJ_ARCH" --zip --vulkan "$VULKAN_PREFIX" --pyrowave-sdk "$GITHUB_WORKSPACE/pyrowave-sdk"
-          else
-            python3 desktop/package-macos.py --arch "$NJ_ARCH" --zip
-          fi
+        run: python3 desktop/package-macos.py --arch "$NJ_ARCH" --zip ${{ matrix.gpu-pyrowave && '--pyrowave-metal' || '' }}
       - name: Verify and launch the unpacked zip
         run: |
           triple=$( [ "$NJ_ARCH" = arm64 ] && echo aarch64-apple-darwin || echo x86_64-apple-darwin )
           zip="target/$triple/release/Nightjar-$VERSION-macos-$NJ_ARCH.zip"
           test -s "$zip" || { echo "::error::$zip was not built (the app version must match $VERSION)"; exit 1; }
           ditto -x -k "$zip" "$RUNNER_TEMP/unpacked"
-          python3 desktop/tests/verify_macos_bundle.py --arch "$NJ_ARCH" ${{ matrix.gpu-pyrowave && '--kosmickrisp' || '' }} "$RUNNER_TEMP/unpacked/Nightjar.app"
-          if [ "${{ matrix.gpu-pyrowave }}" = true ]; then
-            desktop/tests/pyrowave_mac_smoke.sh "$RUNNER_TEMP/unpacked/Nightjar.app"
-          fi
+          python3 desktop/tests/verify_macos_bundle.py --arch "$NJ_ARCH" ${{ matrix.gpu-pyrowave && '--pyrowave-metal' || '' }} "$RUNNER_TEMP/unpacked/Nightjar.app"
           mkdir -p ../dist
           cp "$zip" "../dist/nightjar-desktop-$VERSION-macos-$NJ_ARCH.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1074,9 +1010,7 @@ jobs:
           if-no-files-found: error
 
   desktop-macos-universal:
-    # Combines the arm64 (with KosmicKrisp + PyroWave SDK) and x86_64 release Nightjar.app bundles
-    # into a single Universal macOS .dmg (lipo fat binary + shared dylibs, arm64-only KosmicKrisp
-    # runtime dylibs preserved cleanly, /Applications Finder symlink via hdiutil).
+    # Check the native Metal decoder again in the merged app from the disk image.
     needs: [preflight, desktop-macos]
     if: needs.preflight.outputs.promote_run == ''
     continue-on-error: true
@@ -1108,12 +1042,10 @@ jobs:
           python3 protocol/desktop/package-macos-universal.py \
             --arm64 "$RUNNER_TEMP/arm64/Nightjar.app" \
             --x86_64 "$RUNNER_TEMP/x86_64/Nightjar.app" \
-            --out-dir "$RUNNER_TEMP/universal" \
-            --keep-app
+            --out-dir "$RUNNER_TEMP/universal"
           dmg="$RUNNER_TEMP/universal/Nightjar-${VERSION}-macos-universal.dmg"
           test -s "$dmg" || { echo "::error::$dmg was not created"; exit 1; }
-          python3 protocol/desktop/tests/verify_macos_bundle.py --arch universal --kosmickrisp "$dmg"
-          protocol/desktop/tests/pyrowave_mac_smoke.sh "$RUNNER_TEMP/universal/Nightjar.app"
+          python3 protocol/desktop/tests/verify_macos_bundle.py --arch universal --pyrowave-metal "$dmg"
           cp "$dmg" "dist/nightjar-desktop-${VERSION}-macos-universal.dmg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

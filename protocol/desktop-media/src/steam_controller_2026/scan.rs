@@ -13,7 +13,7 @@ use crate::gamepad_types::MAX_PADS;
 use crate::usb_arbitration::{self, PadIdentity, Registry};
 
 use super::controller::Sc26Drained;
-use super::hid::{HidBackend, select_sc26_interfaces};
+use super::hid::{HidBackend, linux_hidraw_permission_notice, select_sc26_interfaces};
 use super::manager::{Sc26Driver, Sc26Manager};
 use super::mapping::init_and_probe;
 use super::worker::{Sc26Worker, WorkerCmd, WorkerEvent, WorkerReport};
@@ -278,6 +278,8 @@ impl Sc26Manager {
                     }
                     if outcome.emit_permission_notice {
                         self.permission_notice = Some(macos_input_monitoring_notice());
+                    } else if outcome.emit_hidraw_permission_notice {
+                        self.permission_notice = Some(linux_hidraw_permission_notice(&info.path));
                     }
                     continue;
                 }
@@ -584,8 +586,13 @@ impl Sc26Manager {
                 WorkerEvent::Disconnected { path, .. } => {
                     newly_pending_reports.push_back(WorkerReport::Disconnected { path });
                 }
-                WorkerEvent::PermissionRequired { .. } => {
-                    self.permission_notice = Some(macos_input_monitoring_notice());
+                WorkerEvent::PermissionRequired {
+                    linux_hidraw_path, ..
+                } => {
+                    self.permission_notice = Some(match linux_hidraw_path {
+                        Some(path) => linux_hidraw_permission_notice(&path),
+                        None => macos_input_monitoring_notice(),
+                    });
                 }
             }
         }

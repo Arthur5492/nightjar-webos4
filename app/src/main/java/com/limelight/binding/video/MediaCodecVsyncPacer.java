@@ -817,12 +817,15 @@ final class MediaCodecVsyncPacer {
             }
             return stampRefreshSlot(releaseNs, vsyncNs, intervalNs, recoveryLeadNs, refreshSlot);
         }
+        // Intentional exit from fixed-grid recovery (stale timeline, VRR on, or disabled):
+        // drop the slot and return immediate releaseNs (covered by MediaCodecPhaseReportTest).
         forgetDecoderSlot();
         return r.hostPhaseLock ? heldDisplayNs(releaseNs) : releaseNs;
     }
 
     private long fastDisplayNs(long releaseNs, long vsyncNs, long intervalNs, long leadNs, boolean restart) {
         long previousTurnNs = restart ? 0 : refreshSlot.vsyncNs;
+        long previousHoldNs = restart ? 0 : refreshSlot.holdNs;
         long previousTargetNs = refreshSlot.vsyncNs != 0 ? refreshSlot.targetNs : 0;
         long slackNs = latchSlackNs(releaseNs, vsyncNs, intervalNs, leadNs);
         // A frame arriving early can still take its predecessor's turn. Keep the
@@ -832,20 +835,35 @@ final class MediaCodecVsyncPacer {
         r.refreshSlots.plan(releaseNs, vsyncNs, intervalNs, leadNs, refreshSlot);
         if (refreshSlot.vsyncNs == 0) return releaseNs;
         // A shorter live deadline can move the earliest reachable refresh back
-        // under an existing claim. Never hold for two refreshes to preserve it.
+        // under an existing claim. Never hold for two refreshes to preserve it;
+        // intentionally abandon the slot to immediate releaseNs (covered by
+        // changingDeadlineCannotStretchAOneRefreshHoldIntoTwo).
         if (refreshSlot.holdNs > intervalNs) {
             forgetDecoderSlot();
             return releaseNs;
         }
 
         // A release just past the predicted latch can still replace the previous
-        // buffer. Make its own turn explicit without adding another refresh.
+        // buffer. Also on high-refresh panels whose presentation deadline exceeds
+        // one refresh (e.g. 10.4 ms lead on 120 Hz / 8.33 ms), a previously held
+        // turn's targetNs is still ahead of releaseNs when the next turn arrives;
+        // clamping to previousTargetNs + 1 would stamp this frame onto the
+        // previous held turn's vsync and replace it in SurfaceFlinger's queue.
+        // Gate on previousHoldNs > 0 so shedding back to immediate timestamps
+        // cannot self-sustain forever once the hold ends.
         boolean atEdge = previousTurnNs != 0 && slackNs > intervalNs - intervalNs / 16 &&
                 Math.abs(refreshSlot.vsyncNs - previousTurnNs - intervalNs) < intervalNs / 2;
-        if (refreshSlot.holdNs == 0 && !atEdge) {
+        boolean protectsPendingHeldTurn = !restart && previousHoldNs > 0 && previousTurnNs != 0 &&
+                previousTargetNs >= releaseNs && refreshSlot.vsyncNs > previousTurnNs;
+        if (refreshSlot.holdNs == 0 && !atEdge && !protectsPendingHeldTurn) {
             // Return to immediate timestamps without reversing a pending pair,
             // including when a tight burst restarts right after a held frame.
             refreshSlot.targetNs = Math.max(releaseNs, previousTargetNs + 1);
+        } else if (previousTargetNs != 0 && refreshSlot.targetNs <= previousTargetNs) {
+            // Enforce monotonic timestamps across held/edge/protected plans too
+            // (e.g., when a live presentation-deadline drop pulls the next held
+            // target back under a previously emitted floor).
+            refreshSlot.targetNs = previousTargetNs + 1;
         }
         return refreshSlot.targetNs;
     }

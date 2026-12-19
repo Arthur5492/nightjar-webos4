@@ -466,7 +466,7 @@ pub(super) fn gpu_pyrowave(device: GpuDevice, setup: &VideoSetup, slots: usize) 
     }
     // The SDK decodes on a Vulkan device of its own on the bundled driver and reads its planes back
     // for the Metal renderer (`GpuStream::new`); the renderer's device is not Vulkan.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(pyrowave_metal)))]
     {
         let _ = device;
         let ten_bit = setup.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_10BIT != 0;
@@ -479,10 +479,10 @@ pub(super) fn gpu_pyrowave(device: GpuDevice, setup: &VideoSetup, slots: usize) 
         let _ = (device, setup, slots);
         Err("PyroWave GPU SDK is not available on iOS; use CPU decode with Metal GPU wavelets.".into())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", pyrowave_metal))]
     {
-        // The SDK decodes on the renderer's Vulkan device where it can share it, else on its own
-        // with the planes crossing through CPU memory (`GpuDecoder::for_renderer`).
+        // Metal uses the renderer's queue. On Linux the SDK can fall back to a Vulkan device
+        // of its own with the planes crossing through CPU memory (`GpuDecoder::for_renderer`).
         let ten_bit = setup.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_10BIT != 0;
         let chroma444 = setup.format & VIDEO_FORMAT_MASK_YUV444 != 0;
         super::super::pyrowave::GpuStream::new(device.0, setup.width as usize, setup.height as usize, chroma444, ten_bit, slots)
