@@ -720,7 +720,11 @@ fn another_devices_running_game_offers_play_and_quit_not_a_resume_the_pc_refuses
         ..game(1000)
     }]));
     f.l.go(Screen::Game { host: id, app: 1000 });
-    no_start(&f.settle());
+    assert!(
+        !f.settle()
+            .iter()
+            .any(|c| matches!(c, Command::Wake(_) | Command::Launch { .. }))
+    );
     assert!(!shows(&f, "Resume") && shows(&f, "Play") && shows(&f, "Quit game"), "{:?}", f.drawn);
     let play = f.placed.iter().find(|(t, ..)| t == "Play").map(|p| p.1).expect("Play");
     let commands = f.click_at(play.center(), egui::PointerButton::Primary);
