@@ -1044,7 +1044,9 @@ impl Decoder {
                             .map(|decoder| {
                                 (
                                     decoder,
-                                    if cfg!(target_os = "macos") {
+                                    if cfg!(pyrowave_metal) {
+                                        "PyroWave (Metal, zero-copy)"
+                                    } else if cfg!(target_os = "macos") {
                                         "PyroWave (GPU decode, SDK, KosmicKrisp, planes read back)"
                                     } else {
                                         "PyroWave (GPU decode, SDK)"

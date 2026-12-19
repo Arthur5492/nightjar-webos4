@@ -17,9 +17,10 @@ mapped-plane fallback. The client probes HEVC and AV1 with fixtures before offer
 
 Each release ships a single universal disk image, `nightjar-desktop-<version>-macos-universal.dmg`,
 for both Apple Silicon and Intel Macs running macOS 13 or later. Open the `.dmg` and drag
-`Nightjar.app` into the `Applications` folder shortcut inside the disk image. Apple Silicon Macs
-also receive the bundled KosmicKrisp Vulkan runtime for optional PyroWave GPU decoding; Intel Macs
-ignore those Apple Silicon-only runtime libraries and run natively on x86_64.
+`Nightjar.app` into the `Applications` folder shortcut inside the disk image.
+
+PyroWave defaults to **CPU**. On Apple silicon, set **PyroWave decoder** to **GPU** in
+**Settings → Debug** to use native Metal. Intel Macs use the CPU decoder.
 
 The app has an ad-hoc signature and is not notarized by Apple, so macOS asks once before the first
 start. On macOS 15 or later, open Nightjar, close the warning with **Done**, then choose **Open Anyway**
@@ -66,8 +67,8 @@ The packager builds checksum-pinned SDL, Opus, dav1d and a decode-only FFmpeg, e
 licenses, and verifies an ad-hoc signature. The first build downloads the sources. Later builds reuse
 the Cargo target directory. The default deployment target is macOS 13.0 on the architecture of the
 build Mac. Set `MACOSX_DEPLOYMENT_TARGET` to choose a newer minimum. The bundle can be moved to
-Applications and carries its own media libraries. The release downloads are built the same way by
-the release workflow, on an Apple Silicon and an Intel runner.
+Applications and carries its own media libraries. The release workflow adds `--pyrowave-metal` on Apple silicon
+to build the native PyroWave decoder. The Intel build uses the command above.
 
 ### Build for an Intel Mac
 
@@ -86,15 +87,16 @@ for the requested architecture and minimum OS. Copy the ZIP to the Intel Mac, do
 move `Nightjar.app` to Applications. The receiving Mac needs only the app. Pair it as a new device
 on the streaming host.
 
-To merge an Apple Silicon bundle and an Intel bundle into a single Universal `.dmg` (with an
-`Applications` Finder shortcut and `arm64`-only KosmicKrisp libraries preserved cleanly):
+To build and check the universal disk image with the same decoder as the release, use
+the Intel bundle above and build the Apple silicon bundle with `--pyrowave-metal`.
 
 ```sh
+python3 protocol/desktop/package-macos.py --arch arm64 --pyrowave-metal
 python3 protocol/desktop/package-macos-universal.py \
   --arm64 protocol/target/aarch64-apple-darwin/release/Nightjar.app \
   --x86_64 protocol/target/x86_64-apple-darwin/release/Nightjar.app \
   --out-dir protocol/target/universal/release
-python3 protocol/desktop/tests/verify_macos_bundle.py --arch universal \
+python3 protocol/desktop/tests/verify_macos_bundle.py --arch universal --pyrowave-metal \
   protocol/target/universal/release/Nightjar-<version>-macos-universal.dmg
 ```
 
@@ -107,18 +109,21 @@ open the host's device permissions and enable **Launch applications** for the pa
 **Control + Option + Shift + Tab** opens the Control Center. **Control + Option + Shift + Q** leaves the stream.
 
 FSR1, SGSR1, planar conversion, packed full chroma and PyroWave's Rust decoder use Metal fragment
-shaders. On Apple silicon with macOS 26 or later, PyroWave decodes with its upstream Vulkan SDK through
-Mesa's KosmicKrisp driver and the Vulkan loader, which an arm64 `package-macos.py --vulkan <prefix>
---pyrowave-sdk <folder>` build bundles (`macos-vulkan.sh` builds them, `scripts/build-pyrowave-sdk.sh`
-the SDK); the decoded planes are read back into memory for the Metal renderer. PyroWave defaults to the CPU
-decoder on macOS; the GPU decoder is a choice there, and elsewhere, or when the driver or the decoder does not
-start, the CPU decoder runs and the stream says why. `nightjar
---check-pyrowave <report>` names which. HDR requires an HDR display and a compatible host. Live streaming has been
+shaders. With **GPU** selected on Apple silicon, PyroWave writes directly to the three textures
+the renderer samples on the same Metal queue. The stream reports `PyroWave (Metal, zero-copy)`.
+If the GPU probe or decoder startup fails, the stream uses the CPU and says why.
+`nightjar --check-pyrowave <report>` checks the packaged GPU decoder without starting a stream.
+
+HDR requires an HDR display and a compatible host. Live streaming has been
 verified on Apple Silicon. The Metal and VideoToolbox
 checks passed on Apple Silicon and on an Intel MacBook Pro with a Radeon Pro 560 running Ventura
 13.7.8. The Intel Mac decoded HEVC Main and Main10. Its hardware probe declined AV1. Live HDR and
 physical controllers still need hardware verification.
 The launcher opens Core Audio when a stream starts, so pairing and browsing work while an audio device is unavailable.
+
+For comparison on Apple silicon with macOS 26 or later, `package-macos.py --vulkan <prefix>
+--pyrowave-sdk <folder>` still bundles Mesa's KosmicKrisp driver, the Vulkan loader and the
+PyroWave Vulkan SDK. This path reads the decoded planes back into memory for the Metal renderer.
 
 ### MetalFX spatial upscaling
 
@@ -148,6 +153,12 @@ Apple Silicon and Intel, runs the headless suites and checks the relocated bundl
 version and dylib references. The opt-in hardware check needs a Metal-capable display and a
 VideoToolbox HEVC Main10 decoder. It compares pixels from native NV12 and P010 imports with their
 mapped planes, then exercises FSR1, SGSR1, PyroWave and packed chroma.
+
+For the native PyroWave check, set `NIGHTJAR_PYROWAVE_METAL=1` before running
+`desktop-media/macos-deps.sh` and the hardware test below. Use the prefix the script
+prints for `NIGHTJAR_FFMPEG_DIR` and its `lib/pkgconfig` for `PKG_CONFIG_PATH`.
+The check compares 8- and 10-bit 4:2:0 and 4:4:4 with CPU decode, reuses the decoder
+and switches to packed chroma on the same renderer.
 
 ```sh
 cargo test --locked -p nightjar-desktop -p nightjar-core -p nightjar-policy

@@ -38,7 +38,7 @@ New to Nightjar? Read the [quick start](quick-start.md): install a host, add the
 | Start games from Beacon, ES-DE, Daijisho, Pegasus or the TV's home screen | [Launcher integrations](FRONTENDS.md) |
 | Share the clipboard, files, folders or USB devices with the PC | [Clipboard, files, folders and USB devices](sharing.md) |
 | Change how a setting, a profile or one game behaves | [Settings reference](settings.md) |
-| Run Nightjar on macOS (Own Space, VideoToolbox, MetalFX, KosmicKrisp PyroWave) | [Nightjar on macOS](../protocol/desktop/README.md#macos) · [MetalFX on macOS](macos-metalfx.md) |
+| Run Nightjar on macOS (Own Space, VideoToolbox, MetalFX, native Metal PyroWave) | [Nightjar on macOS](../protocol/desktop/README.md#macos) · [MetalFX on macOS](macos-metalfx.md) |
 | Use Nightjar on a TV, or with a screen reader | [On a TV](console.md#on-a-tv) · [Accessibility on Android](console.md#accessibility-on-android) · [Accessibility on Windows and Linux](console.md#accessibility-on-windows-and-linux) |
 
 ## Play anywhere
@@ -151,6 +151,6 @@ The desktop client ports the keyboard table, controller mapping, special key com
 
 Artwork is provided by [SteamGridDB](https://www.steamgriddb.com) and game facts (genres, themes, time to beat) by [IGDB.com](https://www.igdb.com), both with the player's own keys and neither bundled; their images and data stay under their services' terms. IGDB's API is free for non-commercial use under the Twitch Developer Services Agreement. Nightjar's client for both is its own, written from their public API documentation.
 
-Nightjar for macOS on Apple silicon bundles KosmicKrisp, the Vulkan-on-Metal driver from Mesa 26.2.7 by LunarG and the Mesa contributors (MIT), with SPIRV-Tools and SPIRV-Headers vulkan-sdk-1.4.357.0 (Apache-2.0 and the Khronos MIT-style license) and the Khronos Vulkan loader vulkan-sdk-1.4.357.0 (Apache-2.0); their license texts are in `Nightjar.app/Contents/Resources/Licenses`. The PyroWave library it bundles is Granite-based and carries a macOS build patch to Granite (MIT).
+On Apple silicon, Nightjar includes the native Metal PyroWave decoder and its MIT license in `Nightjar.app/Contents/Resources/Licenses/PyroWave-SDK-MIT`. Optional Vulkan builds bundle KosmicKrisp, the Vulkan-on-Metal driver from Mesa 26.2.7 by LunarG and the Mesa contributors (MIT), with SPIRV-Tools and SPIRV-Headers vulkan-sdk-1.4.357.0 (Apache-2.0 and the Khronos MIT-style license) and the Khronos Vulkan loader vulkan-sdk-1.4.357.0 (Apache-2.0); their license texts are in `Nightjar.app/Contents/Resources/Licenses`. The Vulkan build’s PyroWave library is Granite-based and carries a macOS build patch to Granite (MIT).
 
 Retain the bundled third-party notices when redistributing: [PyroWave, Granite, volk, libadrenotools and renderer credits](../app/src/main/assets/pyrowave_notices.txt), [AMD FSR 1.0 shaders (MIT)](../app/src/main/assets/NOTICE-FSR1.txt), and [Qualcomm SGSR 1 shaders (BSD-3-Clause)](../app/src/main/assets/NOTICE-SGSR1.txt). Native dependencies retain their license notices in the source submodules and vendored source directories. libadrenotools supplies the per-app Vulkan driver loader; it does not replace the Android system driver.

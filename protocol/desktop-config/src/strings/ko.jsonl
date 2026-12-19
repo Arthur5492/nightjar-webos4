@@ -2222,3 +2222,4 @@
 ["Keep Wi-Fi awake turned on for this stream", "이 스트림에서 Wi-Fi 절전 방지를 켰습니다"]
 ["Keep Wi-Fi awake turned off", "Wi-Fi 절전 방지를 껐습니다"]
 ["Wi-Fi streaming mode was refused by {} (error {}). Windows may still run background Wi-Fi scans during the stream, causing periodic frame drops. Update the Wi-Fi driver or lower Roaming Aggressiveness in Device Manager.", "{0}에서 Wi-Fi 스트리밍 모드가 거부되었습니다(오류 {1}). 스트림 중에도 Windows가 백그라운드 Wi-Fi 검색을 실행해 주기적인 프레임 드롭이 발생할 수 있습니다. Wi-Fi 드라이버를 업데이트하거나 장치 관리자에서 로밍 공격성을 낮추세요."]
+["No permission to open {} for your Steam Controller. Install 70-nightjar-steam-controller.rules or add your user to the input group, then reconnect it.", "Steam Controller용 {0}을(를) 열 권한이 없습니다. 70-nightjar-steam-controller.rules를 설치하거나 사용자를 input 그룹에 추가한 뒤 다시 연결하세요."]

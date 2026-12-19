@@ -5,7 +5,11 @@ use std::time::Instant;
 use rubylight_protocol::pyrowave::{push_container, Records};
 
 use crate::media::Picture;
-use super::super::pyrowave_sdk::{GpuConfig, GpuDecoder};
+use super::super::pyrowave_sdk::GpuConfig;
+#[cfg(not(pyrowave_metal))]
+use super::super::pyrowave_sdk::GpuDecoder;
+#[cfg(pyrowave_metal)]
+use super::super::pyrowave_sdk::metal::GpuDecoder;
 use super::super::stage_times::Stages;
 use super::{pass_records, word, Early, Failure, Output, Source};
 
@@ -13,7 +17,7 @@ use super::{pass_records, word, Early, Failure, Output, Source};
 /// GPU: when the SDK's submit returned, or `start` when that is unknown (the whole call is then
 /// the wait, as before the split) or earlier than `start`.
 // Unix (Linux and macOS): decode calls split elapsed time at the submit timestamp.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(any(not(unix), all(pyrowave_metal, not(test))), allow(dead_code))]
 pub(super) fn submit_split(start: Instant, submitted: Option<Instant>) -> Instant {
     submitted.filter(|&at| at >= start).unwrap_or(start)
 }
@@ -22,7 +26,7 @@ const GPU_STAGE_NAMES: [&str; 4] = ["clear", "push", "submit", "gpu"];
 const GPU_CLEAR: usize = 0;
 const GPU_PUSH: usize = 1;
 const GPU_SUBMIT: usize = 2;
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, pyrowave_metal), allow(dead_code))]
 const GPU_WAIT: usize = 3;
 /// The first word of a record that is the sequence header.
 const HEADER_BIT: u32 = 0x8000_0000;
@@ -80,7 +84,7 @@ impl BlockSet {
     }
 }
 
-/// PyroWave frames decoded by the SDK on the GPU into shared D3D11 planes. The records go to
+/// PyroWave frames decoded by the SDK on the GPU into plane sets. The records go to
 /// the SDK as they complete (early decode) or when the frame does; the SDK runs the entropy
 /// decoding and the inverse wavelets, and the presenter converts the planes to RGB.
 pub struct GpuStream {
@@ -109,10 +113,9 @@ impl GpuStream {
         GpuDecoder::new(device, config).map(Self::with_decoder)
     }
 
-    /// Creates the SDK decoder with `slots` plane sets, on the Vulkan device of the renderer whose
-    /// SDL GPU device is `device` where it can be shared, else on the driver's default device
-    /// (`GpuDecoder::for_renderer`).
-    #[cfg(target_os = "linux")]
+    /// Metal shares the renderer's command queue. Linux shares its Vulkan device when possible
+    /// and otherwise uses the driver's default device (`GpuDecoder::for_renderer`).
+    #[cfg(any(target_os = "linux", pyrowave_metal))]
     pub fn new(device: *mut std::ffi::c_void, width: usize, height: usize, chroma444: bool, ten_bit: bool, slots: usize) -> Result<Self, String> {
         let config = GpuConfig { width: width as u32, height: height as u32, chroma444, ten_bit, slots };
         GpuDecoder::for_renderer(device, config).map(Self::with_decoder)
@@ -120,7 +123,7 @@ impl GpuStream {
 
     /// macOS: the SDK decoder on a Vulkan device of its own on the bundled KosmicKrisp driver,
     /// its planes read back for the Metal renderer (`GpuDecoder::on_own_vulkan`).
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(pyrowave_metal)))]
     pub fn new(width: usize, height: usize, chroma444: bool, ten_bit: bool, slots: usize) -> Result<Self, String> {
         let config = GpuConfig { width: width as u32, height: height as u32, chroma444, ten_bit, slots };
         GpuDecoder::on_own_vulkan(super::super::pyrowave_sdk::Api::shared()?, config).map(Self::with_decoder)
@@ -136,6 +139,9 @@ impl GpuStream {
         #[cfg(target_os = "linux")]
         let clocks = super::super::gpu_clocks::Sampler::start_for_device(gpu.pci_ids());
         Self {
+            #[cfg(pyrowave_metal)]
+            planes: super::super::gpu_planes::Planes::metal(config, gpu.textures.clone()),
+            #[cfg(not(pyrowave_metal))]
             planes: super::super::gpu_planes::Planes::new(&gpu),
             records: Records::with_geometry(config.width, config.height, config.chroma444),
             gpu,
@@ -157,6 +163,9 @@ impl GpuStream {
         // Unix (Linux and macOS): a stalled watchdog decoder is never called again.
         #[cfg(unix)]
         if self.gpu.stalled() { return None; }
+        #[cfg(pyrowave_metal)]
+        return None;
+        #[cfg(not(pyrowave_metal))]
         super::super::pyrowave_sdk::pass_summary(&self.gpu.performance_stats(false))
     }
 
@@ -293,7 +302,7 @@ impl GpuStream {
         // Unix (Linux and macOS): zero-copy Vulkan hands `(lease, decode_value)` directly to the
         // presenter (GPU timeline semaphore orders sampling); CPU readback blocks until the
         // readback buffer is filled.
-        #[cfg(unix)]
+        #[cfg(all(unix, not(pyrowave_metal)))]
         let fence_value = {
             let decoded = if self.gpu.images().is_some() {
                 self.gpu.decode_into(lease.set(), after)
@@ -316,6 +325,13 @@ impl GpuStream {
             self.stages.add_between(GPU_SUBMIT, step, submitted);
             self.stages.add(GPU_WAIT, submitted);
             fence_value
+        };
+        #[cfg(pyrowave_metal)]
+        let fence_value = {
+            debug_assert_eq!(after, 0);
+            self.gpu.decode(lease.set()).map_err(Failure::Device)?;
+            self.stages.add(GPU_SUBMIT, step);
+            0
         };
         self.stages.commit();
         let first_block_us = if source == Source::Early { self.first_block_us } else { 0 };

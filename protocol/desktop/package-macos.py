@@ -106,6 +106,7 @@ def main():
     parser.add_argument("--arch", choices=RUST_TARGETS, help="build for this Mac architecture (default: native)")
     parser.add_argument("--zip", action="store_true", help="also write a ZIP you can copy to another Mac")
     parser.add_argument("--dmg", type=Path, help="also write a macOS disk image to this path")
+    parser.add_argument("--pyrowave-metal", action="store_true", help="Apple silicon: build the native Metal PyroWave decoder")
     parser.add_argument("--vulkan", type=Path, metavar="PREFIX",
                         help="Apple silicon: bundle the Vulkan loader and KosmicKrisp from macos-vulkan.sh's prefix")
     parser.add_argument("--pyrowave-sdk", type=Path, metavar="FOLDER",
@@ -120,6 +121,8 @@ def main():
     profile = "debug" if args.debug else "release"
     host = platform.machine()
     arch = args.arch or host
+    if args.pyrowave_metal and (arch != "arm64" or args.vulkan or args.pyrowave_sdk):
+        parser.error("--pyrowave-metal needs arm64 and replaces --vulkan and --pyrowave-sdk")
     triple = RUST_TARGETS[arch]
     target_root = Path(json.loads(output("cargo", "metadata", "--no-deps", "--format-version=1"))["target_directory"])
     deploy = os.environ.get("MACOSX_DEPLOYMENT_TARGET", "13.0")
@@ -129,6 +132,9 @@ def main():
     lock = (target_root / ".macos-package.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX)
     env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET=deploy)
+    env.pop("NIGHTJAR_PYROWAVE_METAL", None)
+    if args.pyrowave_metal:
+        env["NIGHTJAR_PYROWAVE_METAL"] = "1"
     # The dependency builder writes detailed compiler progress to stdout. Keep it
     # available on disk and surface the tail if any build step fails.
     log = target_root / "macos-deps.log"

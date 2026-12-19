@@ -120,6 +120,8 @@ for file in nightjar-usb-helper $app_id.usb.policy 90-nightjar-usb.rules; do
 	install -Dm644 "$here/packaging/linux/usb/$file" "$stage/usb/$file"
 done
 chmod 755 "$stage/usb/nightjar-usb-helper"
+# Steam Controller (2026) hidraw access rule; installed by .deb/.rpm/AUR and shipped in tarballs.
+install -Dm644 "$here/packaging/linux/udev/70-nightjar-steam-controller.rules" "$stage/udev/70-nightjar-steam-controller.rules"
 # Flatpak Gamescope WSI launcher and load probe, consumed by the standalone Flatpak recipe
 # (`io.github.ramazankara.nightjar.yml.in`) and stripped from .deb/.rpm/AppImage by build-packages.sh.
 for file in VkLayer_FROG_gamescope_wsi.x86_64.json probe-gamescope-wsi.c nightjar-gamescope-launcher.sh; do

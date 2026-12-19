@@ -312,12 +312,24 @@ impl Streaming {
 
     /// How long the loop may sleep before the next picture is due.
     pub fn wait(&self) -> Wait {
-        if needs_immediate_redraw(self.needs_redraw, self.skipped_picture.is_some(), self.skipped.due_us()) {
+        let now_us = session::now_us();
+        #[cfg(target_os = "linux")]
+        let late_commit = self.kms_late_commit_at_us(now_us);
+        #[cfg(not(target_os = "linux"))]
+        let late_commit: Option<u64> = None;
+        if late_commit.is_none()
+            && needs_immediate_redraw(self.needs_redraw, self.skipped_picture.is_some(), self.skipped.due_us())
+        {
             return Wait::Now;
         }
         let due = match (self.pacer.next_due(), self.skipped.due_us()) {
             (Some(due), Some(skipped)) => Some(due.min(skipped)),
             (due, skipped) => due.or(skipped),
+        };
+        let due = match (due, late_commit) {
+            (Some(due), Some(commit_at)) => Some(due.max(commit_at)),
+            (None, Some(commit_at)) => Some(commit_at),
+            (due, None) => due,
         };
         // Frame Warp's next look at whether the held picture goes out again with a new shift.
         let repeat = self.frame_warp.as_ref()
@@ -334,11 +346,10 @@ impl Streaming {
         };
         let wait = match due {
             Some(due) => {
-                let now = session::now_us();
-                if due <= now {
+                if due <= now_us {
                     Wait::Now
                 } else {
-                    Wait::For(Duration::from_micros(due - now))
+                    Wait::For(Duration::from_micros(due - now_us))
                 }
             }
             None => Wait::For(Duration::from_millis(if self.guide_waiting || self.audio_status.0.iter().any(|flags| *flags != 0) { 20 } else if self.overlay_visible { 250 } else { 500 })),
@@ -349,7 +360,7 @@ impl Streaming {
         let now = Instant::now();
         let overlay_wake = self
             .overlay_redraw_at
-            .filter(|_| self.overlay_visible)
+            .filter(|_| self.overlay_visible && late_commit.is_none())
             .map(|due| due.saturating_duration_since(now));
         let controller_mouse_wake = self
             .controller_mouse_active
@@ -372,6 +383,36 @@ impl Streaming {
             (Wait::For(wait), Some(wake)) => Wait::For(wait.min(wake)),
             (wait, _) => wait,
         }
+    }
+
+    /// When a due KMS picture should wait before committing (fixed-refresh blocking flips only,
+    /// nightjar#412). Returns `None` while the menu is open, fractional V-Sync holds frames, no
+    /// picture is due, or KMS can flip asynchronously / with VRR.
+    #[cfg(target_os = "linux")]
+    pub(super) fn kms_late_commit_at_us(&self, now_us: u64) -> Option<u64> {
+        if self.menu_visible || self.vrr.held(self.pacer.mode) > 1 {
+            return None;
+        }
+        if !self.pacer.next_due().is_some_and(|due| due <= now_us) {
+            return None;
+        }
+        self.kms.as_ref().and_then(|kms| kms.late_commit_at_us(now_us))
+    }
+
+    /// Stateful counterpart of [`Self::kms_late_commit_at_us`] for [`Streaming::present`].
+    #[cfg(target_os = "linux")]
+    pub(super) fn should_defer_kms_commit(&mut self, now_us: u64) -> bool {
+        let eligible = !self.menu_visible
+            && self.vrr.held(self.pacer.mode) <= 1
+            && self.pacer.next_due().is_some_and(|due| due <= now_us);
+        let Some(kms) = self.kms.as_mut() else {
+            return false;
+        };
+        if !eligible {
+            kms.clear_late_commit_held();
+            return false;
+        }
+        kms.should_defer_commit(now_us)
     }
 
     /// Whether a display plane may still take the pictures (`kms_scanout`).

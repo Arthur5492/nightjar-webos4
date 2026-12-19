@@ -180,14 +180,11 @@ pub enum DecoderPreference {
     Software,
 }
 
-/// Where PyroWave frames are reconstructed: on the CPU with the Rust decoder, or on the GPU
-/// by the PyroWave library's Vulkan decoder (docs/pyrowave-decode.md). `Gpu` never falls back
-/// to the CPU: when the library or the adapter cannot do it, PyroWave is not offered and the
-/// reason is shown. The default is `Gpu` on Windows and Linux (the ABBAs in docs/pyrowave-decode.md:
-/// lower `receive_to_present_ms` at p50 and p95 and no lower fps on every leg) and `Cpu` on macOS.
-/// There `Gpu` decodes through the bundled KosmicKrisp Vulkan driver on Apple silicon with macOS 26
-/// or later and falls back to `Cpu` with a notice elsewhere (`pyrowave_mode::mac_choice`); it stays
-/// a choice until a Mac measures it. A Linux client
+/// PyroWave defaults to `Cpu` on macOS. On Apple silicon, choosing `Gpu` uses the SDK's
+/// native Metal decoder in release builds. If the GPU is unavailable, the stream falls
+/// back to `Cpu` with a notice (`pyrowave_mode::mac_choice`).
+/// On Windows and Linux, `Gpu` uses Vulkan and is the default (the ABBAs in docs/pyrowave-decode.md:
+/// lower `receive_to_present_ms` at p50 and p95 and no lower fps on every leg). A Linux client
 /// without `libpyrowave-shared.so` (a source build; `package-linux.sh -s` ships it) fails the probe
 /// like a Windows one without the DLL: PyroWave is not offered, with the reason and the way out
 /// (switch to `Cpu`); every other codec works.

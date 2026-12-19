@@ -2222,3 +2222,4 @@
 ["Keep Wi-Fi awake turned on for this stream", "Đã bật giữ Wi-Fi luôn thức cho luồng này"]
 ["Keep Wi-Fi awake turned off", "Đã tắt giữ Wi-Fi luôn thức"]
 ["Wi-Fi streaming mode was refused by {} (error {}). Windows may still run background Wi-Fi scans during the stream, causing periodic frame drops. Update the Wi-Fi driver or lower Roaming Aggressiveness in Device Manager.", "Chế độ phát trực tuyến Wi-Fi đã bị {0} từ chối (lỗi {1}). Windows vẫn có thể chạy quét Wi-Fi nền trong khi phát, gây rớt khung hình định kỳ. Hãy cập nhật trình điều khiển Wi-Fi hoặc giảm mức độ chuyển vùng trong Device Manager."]
+["No permission to open {} for your Steam Controller. Install 70-nightjar-steam-controller.rules or add your user to the input group, then reconnect it.", "Không có quyền mở {0} cho Steam Controller. Hãy cài 70-nightjar-steam-controller.rules hoặc thêm người dùng vào nhóm input rồi kết nối lại."]

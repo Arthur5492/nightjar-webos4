@@ -2222,3 +2222,4 @@
 ["Keep Wi-Fi awake turned on for this stream", "已为本次串流开启保持 Wi-Fi 唤醒"]
 ["Keep Wi-Fi awake turned off", "已关闭保持 Wi-Fi 唤醒"]
 ["Wi-Fi streaming mode was refused by {} (error {}). Windows may still run background Wi-Fi scans during the stream, causing periodic frame drops. Update the Wi-Fi driver or lower Roaming Aggressiveness in Device Manager.", "{0} 拒绝了 Wi-Fi 流式传输模式（错误 {1}）。Windows 在串流期间可能仍会执行后台 Wi-Fi 扫描，导致周期性丢帧。请更新 Wi-Fi 驱动程序或在设备管理器中降低漫游主动性。"]
+["No permission to open {} for your Steam Controller. Install 70-nightjar-steam-controller.rules or add your user to the input group, then reconnect it.", "无权为 Steam Controller 打开 {0}。请安装 70-nightjar-steam-controller.rules 或将用户添加到 input 组，然后重新连接。"]

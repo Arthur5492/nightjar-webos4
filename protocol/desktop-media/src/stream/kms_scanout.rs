@@ -30,7 +30,9 @@ use crate::kms::plan::{self, Layout, Object, Plane};
 
 mod atomic;
 mod fb_cache;
+mod late_commit;
 use fb_cache::{FbCache, FbKey, FB_CACHE_CAPACITY};
+use late_commit::{CommitOutcome, LateCommit};
 
 /// The stream's scaling: a picture's size and the CRTC's to the picture's rect on it.
 type Viewport<'a> = dyn Fn((i32, i32), (i32, i32)) -> (f32, f32, f32, f32) + 'a;
@@ -265,6 +267,7 @@ pub struct Scanout {
     async_cap: bool,
     async_failed: bool,
     async_retention: AsyncRetention<Pending>,
+    late_commit: LateCommit,
     commit_times: plan::CommitTimes,
     /// What a picture's commit is made of and handed the kernel as, kept from commit to commit.
     commit_sets: Vec<(u32, u32, u64)>,
@@ -323,7 +326,7 @@ impl Scanout {
             mode.refresh_hz(),
             if async_cap { "available" } else { "unavailable" }
         );
-        Ok(Self { card, output, wishes, async_cap, async_failed: false, async_retention: AsyncRetention::default(), commit_times: plan::CommitTimes::default(), commit_sets: Vec::new(), commit_buffers: plan::AtomicBuffers::default(), canvas, overlay_renderer, canvas_dirty: None, engaged: None, off: None })
+        Ok(Self { card, output, wishes, async_cap, async_failed: false, async_retention: AsyncRetention::default(), late_commit: LateCommit::default(), commit_times: plan::CommitTimes::default(), commit_sets: Vec::new(), commit_buffers: plan::AtomicBuffers::default(), canvas, overlay_renderer, canvas_dirty: None, engaged: None, off: None })
     }
 
     /// The planes show the stream.
@@ -554,24 +557,88 @@ impl Scanout {
         !plan::async_flip(may_tear, self.async_cap && !self.async_failed, video_on_primary, only_fb)
     }
 
+    /// Whether normal picture-only commits block on a fixed refresh (i.e. VRR is off and async
+    /// tearing flips are not in use).
+    pub fn blocks_on_picture_flip(&self) -> bool {
+        if self.off.is_some() {
+            return false;
+        }
+        let Some(engaged) = self.engaged.as_ref() else {
+            return false;
+        };
+        let may_tear = plan::may_tear(self.wishes.tearing, engaged.vrr_on, self.wishes.tear_free);
+        let video_on_primary = engaged.layout.video_on_primary(engaged.snapshot.planes.iter().map(|(p, _)| p));
+        let async_ok = plan::async_flip(may_tear, self.async_cap && !self.async_failed, video_on_primary, true);
+        should_late_commit(engaged.vrr_on, async_ok)
+    }
+
+    /// When a picture should wait before calling [`Self::commit`] so a blocking fixed-refresh
+    /// commit does not hold the render thread for a full refresh (nightjar#412). Returns `None`
+    /// while VRR or async flips are active, or when no fresh vblank anchor exists yet.
+    pub fn late_commit_at_us(&self, now_us: u64) -> Option<u64> {
+        if !self.blocks_on_picture_flip() {
+            return None;
+        }
+        let period_us = late_commit::period_us_from_hz(self.engaged.as_ref()?.snapshot.mode.refresh_hz())?;
+        self.late_commit.wait_until_us(now_us, period_us)
+    }
+
+    /// Stateful counterpart of [`Self::late_commit_at_us`] for `Streaming::present()`: records the
+    /// target vblank when deferring so a missed target can widen the lead margin.
+    pub fn should_defer_commit(&mut self, now_us: u64) -> bool {
+        if !self.blocks_on_picture_flip() {
+            self.late_commit.clear_held();
+            return false;
+        }
+        let Some(period_us) = self
+            .engaged
+            .as_ref()
+            .and_then(|e| late_commit::period_us_from_hz(e.snapshot.mode.refresh_hz()))
+        else {
+            self.late_commit.clear_held();
+            return false;
+        };
+        self.late_commit.should_defer(now_us, period_us)
+    }
+
+    /// Cancels a deferred late-commit target without resetting the vblank anchor.
+    pub fn clear_late_commit_held(&mut self) {
+        self.late_commit.clear_held();
+    }
+
+    /// Clears the late-commit vblank anchor and calibrated margin (e.g. after a mode or scanout change).
+    pub fn reset_late_commit(&mut self) {
+        self.late_commit.reset();
+    }
+
     /// Shows what `prepare` and the overlay readied, in one atomic commit; blocking, as a V-Sync
     /// present, or an async flip with V-Sync off where only the picture changes and the stream is
     /// not a VRR one that asks for whole frames (`plan::may_tear`). Err gives the planes up
     /// (logged), and the stream goes back to the renderer.
     pub fn commit(&mut self) -> Result<(), String> {
         let result = self.commit_inner();
-        if let Err(why) = &result {
-            self.give_up(why);
+        match &result {
+            Ok(outcome) => {
+                let period_us = self
+                    .engaged
+                    .as_ref()
+                    .and_then(|e| late_commit::period_us_from_hz(e.snapshot.mode.refresh_hz()));
+                self.late_commit
+                    .record_outcome(*outcome, nightjar_core::session::now_us(), period_us);
+            }
+            Err(why) => {
+                self.give_up(why);
+            }
         }
-        result
+        result.map(|_| ())
     }
 
-    fn commit_inner(&mut self) -> Result<(), String> {
-        let Self { card, output, wishes, engaged, async_cap, async_failed, async_retention, commit_times, off, commit_sets: sets, commit_buffers, .. } = self;
+    fn commit_inner(&mut self) -> Result<CommitOutcome, String> {
+        let Self { card, output, wishes, engaged, async_cap, async_failed, async_retention, late_commit, commit_times, off, commit_sets: sets, commit_buffers, .. } = self;
         if off.is_some() {
-            return Ok(());
+            return Ok(CommitOutcome::NoOp);
         }
-        let Some(engaged) = engaged.as_mut() else { return Ok(()) };
+        let Some(engaged) = engaged.as_mut() else { return Ok(CommitOutcome::NoOp) };
         sets.clear();
         let mut only_fb = true;
         let mut allow_modeset = false;
@@ -610,11 +677,17 @@ impl Scanout {
             if let Some(blob) = pending_hdr_blob {
                 card.destroy_blob(blob);
             }
-            return Ok(());
+            return Ok(CommitOutcome::NoOp);
         }
         let may_tear = plan::may_tear(wishes.tearing, engaged.vrr_on, wishes.tear_free);
         let tear = plan::async_flip(may_tear, *async_cap && !*async_failed, engaged.layout.video_on_primary(engaged.snapshot.planes.iter().map(|(p, _)| p)), only_fb);
         let flags = commit_flags(tear, allow_modeset);
+        let period_us = late_commit::period_us_from_hz(engaged.snapshot.mode.refresh_hz());
+        late_commit.note_submitting(
+            nightjar_core::session::now_us(),
+            period_us.unwrap_or(0),
+            !tear && !allow_modeset,
+        );
         let began = std::time::Instant::now();
         let committed = match card.commit_with(commit_buffers, sets, flags) {
             Ok(()) => Ok((flags & drm::ATOMIC_NONBLOCK) != 0),
@@ -663,7 +736,13 @@ impl Scanout {
         for fb in async_retention.finish_commit(used_nonblock, outgoing_fb, &mut engaged.retired) {
             card.remove_fb(fb);
         }
-        Ok(())
+        Ok(if used_nonblock {
+            CommitOutcome::Async
+        } else if allow_modeset {
+            CommitOutcome::Modeset
+        } else {
+            CommitOutcome::Blocking
+        })
     }
 
     /// The picture just committed stays out of the decoder's pool until another replaces it.
@@ -708,6 +787,7 @@ impl Scanout {
 
     /// Puts back what the stream changed, then frees its framebuffers and buffers.
     fn restore(&mut self) {
+        self.late_commit.reset();
         if let Some(times) = std::mem::take(&mut self.commit_times).summary() {
             eprintln!("nightjar: kms: {times}");
         }
@@ -726,6 +806,10 @@ impl Scanout {
         }
         Self::release(&self.card, engaged);
     }
+}
+
+fn should_late_commit(vrr_on: bool, async_flip_possible: bool) -> bool {
+    !vrr_on && !async_flip_possible
 }
 
 fn commit_flags(tear: bool, allow_modeset: bool) -> u32 {

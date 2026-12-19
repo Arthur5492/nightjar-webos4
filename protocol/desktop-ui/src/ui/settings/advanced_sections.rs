@@ -129,7 +129,12 @@ pub(super) fn draw_advanced_sections(
     if let Some(reason) = &gpu_decoder_error {
         rows.note(trf("GPU decoding isn’t available here: {}", &[reason]), *WARN);
     }
-    setting_row(ui, s, rows, &["pyrowave_decoder"], "PyroWave decoder", if cfg!(target_os = "macos") { en("Choose CPU or GPU PyroWave decoding. On macOS, GPU requires Apple silicon and macOS 26+; leave on CPU unless CPU decoding cannot keep up.") } else { en("Choose GPU or CPU PyroWave decoding. GPU gives lower latency; switch to CPU if GPU decoding is unavailable.") }, |ui, s| {
+    let decoder_help = if cfg!(target_os = "macos") && option_env!("NIGHTJAR_PYROWAVE_METAL") != Some("1") {
+        en("Choose CPU or GPU PyroWave decoding. On macOS, GPU requires Apple silicon and macOS 26+; leave on CPU unless CPU decoding cannot keep up.")
+    } else {
+        en("Choose GPU or CPU PyroWave decoding. GPU gives lower latency; switch to CPU if GPU decoding is unavailable.")
+    };
+    setting_row(ui, s, rows, &["pyrowave_decoder"], "PyroWave decoder", decoder_help, |ui, s| {
         Combo::from_id_salt("pyrowave-decoder")
             .selected_text(tr(s.pyrowave_decoder.label()))
             .show_ui(ui, |ui| {

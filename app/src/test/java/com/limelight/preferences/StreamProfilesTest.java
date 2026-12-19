@@ -129,6 +129,54 @@ public class StreamProfilesTest {
     }
 
     @Test
+    public void homeLaunchOnNativeHostResolvesPerGameHdrByStableIdWithIdFallback() {
+        // Global HDR off; per-game HDR on saved from PC tab under uuid + old id.
+        PreferenceManager.getDefaultSharedPreferences(app).edit()
+                .putBoolean(SettingsCatalogGen.ENABLE_HDR_PREF_STRING, false).commit();
+        AppStreamSettings.save(app, "pc1", "game-uuid", 7, values("v2;hdr=true"));
+
+        // Home launch on a native host has empty appUuid and install_id in stableId, even if numeric ID changed.
+        PreferenceConfiguration byStableId = PreferenceConfiguration.readPreferences(app, "pc1",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "", "game-uuid", 99,
+                StreamLayers.Network.OTHER, null);
+        assertTrue("stableId matches uuid entry when numeric id changed", byStableId.enableHdr);
+        assertEquals(StreamLayers.Source.GAME, byStableId.layers.source(HostStreamProfile.Field.HDR));
+
+        // If the numeric id entry was overwritten by another game, the uuid entry still wins via stableId.
+        app.getSharedPreferences("AppStreamSettings", Context.MODE_PRIVATE).edit()
+                .putString("pc1/id:7", "v2;hdr=false").commit();
+        assertEquals(Boolean.TRUE, HostStreamProfile.deserialize(
+                AppStreamSettings.raw(app, "pc1", "", "game-uuid", 7)).hdr);
+
+        // If the numeric id entry is missing altogether, the uuid entry still wins via stableId.
+        app.getSharedPreferences("AppStreamSettings", Context.MODE_PRIVATE).edit()
+                .remove("pc1/id:7").commit();
+        assertEquals(Boolean.TRUE, HostStreamProfile.deserialize(
+                AppStreamSettings.raw(app, "pc1", "", "game-uuid", 7)).hdr);
+
+        // A host app without an explicit uuid in apps.json has only pc/id:<id> saved; a synthesized v5 stableId
+        // must fall back to pc/id:<id> when no pc/uuid:<v5> entry exists.
+        AppStreamSettings.save(app, "pc1", "", 12, values("v2;hdr=true"));
+        PreferenceConfiguration fallbackById = PreferenceConfiguration.readPreferences(app, "pc1",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "", "synthesized-v5-uuid", 12,
+                StreamLayers.Network.OTHER, null);
+        assertTrue("synthesized stableId falls back to numeric id entry", fallbackById.enableHdr);
+
+        // Explicit non-empty appUuid still decides alone and never consults stableId or id.
+        PreferenceConfiguration explicitMismatch = PreferenceConfiguration.readPreferences(app, "pc1",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "other-uuid", "game-uuid", 7,
+                StreamLayers.Network.OTHER, null);
+        assertFalse(explicitMismatch.enableHdr);
+
+        // Remote Monitor never carries a stableId into AppStreamSettings.
+        com.limelight.nvstream.http.NvApp monitor = new com.limelight.nvstream.http.NvApp("Monitor", 2147483501, false);
+        monitor.setStableId("game-uuid");
+        monitor.setMonitorResume(true);
+        assertEquals(com.limelight.nvstream.http.NvApp.Role.REMOTE_MONITOR, monitor.getRole());
+        assertEquals("", AppStreamSettings.profileStableId(monitor));
+    }
+
+    @Test
     public void anUpgradeWithPcValuesStreamsExactlyAsBeforeAndWritesNothingNew() {
         SharedPreferences main = PreferenceManager.getDefaultSharedPreferences(app);
         main.edit().putString("list_resolution", "1920x1080").putString("list_fps", "60")

@@ -538,7 +538,7 @@ fn the_details_page_shows_the_address_and_the_gpu() {
 #[test]
 fn a_list_has_a_round_refresh_in_its_head() {
     let square = |f: &Frames| {
-        f.ctx.memory(|m| m.focused()).and_then(|i| f.ctx.read_response(i)).map(|r| r.rect).filter(|r| (r.width() - r.height()).abs() < 1.0 && r.height() == 48.0)
+        f.ctx.memory(|m| m.focused()).and_then(|i| f.ctx.read_response(i)).map(|r| r.rect).filter(|r| (r.width() - r.height()).abs() < 1.0 && r.height() == 48.0 && r.top() >= 60.0)
     };
     let mut f = Frames::with(record("Den", true, true), Reach::Online, Some(answer(true, 0)), vec![game(7)]);
     let id = f.hosts.list[0].id;

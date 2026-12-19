@@ -23,8 +23,12 @@ public final class StreamProfileSummary {
     }
 
     public static StreamProfileSummary of(Context context, ComputerDetails host, String appUuid, int appId) {
+        return of(context, host, appUuid, null, appId);
+    }
+
+    public static StreamProfileSummary of(Context context, ComputerDetails host, String appUuid, String stableId, int appId) {
         PreferenceConfiguration config = PreferenceConfiguration.readPreferences(context, host.uuid, host.caps,
-                appUuid, appId, null);
+                appUuid, stableId, appId, null, null);
         return new StreamProfileSummary(values(context, config.width, config.height, config.fps, config.bitrate),
                 config.layers == null ? null : StreamLayersText.applied(context, config.layers));
     }

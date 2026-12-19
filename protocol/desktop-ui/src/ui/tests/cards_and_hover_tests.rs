@@ -378,7 +378,7 @@ fn a_long_word_on_a_tile_stays_whole() {
 /// first their padding, then their words, and each keeps its name for a screen reader and the pointer.
 #[test]
 fn the_tabs_never_run_under_the_search_button_in_a_narrow_window() {
-    for (width, worded) in [(1280.0, true), (900.0, true), (760.0, true), (506.0, false)] {
+    for (width, worded) in [(1280.0, true), (900.0, true), (760.0, false), (506.0, false)] {
         let mut f = demo_frames(vec2(width, 700.0));
         f.settle();
         let in_bar = |rect: &&Rect| rect.top() < 60.0;

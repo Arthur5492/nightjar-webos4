@@ -418,7 +418,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     private void show(int mine, ComputerDetails computer, boolean online, boolean nativeHost, ConsoleSnapshot snapshot,
                       boolean control, boolean done, boolean live, int starVersion, Boolean starred) {
         GameDetailModel next = GameDetailModel.of(snapshot, hostUuid, OpenPlay.listedAs(snapshot.host(hostUuid), stableId, appId), titleExtra, hostNameExtra, online,
-                nativeHost, control);
+                nativeHost, control, online ? computer.hasRunningGame() : null);
         runOnUiThread(() -> {
             if (mine != generation || isFinishing() || isDestroyed()) {
                 return;

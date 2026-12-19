@@ -440,7 +440,9 @@ final class GameDetailView {
         renderFavourite(activity.favouriteCache);
 
         StreamProfileSummary profile = StreamProfileSummary.of(activity, computer,
-                m.source != null ? m.source.appUuid : null, m.appId);
+                m.source != null ? m.source.appUuid : null,
+                m.source != null ? m.source.stableId() : null,
+                m.appId);
         profileValues.setText(profile.values);
         profileLayers.setText(profile.layersOrMain(activity));
         // The profile is the player's to change here, as in the library's menu; without profiles the row only tells.

@@ -2,9 +2,8 @@
 """Merge arm64 and x86_64 Nightjar.app bundles into a single Universal macOS .dmg.
 
 Combines shared Mach-O binaries (`Nightjar.app/Contents/MacOS/nightjar` and all linked dylibs)
-via `lipo -create`, preserves arm64-only runtime libraries (KosmicKrisp Vulkan driver/loader,
-PyroWave SDK, ICD manifest and license texts) so Intel Macs stay lean while Apple Silicon keeps
-KosmicKrisp PyroWave, re-signs the universal bundle inside out, and wraps `Nightjar.app` plus an
+via `lipo -create`, preserves the arm64-only PyroWave license and any optional Vulkan runtime,
+re-signs the universal bundle inside out, and wraps `Nightjar.app` plus an
 `/Applications` symlink into a compressed Finder `.dmg` using stock macOS `hdiutil`.
 
 The universal Mach-O merge structure and Info.plist provenance handling follow Moonlight V+ PC

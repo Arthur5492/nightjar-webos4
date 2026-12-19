@@ -27,6 +27,14 @@ public final class AppStreamSettings {
         return app.getRole() == NvApp.Role.REMOTE_MONITOR ? 0 : app.getAppId();
     }
 
+    /**
+     * Native library {@code install_id} fallback when {@code app.getAppUuid()} is empty (Home launches on
+     * native hosts). Empty for Remote Monitor so it stays on its shared key.
+     */
+    public static String profileStableId(NvApp app) {
+        return app.getRole() == NvApp.Role.REMOTE_MONITOR ? "" : app.getStableId();
+    }
+
     static List<String> keys(String pcUuid, String appUuid, int appId) {
         List<String> keys = new ArrayList<>();
         if (appUuid != null && !appUuid.isEmpty()) keys.add(pcUuid + "/uuid:" + appUuid);
@@ -45,9 +53,26 @@ public final class AppStreamSettings {
 
     /** The stored values, unread, or null when the game has none. */
     public static String raw(Context context, String pcUuid, String appUuid, int appId) {
+        return raw(context, pcUuid, appUuid, null, appId);
+    }
+
+    /**
+     * Like {@link #raw(Context, String, String, int)}, also checking {@code pcUuid/uuid:<stableId>}
+     * when {@code appUuid} is empty (Home launches on native hosts) and falling back to
+     * {@code pcUuid/id:<appId>} when no UUID entry exists (for host apps without an explicit UUID in
+     * {@code apps.json}, where {@code install_id} is a synthesized v5 UUID).
+     */
+    public static String raw(Context context, String pcUuid, String appUuid, String stableId, int appId) {
         if (pcUuid == null) return null;
+        SharedPreferences prefs = prefs(context);
+        if ((appUuid == null || appUuid.isEmpty()) && stableId != null && !stableId.isEmpty()) {
+            String stableKey = pcUuid + "/uuid:" + stableId;
+            if (prefs.contains(stableKey)) {
+                return prefs.getString(stableKey, null);
+            }
+        }
         String key = lookupKey(pcUuid, appUuid, appId);
-        return key == null ? null : prefs(context).getString(key, null);
+        return key == null ? null : prefs.getString(key, null);
     }
 
     /** The game's values; skips only corrupt fields so one bad entry does not wipe the rest. */

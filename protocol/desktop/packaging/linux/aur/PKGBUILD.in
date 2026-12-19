@@ -28,9 +28,11 @@ source=("https://github.com/RamazanKara/nightjar/releases/download/v@VERSION@/$_
 sha256sums=('@SHA256@')
 
 package() {
-  install -d "$pkgdir/opt" "$pkgdir/usr/bin" "$pkgdir/usr/share"
+  install -d "$pkgdir/opt" "$pkgdir/usr/bin" "$pkgdir/usr/share" "$pkgdir/usr/lib/udev/rules.d"
   cp -a "$_name" "$pkgdir/opt/nightjar"
   mv "$pkgdir/opt/nightjar/share"/* "$pkgdir/usr/share/"
   rmdir "$pkgdir/opt/nightjar/share"
+  mv "$pkgdir/opt/nightjar/udev/70-nightjar-steam-controller.rules" "$pkgdir/usr/lib/udev/rules.d/"
+  rmdir "$pkgdir/opt/nightjar/udev"
   ln -s /opt/nightjar/nightjar "$pkgdir/usr/bin/nightjar"
 }

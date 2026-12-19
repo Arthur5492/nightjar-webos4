@@ -257,24 +257,40 @@ impl Launcher {
                 {
                     self.open_search();
                 }
+                let show_power = !self.ios && !self.tv;
+                let right_edge = if show_power {
+                    bar.right() - BAR_H - CAPSULE_GAP
+                } else {
+                    bar.right()
+                };
+                let power_rect = Rect::from_min_size(
+                    pos2(bar.right() - BAR_H, bar.top()),
+                    vec2(BAR_H, BAR_H),
+                );
                 // On PCs the right end is where a PC is added: there is no PC to speak of or game to find.
                 if self.screen == Screen::Hosts && first_run::first_run_of(view.hosts).is_some() {
                     // The first run: Add PC is the page's own.
                     if !use_bottom_tabs {
-                        self.nav_capsule(ui, x, bar.right(), bar, sense, commands);
+                        self.nav_capsule(ui, x, right_edge, bar, sense, commands);
+                    }
+                    if show_power {
+                        self.power_capsule(ui, power_rect, sense);
                     }
                     return brand;
                 }
                 if self.screen == Screen::Hosts {
                     let add_w = add_pc_width(ui);
                     if !use_bottom_tabs {
-                        self.nav_capsule(ui, x, bar.right() - add_w - CAPSULE_GAP, bar, sense, commands);
+                        self.nav_capsule(ui, x, right_edge - add_w - CAPSULE_GAP, bar, sense, commands);
                     }
                     let add = Rect::from_min_max(
-                        pos2(bar.right() - add_w, bar.top()),
-                        bar.right_bottom(),
+                        pos2(right_edge - add_w, bar.top()),
+                        pos2(right_edge, bar.bottom()),
                     );
                     self.add_pc_capsule(ui, add, sense);
+                    if show_power {
+                        self.power_capsule(ui, power_rect, sense);
+                    }
                     return brand;
                 }
                 // The right end: the PC capsule, then the search pill left of it (hidden while
@@ -282,15 +298,17 @@ impl Launcher {
                 let hide_top_search = self.search_open && self.screen == Screen::AllGames;
                 let pc_w = self.pc_capsule_width(ui, view);
                 let nav_ends_by = if hide_top_search {
-                    bar.right() - pc_w - CAPSULE_GAP
+                    right_edge - pc_w - CAPSULE_GAP
                 } else {
-                    bar.right() - pc_w - BAR_H - 2.0 * CAPSULE_GAP
+                    right_edge - pc_w - BAR_H - 2.0 * CAPSULE_GAP
                 };
                 if !use_bottom_tabs {
                     x = self.nav_capsule(ui, x, nav_ends_by, bar, sense, commands);
                 }
-                let pc =
-                    Rect::from_min_max(pos2(bar.right() - pc_w, bar.top()), bar.right_bottom());
+                let pc = Rect::from_min_max(
+                    pos2(right_edge - pc_w, bar.top()),
+                    pos2(right_edge, bar.bottom()),
+                );
                 if !hide_top_search {
                     let folds = screen.width() < SEARCH_FOLDS_BELOW;
                     let room = (pc.left() - CAPSULE_GAP - x - CAPSULE_GAP).max(BAR_H);
@@ -302,6 +320,9 @@ impl Launcher {
                     self.search_capsule(ui, search, folds, sense);
                 }
                 self.pc_capsule(ui, pc, view, sense);
+                if show_power {
+                    self.power_capsule(ui, power_rect, sense);
+                }
                 brand
             })
             .inner

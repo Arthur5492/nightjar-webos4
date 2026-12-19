@@ -1,3 +1,5 @@
+• Fixed per-game settings (including HDR) not applying when launching from Home on Rubylight PCs (#404).
+• Games left running by another device now offer Play instead of Resume (#316).
 • Fixed invisible local cursor (#222) and protected pending held turns on 120 Hz fixed-refresh displays.
-• Unverified echoed codec display timestamps no longer distort presented FPS or pacing stats.
+• Unverified echoed display timestamps no longer skew presented FPS or pacing stats.
 • Vulkan requests uncompressed front buffers where supported.

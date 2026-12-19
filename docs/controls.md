@@ -111,6 +111,16 @@ For a GameSir G8+ MFi, green **Xbox mode** uses direct USB input and rumble (kee
 
 Nightjar 7.0 also includes direct HID support for the physical **Steam Controller (2026)** over USB (`28de:1302`) and its wireless puck (`28de:1304`) on both Android and desktop, forwarding dual capacitive trackpads, back grips, stick touch, gyro/accelerometer, firmware attributes, and host haptics and settings (`0x5504`, `0x5505`), while yielding cleanly when the controller or puck is forwarded over USB.
 
+On Linux, direct Steam Controller (2026) access needs read/write permission on the controller's `/dev/hidraw*` nodes (USB `28de:1302`, Bluetooth LE `28de:1303`, and wireless puck `28de:1304`). The `.deb` and `.rpm` packages install `/usr/lib/udev/rules.d/70-nightjar-steam-controller.rules` with `TAG+="uaccess"` for desktop sessions and `GROUP="input"`, `MODE="0660"` for headless `--kms` setups without a logind seat (add your user to the `input` group and log back in, then replug the controller). For the AppImage, tarball, or Flatpak (which cannot install host udev rules), save the rule to `/etc/udev/rules.d/70-nightjar-steam-controller.rules`:
+
+```udev
+KERNEL=="hidraw*", ATTRS{idVendor}=="28de", ATTRS{idProduct}=="1302", MODE="0660", GROUP="input", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*:28DE:1303.*", MODE="0660", GROUP="input", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="28de", ATTRS{idProduct}=="1304", MODE="0660", GROUP="input", TAG+="uaccess"
+```
+
+Then run `sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw --action=change` (or replug the controller or puck). Without access, Nightjar shows a notice naming the `/dev/hidraw*` device instead of silently leaving the controller in lizard mode.
+
 ### Switch Pro over USB
 
 Android reads a Switch Pro Controller through its own input path; what that path offers for motion, rumble and the Capture button depends on the device and Android version. Nightjar's USB driver provides all of them on every device:

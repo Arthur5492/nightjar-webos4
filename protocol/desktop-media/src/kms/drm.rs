@@ -347,7 +347,7 @@ pub const ATOMIC_NONBLOCK: u32 = 0x0200;
 pub const ATOMIC_ALLOW_MODESET: u32 = 0x0400;
 const FB_MODIFIERS: u32 = 1 << 1;
 
-/// Ensures `ATOMIC_NONBLOCK` is always paired with `ATOMIC_PAGE_FLIP_ASYNC`, as required by the
+/// Ensures `ATOMIC_PAGE_FLIP_ASYNC` is always paired with `ATOMIC_NONBLOCK`, as required by the
 /// Linux kernel's `drm_mode_atomic_ioctl` (`-EINVAL` otherwise).
 pub const fn effective_atomic_flags(flags: u32) -> u32 {
     if (flags & ATOMIC_PAGE_FLIP_ASYNC) != 0 {

@@ -412,6 +412,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     public static final String EXTRA_APP_NAME = "AppName";
     public static final String EXTRA_APP_ID = "AppId";
     public static final String EXTRA_APP_UUID = "AppUuid";
+    /** Native library {@code install_id} when {@link #EXTRA_APP_UUID} is empty (Home launches on native hosts). */
+    public static final String EXTRA_APP_STABLE_ID = "AppStableId";
     /** The cover's name in the art cache, for the connecting screen. */
     public static final String EXTRA_APP_ART_KEY = "AppArtKey";
     public static final String EXTRA_MONITOR_RESUME = "MonitorResume";
